@@ -132,15 +132,18 @@ static_assert(kImageLoadFileObjectFilterOffset == 400);
   return event_type == kEventFoCreate || IsEnforceCompatEventType(event_type);
 }
 
-// Event-modify kind to write into the enforcing descriptor. FoCreate and every
-// enforce-compat event type share the FoCreate kind-3 AccessMask path, because
-// the patched client routes every type through EventModify::from_ffi's FoCreate
-// arm. The historical 3007/8000/8001 mappings (4/1/2) stay reachable for their
-// non-enforce monitor and notify uses.
+// Event-modify kind written into an enforcing descriptor. A restricted client
+// (permission 1, the tier that connects while test signing is off) accepts
+// selector 5 only when this kind is 0. Kind 0 is the empty modify: from_ffi
+// returns before the event-type compare, and the driver stores it as the
+// any-event modify. Kind 3 is the FoCreate access-mask arm. The driver accepts
+// that arm only for event 2000, and a restricted client rejects it. The
+// disposition index stays in the descriptor at +1112 (1 virus, 2 access
+// denied, 3 not found).
 [[nodiscard]] constexpr std::uint32_t EnforceModifyKindForEvent(
     std::uint32_t event_type) noexcept {
   if (SupportsEnforcePayload(event_type)) {
-    return kEventModifyKindFoCreate;
+    return 0;
   }
   return EventModifyKindForEvent(event_type);
 }

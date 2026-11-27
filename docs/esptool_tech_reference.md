@@ -1,6 +1,6 @@
 # Esptool Architectural Reference
 
-The Windows Endpoint Security Platform (WESP, also designated ESP) is an operating system subsystem introduced in Windows 11 Insider Preview builds (25H2, reference builds 10.0.29641 through 10.0.29667). WESP provides security software with a consolidated kernel telemetry pipeline and real-time policy enforcement engine across Windows executive subsystems.
+The Windows Endpoint Security Platform (WESP, also designated ESP) is an operating system subsystem introduced in Windows 11 Insider Preview builds (25H2). The current researched image is Windows 11 build 10.0.29712. `wesp.sys` and `wesp_elam.sys` are file version 0.1.0.0 with PE compile time 2026-10-14. `espclient.dll` is file version 0.1.0.0 and its PE compile time is 2070-05-17. WESP provides security software with a consolidated kernel telemetry pipeline and real-time policy enforcement engine across Windows executive subsystems.
 
 Traditional endpoint security architectures rely on third-party filesystem minifilter drivers paired with user-mode service daemons. When an I/O request occurs, such as file creation via `NtCreateFile`, the minifilter intercepts the request in a pre-operation callback, invokes `FltSendMessage`, and suspends the calling thread while waiting for user-mode code to inspect the request and return an authorization verdict via `FilterReplyMessage`. This synchronous IPC design introduces latency, risks recursive deadlocks during paging I/O, and causes system degradation if the user-mode service becomes unresponsive.
 
@@ -43,7 +43,7 @@ sequenceDiagram
 
 `esptool` is a standalone reverse engineering, validation, and diagnostic research harness built to exercise WESP and its user-mode client library `espclient.dll`. The tool dynamically loads `espclient.dll` at runtime via `LoadLibraryExW` and resolves exports through `GetProcAddress`, eliminating static linkage dependencies on `espclient.lib` and allowing execution across differing OS builds.
 
-In production Windows builds, vendor utilization of WESP remains restricted. Microsoft Defender (`MpRtp.dll`) binds only 15 of the 121 exports in `espclient.dll`, executing a single telemetry recipe for Named Pipe creation (`5000`) and Pipe FileObject opens (`2001`). `esptool` exercises the complete functional surface of the platform: all 121 cataloged exports, all 47 sparse event types, 16 typed filter constructors, boolean combinators, collection types, property queries across live kernel objects, and the two-sided enforcement gate.
+In production Windows builds, vendor utilization of WESP remains restricted. Microsoft Defender (`MpRtp.dll`) binds only 15 of the 120 exports in `espclient.dll`, executing a single telemetry recipe for Named Pipe creation (`5000`) and Pipe FileObject opens (`2001`). `esptool` exercises the complete functional surface of the platform: all 121 cataloged exports, all 47 sparse event types, 16 typed filter constructors, boolean combinators, collection types, property queries across live kernel objects, and the two-sided enforcement gate.
 
 # Security Model and Trust Architecture
 
@@ -55,7 +55,7 @@ Callers in production must possess the `WESP://Permission` token security attrib
 
 ## Antimalware Protected Process Light Enforcement
 
-The kernel driver mandates that any caller presenting the `WESP://Permission` attribute must execute as an Antimalware Protected Process Light (`PsProtectedSignerAntimalware`, `0x31`). If a standard elevated or SYSTEM process presents this attribute without AM-PPL protection, `wesp.sys` rejects `EspRegisterClient` with `0x80070057` (`E_INVALIDARG`).
+The kernel driver requires Antimalware Protected Process Light only for full trust when test signing is off and the connect-context discriminator is `0x4D564900`. The check is one byte: `(protection & 0xF7) == 0x31`. A failed check returns `STATUS_ACCESS_DENIED` (`0xC0000022`), not `E_INVALIDARG`. Test signing skips that query for both permission 1 and permission 2. A permission value other than 1 or 2 returns `STATUS_INVALID_PARAMETER`.
 
 ## Kernel Test-Signing Fallback Gate
 
@@ -65,7 +65,7 @@ On test installations with test signing active (`bcdedit /set {current} testsign
 
 ## Inherited Attribute Sanitization
 
-If a pre-existing `WESP://Permission` attribute is detected on the primary token in a test-signed environment, `wesp.sys` rejects the connection because the process lacks AM-PPL. `esptool` automatically clears the stale attribute via `ppl::DeleteWespPermission` and asserts its absence before establishing communication with `wesp.sys`.
+With test signing on, a process that already carries `WESP://Permission` is admitted without an AM-PPL check. `esptool` still clears a stale attribute when its own trust plan requires an unprovisioned token, then checks that the attribute is absent before it connects.
 
 ## Selective Worker Hopping
 
@@ -85,7 +85,7 @@ sequenceDiagram
     alt Test Signing Active AND Not AM-PPL
         Parent->>Parent: Select Automatic Un-Provisioned Mode (Suppress Token Stamping)
         opt Stale WESP://Permission Present
-            Parent->>Parent: Clear Stale Attribute (Prevent Gate D E_INVALIDARG)
+            Parent->>Parent: Clear a stale attribute when the trust plan requires an unprovisioned token
         end
     end
     alt Token Mutation Required OR Force Hop Specified
@@ -112,7 +112,7 @@ sequenceDiagram
 
 ### exports
 
-The `exports` command walks the internal catalog of 121 exports defined in `espclient.dll`. It resolves each symbol using `GetProcAddress`, reports arity, and prints resolution status.
+The `exports` command walks the internal catalog of 121 names. `espclient.dll` exports 120 of them. `_DllMainCRTStartup` is in the catalog and is not a DLL export. The command resolves each name with `GetProcAddress`, reports arity, and prints resolution status.
 
 - Syntax: `esptool.exe exports [--dll <path>]`
 - Worker Hop: No.
@@ -648,7 +648,7 @@ When `esptool` processes a parsed `RuleDocument`, it compiles individual `RuleSp
 | `+1096` | `event_modify_ptr`   | 8 bytes    | Pointer to `EventModifyBlob` list header containing `AccessMaskModification`.                                                                                                       |
 | `+1104` | `action_selector`    | 4 bytes    | Action selector code (`1` queue, `4` suppress, `5` rewrite/deny, `6` cancel, `7` subrules).                                                                                         |
 | `+1108` | `pad1108`            | 4 bytes    | Internal structure alignment padding.                                                                                                                                               |
-| `+1112` | `event_queue`        | 8 bytes    | Dual-purpose field: queue handle for Selector 1; low 32 bits store disposition selector (`1` virus, `2` access denied, `3` not found) for Selector 5; subrule count for Selector 7. |
+| `+1112` | `event_queue`        | 8 bytes    | Dual-purpose field: queue handle for selector 1. For selector 5 the low 32 bits are the client disposition. `EspRsCreateRule` rejects 0 and values of 6 or more, and stores 1 through 5 as wire indexes 0 through 4 (0 virus, 1 access denied, 2 not found). The kernel rejects a wire index above 2 except on event 9000, where an index of 2 or below is rejected. For selector 7 this field holds the subrule count. |
 | `+1120` | `tail`               | 32 bytes   | Pointer to predecessor handle array at offset `+1120` for Selector 7 subrule matching.                                                                                              |
 
 ## In-Kernel ROBDD Decision Graph Compilation
@@ -704,9 +704,9 @@ sequenceDiagram
 
     Note over Tool,Client: Gate 1: Client Library Modification Check
     Tool->>Tool: Probe espclient.dll (Log SHA-256 Diagnostics & Scan Sections)
-    Tool->>Client: VirtualProtect(RVA 0x48515) to Rewrite cmpl $0x7d0, %edx to cmpl %edx, %edx + NOPs
+    Tool->>Client: Patch the in-memory compare of the event type with 2000 so the file-create path is taken
     Note over Client: from_ffi now permits ProcessCreate (1000) and FoOpen (2001) as FoCreate kind-3
-    Tool->>Client: EspCreateRule(Descriptor: EventType=1000, Action=5, Disposition=not_found (3))
+    Tool->>Client: EspCreateRule(Descriptor: EventType=1000, Action=5, Disposition=not_found (2))
     Client-->>Tool: Rule Descriptor Created Successfully
 
     Note over Tool,Driver: Gate 2: Kernel Driver Capability Check
@@ -725,7 +725,7 @@ sequenceDiagram
 
 To successfully install an enforcing rule, two independent gates must be satisfied:
 
-1. **User-Mode Client Gate (`EventModify::from_ffi`)**: In an unpatched `espclient.dll`, the function `EventModify::from_ffi` validates the event type before constructing an enforcing rule descriptor. It restricts the construction of kind-3 `AccessMask` modification descriptors exclusively to `FoCreate` (`2000`), while routing `3007`, `8000`, and `8001` through kind-1 handles. All other event types fail with `0x80070057` (`E_INVALIDARG`).
+1. **User-Mode Client Gate (`EventModify::from_ffi`)**: In an unpatched `espclient.dll`, a kind of 0 stores byte 0 and returns before any event-type compare. A nonzero kind is accepted only for file create `2000` with kind 3, query-open `3007` with kind 4, and object-handle events `8000` and `8001` with kinds 1 and 2. Any other nonzero kind stores error `108`, which maps to `0x80070057` (`E_INVALIDARG`).
 2. **Kernel Driver Gate (`RuleAction::from_incoming`)**: When `wesp.sys` receives a rule descriptor, it inspects internal capability bitmasks and callback registration tables. The driver requires capability bit `0x02` (`EnforceCapable`) and mandates that the subsystem pre-operation callback supports status modification (such as writing to `PS_CREATE_NOTIFY_INFO.CreationStatus` or returning `FLT_PREOP_COMPLETE`).
 
 An unmodified `espclient.dll` prevents researchers from deploying deny rules on events that the kernel driver is fully equipped to enforce, such as Process Creation (`1000`) and File Open (`2001`).
@@ -736,8 +736,8 @@ To bypass the client-side restriction without modifying binary files on disk, `e
 
 When `--enforce-compat` is enabled, `esptool` applies an in-memory binary patch to `espclient.dll` within its own process space using dynamic structural pattern matching:
 
-1. **Diagnostic Digest Logging**: It reads `espclient.dll` and computes its SHA-256 hash for diagnostic telemetry (historical reference build 29641 has size 1,108,088 bytes and SHA-256 `6ea81fe48b9068ff893ae76ebd00f5e7e1397d422b71ba48477d64a3f5ef73f8`; build 29667 has size 1,122,960 bytes).
-2. **Dual-Anchor Structural Location**: Instead of relying exclusively on static RVAs, `FindFromFfiPatchSite` enumerates all executable sections (`IMAGE_SCN_MEM_EXECUTE`) in the mapped module. It evaluates known candidate hint RVAs (`0x48515` on Build 29641, `0x49C27` on Build 29667) and executes a search validated by two structural context anchors:
+1. **Diagnostic Digest Logging**: It reads `espclient.dll` and computes its SHA-256 hash. The current image is 1,115,280 bytes, SHA-256 `ff6c1d1b1993a5e0091f86f0dcca1291ae0183e600940bfc6e15ecd7573a7b08`. Builds 10.0.29641 (1,108,088 bytes) and 10.0.29667 (1,122,960 bytes) are earlier images.
+2. **Dual-Anchor Structural Location**: `FindFromFfiPatchSite` enumerates executable sections and searches for the compare of the event type with 2000. The search is valid only when a compare with 7999 sits within 16 bytes before the site and a compare with 3007 sits within 24 bytes after the jump. Hint RVAs `0x48515` and `0x49C27` belong to builds 10.0.29641 and 10.0.29667. They do not locate the site in the 1,115,280-byte image. The compare with 2000 on that image is at RVA `0x3AB47`. The anchors still locate it.
    - **Preceding Anchor**: Asserts that `cmpl $0x1f3f, %edx` (`81 FA 3F 1F 00 00`, event type versus 7999) is present within 16 bytes before the candidate patch site.
    - **Following Anchor**: Asserts that `cmpl $0x0bbf, %edx` (`81 FA BF 0B 00 00`, event type versus 3007) is present within 24 bytes following the jump instruction (`je`, opcode `0x74` or `0x0F 0x84`).
 3. **Idempotent In-Memory Rewrite**:
@@ -792,26 +792,27 @@ sequenceDiagram
     Client->>Client: Relocate Offsets via _ESP_POINTER_FIXUP_ Tables
     Client->>Client: Invoke Notification Handler / Dispatch to Application
 
-    Client->>Port: EspCompleteEventNotification (FilterSendMessage Kind 3: Refund Quota)
+    Client->>Port: EspCompleteEventNotification (FilterSendMessage Kind 2: Refund Quota)
     Port->>Pool: Release Chunk Memory & Decrement Quota Counter
     Client->>Client: EspFreeEventNotification (Release User-Mode Memory)
 ```
 
 ## Producer-Consumer Queue Architecture
 
-When a telemetry rule matches in `wesp.sys`, the driver allocates an event envelope from non-paged pool memory using a dedicated lookaside list. The envelope encapsulates:
+When a telemetry rule matches in `wesp.sys`, the driver allocates the envelope from a 4 KiB nonpaged lookaside and the variable payload from a 64 KiB nonpaged lookaside. The envelope encapsulates:
 
 - `_ESP_EVENT_NOTIFICATION_HEADER_`: Carries sequence number, total byte length, generation timestamp, and sparse event type.
 - `_ESP_EVENT_NOTIFICATION_DATA_V1_`: Contains fixed-size metadata fields and offsets pointing to variable-length parameter blocks.
-- Variable-Length Property Bags: Contains packed strings, SIDs, and property values.
 - Pointer Fixup Table (`_ESP_POINTER_FIXUP_`): Contains an array of offsets identifying internal relative pointers that require relocation when mapped into user-mode virtual address space.
+
+The variable payload, including packed strings, SIDs, and property values, is a separate allocation from the 64 KiB slab.
 
 ## Two-Stage Retrieval and Pointer Relocation
 
 Because the notification envelope is transferred across the kernel-user boundary into arbitrary user-mode memory addresses, internal pointer fields cannot store absolute kernel addresses. WESP employs a two-stage retrieval protocol:
 
 1. Fixed Envelope Retrieval: The fixed envelope buffer (`_ESP_EVENT_NOTIFICATION_HEADER_` core plus `_ESP_EVENT_NOTIFICATION_DATA_V1_`) is retrieved through an overlapped `FilterGetMessage` call.
-2. Variable Payload Retrieval: When extra payload data is required, `espclient.dll` transmits a `FilterSendMessage` request with message Kind 29 to fetch variable-length parameter blocks from the kernel.
+2. Variable Payload Retrieval: When extra payload data is required, `espclient.dll` transmits a `FilterSendMessage` request with message Kind 28 to fetch variable-length parameter blocks from the kernel.
 3. Dual-Base Pointer Relocation: `espclient.dll` (`EspRsInitNotification`) walks the `_ESP_POINTER_FIXUP_` relocation array, recalculating relative pointer offsets against the envelope and payload base addresses. Once fixed up, consumer code navigates parameter structures directly using standard C++ pointers without secondary copy operations.
 
 ## Notification Pumping Delivery Modes
@@ -823,7 +824,7 @@ Because the notification envelope is transferred across the kernel-user boundary
 
 ## Memory Quota and Backpressure Accounting
 
-To prevent kernel memory exhaustion caused by slow or unresponsive user-mode listeners, each event queue enforces strict memory quotas. When the non-paged pool allocated to a queue exceeds its configured threshold, `wesp.sys` drops new telemetry events, increments an internal drop counter, and marks dropped packets in subsequent delivery headers. Invoking `EspCompleteEventNotification` transmits a completion message (Kind 3) to `\EspFilterPort`, returning envelope memory to the kernel lookaside list and refunding the client quota counter. Calling `EspFreeEventNotification` then releases user-mode heap memory.
+To prevent kernel memory exhaustion caused by slow or unresponsive user-mode listeners, each event queue enforces strict memory quotas. When the non-paged pool allocated to a queue exceeds its configured threshold, `wesp.sys` drops new telemetry events, increments an internal drop counter, and marks dropped packets in subsequent delivery headers. Invoking `EspCompleteEventNotification` transmits a completion message (Kind 2) to `\EspFilterPort`, returning envelope memory to the kernel lookaside list and refunding the client quota counter. Calling `EspFreeEventNotification` then releases user-mode heap memory.
 
 # Research Harness Methodology and Regression Testing Framework
 
@@ -953,7 +954,7 @@ The following table details diagnostic status codes, observed error conditions, 
 
 | Status Code  | Symbolic Name          | Root Cause                                                                                                                                                      | Recovery Action                                                                                                                   |
 | ------------ | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `0x80070057` | `E_INVALIDARG`         | Caller presented `WESP://Permission` without AM-PPL protection under test signing, or submitted an unsupported selector.                                        | Run with `--no-provision` (or allow automatic test-signing detection), or clear stale token attributes via `esptool token clear`. |
+| `0x80070057` | `E_INVALIDARG`         | The caller submitted an unsupported selector, an out-of-range lifetime or modify kind, or another argument the client rejects. A missing AM-PPL check is not this status. | Run with a supported selector, or clear a stale token attribute only when the trust plan requires an unprovisioned token. |
 | `0x8007139F` | `ERROR_INVALID_STATE`  | Attempted to unregister a client identity that is currently connected to an active port handle.                                                                 | Disconnect the active session before attempting to unregister the client GUID.                                                    |
 | `0x80070490` | `ERROR_NOT_FOUND`      | Normal blocking status returned when a file create operation matches an active enforcing rule.                                                                  | Verify that the path matched the intended deny rule filter.                                                                       |
 | `0x80070490` | `ERROR_NOT_FOUND`      | Process creation blocked by an enforcing WESP rule in kernel pre-notify callback (disposition index 2).                                                         | Verify that `PS_CREATE_NOTIFY_INFO.CreationStatus` was set to an error status as expected by the rule.                            |
@@ -964,7 +965,7 @@ The following table details diagnostic status codes, observed error conditions, 
 
 ## Complete Event Surface and Validation Matrix
 
-The following table records the functional status across all 47 sparse WESP event types evaluated on Windows 11 reference builds (builds 10.0.29641 through 10.0.29667):
+The following table records the functional status across all 47 sparse WESP event types. Queue install was evaluated on the earlier 10.0.29641 through 10.0.29667 hosts. The current 2026-10-14 image keeps the same 47 sparse types and the same capability masks.
 
 | Dense | Sparse | Symbolic Event Name              | Queue Install Status    | Notification Verification            |
 | ----- | ------ | -------------------------------- | ----------------------- | ------------------------------------ |

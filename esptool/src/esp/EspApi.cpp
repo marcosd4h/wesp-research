@@ -146,7 +146,17 @@ std::int64_t EspApi::Invoke(
     return 0;
   }
   const auto function = reinterpret_cast<RawExportFn>(descriptor.address);
-  return function(arguments[0], arguments[1], arguments[2], arguments[3]);
+  // The export sweep calls every catalog entry with placeholder arguments,
+  // including objects an earlier call in the same process has already
+  // released. A catchable fault is the call's result so the sweep can
+  // continue. Isolated mode already records a child that dies with the
+  // same code. Rule install and monitor do not use Invoke.
+  __try {
+    return function(arguments[0], arguments[1], arguments[2], arguments[3]);
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return static_cast<std::int64_t>(
+        static_cast<std::int32_t>(GetExceptionCode()));
+  }
 }
 
 }  // namespace esptool::esp

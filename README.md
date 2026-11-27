@@ -1,6 +1,6 @@
 # Windows Endpoint Security Platform (WESP) Research
 
-This project is an ongoing exploration of the Windows Endpoint Security Platform (WESP, or ESP), introduced in Windows 11 Insider Preview builds (25H2, builds 10.0.29641 to 10.0.29667). WESP changes how Windows handles endpoint security by shifting away from traditional, synchronous minifilter round-trips toward in-kernel decision graphs and decoupled asynchronous telemetry.
+This project is an ongoing exploration of the Windows Endpoint Security Platform (WESP, or ESP), introduced in Windows 11 Insider Preview builds (25H2). The current extraction is Windows 11 build 10.0.29712. The WESP binaries are file version 0.1.0.0, compiled on 2026-10-14. Earlier notes in this repository describe builds 10.0.29641 through 10.0.29667. WESP changes how Windows handles endpoint security by shifting away from traditional, synchronous minifilter round-trips toward in-kernel decision graphs and decoupled asynchronous telemetry.
 
 Using AI-assisted reverse engineering, the full platform stack has been analyzed and documented across user and kernel space:
 
@@ -64,7 +64,7 @@ Build specifications:
 
 ## Target Machine Setup
 
-WESP components ship in Windows 11 Insider Preview builds (such as builds 10.0.29641 to 10.0.29667). To prepare a virtual machine for research:
+WESP components ship in Windows 11 Insider Preview builds. The image documented here is build 10.0.29712. To prepare a virtual machine for research:
 
 1. Enable test signing and reboot:
    ```cmd

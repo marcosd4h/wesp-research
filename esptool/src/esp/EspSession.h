@@ -61,6 +61,9 @@ class EspSession {
   [[nodiscard]] bool ConnectQueueToCallback(QueueNotifyAbi callback,
                                             EspSession* context);
   [[nodiscard]] bool ArmNotification();
+  // Connects the session callback, then arms. Arm alone returns
+  // ERROR_INVALID_STATE on the current client.
+  [[nodiscard]] bool ConnectAndArm();
   [[nodiscard]] bool CompleteNotification();
   [[nodiscard]] bool ClearQueue();
 

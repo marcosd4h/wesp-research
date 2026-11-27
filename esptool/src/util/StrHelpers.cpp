@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <format>
 #include <limits>
 #include <ranges>
@@ -157,8 +158,9 @@ bool ParseUnsigned(std::string_view value, std::uint64_t& out) noexcept {
   return true;
 }
 
-// Writes 16 string-order hex pairs. Does not apply Windows mixed-endian
-// GUID field swaps. FormatGuid matches this order.
+// Windows GUID layout: Data1, Data2, and Data3 are little-endian. Data4 is
+// stored in the order written in the text. EspCreateVolumeReference takes a
+// GUID, and a mount-manager volume id only resolves in this layout.
 bool ParseGuid(std::string_view value,
                std::span<std::uint8_t, kGuidOctets> out_bytes) noexcept {
   std::string_view body = Trim(value);
@@ -179,11 +181,21 @@ bool ParseGuid(std::string_view value,
   if (compact.size() != kGuidOctets * 2) {
     return false;
   }
+  std::array<std::uint8_t, kGuidOctets> textual{};
   for (std::size_t index = 0; index < kGuidOctets; ++index) {
     const int high = HexValue(compact[index * 2]);
     const int low = HexValue(compact[index * 2 + 1]);
-    out_bytes[index] = static_cast<std::uint8_t>((high << 4) | low);
+    textual[index] = static_cast<std::uint8_t>((high << 4) | low);
   }
+  out_bytes[0] = textual[3];
+  out_bytes[1] = textual[2];
+  out_bytes[2] = textual[1];
+  out_bytes[3] = textual[0];
+  out_bytes[4] = textual[5];
+  out_bytes[5] = textual[4];
+  out_bytes[6] = textual[7];
+  out_bytes[7] = textual[6];
+  std::memcpy(out_bytes.data() + 8, textual.data() + 8, 8);
   return true;
 }
 
@@ -192,8 +204,8 @@ std::string FormatGuid(std::span<const std::uint8_t, kGuidOctets> bytes) {
   std::snprintf(
       buffer.data(), buffer.size(),
       "{%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
-      bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
-      bytes[7], bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13],
+      bytes[3], bytes[2], bytes[1], bytes[0], bytes[5], bytes[4], bytes[7],
+      bytes[6], bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13],
       bytes[14], bytes[15]);
   return buffer.data();
 }

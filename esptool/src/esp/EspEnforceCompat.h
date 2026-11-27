@@ -17,24 +17,28 @@ namespace esptool::esp {
 // blocking guarantee: a type is enforceable only when the driver also
 // dispatches a pre-operation callback that writes a disposition (see the
 // driver-ready deny set below). The client library, however, refuses the
-// enforcing descriptor for every event type except 2000 (naturally), 3007,
-// 8000, and 8001:
+// enforcing descriptor when the kind is nonzero, except for four pairs:
+// 8000 with kind 1, 8001 with kind 2, 2000 with kind 3, and 3007 with kind 4.
 //
 //   espclient_rs::rule::modify::EventModify::from_ffi(out rcx, edx event_type,
 //                                                     r8 kind_desc)
 //
-// accepts 2000 only when the descriptor kind is 3, and returns error tag 5 with
-// code 109 for everything else. The gate is a client build limitation, not a
-// driver limitation, so it can be removed in memory for this process.
+// A kind of 0 stores byte 0 and returns before any event-type compare, so it
+// does not store error 108. Any other nonzero kind stores error 108. The
+// 1,108,088-byte client stored 109 at this gate. The gate is a client build
+// limitation, not a driver limitation, so it can be removed in memory for
+// this process.
 //
-// The verified espclient.dll build is 1,108,088 bytes with
-//   sha256 6ea81fe48b9068ff893ae76ebd00f5e7e1397d422b71ba48477d64a3f5ef73f8
-// EventModify::from_ffi is at RVA 0x484F0. Its event-type check is:
+// The current espclient.dll is 1,115,280 bytes, SHA-256
+// ff6c1d1b1993a5e0091f86f0dcca1291ae0183e600940bfc6e15ecd7573a7b08.
+// Its PE compilation timestamp is 2070-05-17, a reproducible-build stamp.
+// The file was last modified 2026-11-13.
+// EventModify::from_ffi's event-type check on that image is:
 //
-//   RVA 0x48515  81 FA D0 07 00 00   cmpl $0x7d0, %edx   ; event_type vs 2000
-//   RVA 0x4851B  0F 84 07 01 00 00   je   0x180048628   ; FoCreate kind-3 path
+//   RVA 0x3AB47  81 FA D0 07 00 00   cmpl $0x7d0, %edx   ; event_type vs 2000
+//   RVA 0x3AB4D  0F 84 F8 00 00 00   je   FoCreate kind-3 path
 //
-// Rewriting the six bytes at 0x48515 to 39 D2 90 90 90 90 (cmpl %edx,%edx plus
+// Rewriting those six bytes to 39 D2 90 90 90 90 (cmpl %edx,%edx plus
 // four NOPs) forces ZF=1, so the following je is always taken and every event
 // type that reaches the check takes the FoCreate kind-3 path. The patched
 // client then yields the enforcing descriptor, which the driver accepts for the
@@ -80,9 +84,10 @@ inline constexpr std::uint8_t kFromFfiFollowingAnchor[6] = {0x81, 0xFA, 0xBF,
 inline constexpr std::size_t kFromFfiPrecedingMaxDistance = 16;
 inline constexpr std::size_t kFromFfiFollowingMaxDistance = 24;
 
-// Known historical check RVAs (used as candidate search hints, subject to full
-// structural validation):
+// Known check RVAs (used as candidate search hints, subject to full structural
+// validation). A miss falls through to a full executable-section scan.
 inline constexpr std::uintptr_t kKnownCandidateRvas[] = {
+    0x3AB47,  // 1,115,280-byte client, PE timestamp 2070-05-17
     0x48515,  // Build 29641 (1,108,088 bytes)
     0x49C27,  // Build 29667 (1,122,960 bytes)
 };
@@ -160,7 +165,8 @@ inline constexpr std::uint32_t kDriverEnforceCapableBit = 0x02;
 //   mask 0x09 -> 2004, 3009       (bit 0x02 CLEAR)
 //   mask 0x19 -> 3007, 8000, 8001 (bit 0x02 CLEAR; live-recorded)
 //   mask 0x07 -> 9000             (bit 0x02 SET; live-recorded, no DENY callback)
-//   no record -> 3010, 3011, 4001 and any type not listed above (bit 0x02 CLEAR)
+//   mask 0x01 -> 1, 2, 3, 1001, 1002, 3010, 3011, 4001 (bit 0x02 CLEAR)
+//   no record -> any type not listed above (bit 0x02 CLEAR)
 [[nodiscard]] constexpr std::uint32_t DriverEventCapabilityMask(
     std::uint32_t event_type) noexcept {
   // 0x03: process create and file open.
@@ -202,6 +208,16 @@ inline constexpr std::uint32_t kDriverEnforceCapableBit = 0x02;
   // callback writes a disposition for this type.
   if (event_type == kEventBootLoadDriver) {
     return 0x07;
+  }
+  // 0x01 (bit 0x02 CLEAR): thread create, start, and terminate; process
+  // terminate and load-image; filesystem 3010 and 3011; volume dismount.
+  if (event_type == kEventThreadCreate || event_type == kEventThreadStart ||
+      event_type == kEventThreadTerminate ||
+      event_type == kEventProcessTerminate ||
+      event_type == kEventProcessLoadImage ||
+      event_type == kEventFsLockFile + 2 || event_type == kEventFsMax ||
+      event_type == kEventVolumeDismount) {
+    return 0x01;
   }
   return 0;
 }
@@ -281,6 +297,10 @@ static_assert(!IsDriverEnforceCapable(kEventFsQueryOpen),
               "FileQueryOpen record 0x19 must not be driver-enforce-capable");
 static_assert(DriverEventCapabilityMask(kEventBootLoadDriver) == 0x07,
               "BootLoadDriver live record is 0x07");
+static_assert(!IsDriverEnforceCapable(kEventThreadCreate),
+              "thread create record 0x01 must not be driver-enforce-capable");
+static_assert(DriverEventCapabilityMask(kEventVolumeDismount) == 0x01,
+              "volume dismount record is 0x01");
 static_assert(IsDriverEnforceCapable(kEventBootLoadDriver),
               "BootLoadDriver record 0x07 carries the enforce bit");
 static_assert(!IsEnforceCompatEventType(kEventBootLoadDriver),

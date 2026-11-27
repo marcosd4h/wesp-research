@@ -120,10 +120,15 @@ TEST_CASE(
   // mask 0x07 (bit 0x02 SET) -> 9000. Live read 9000={type 9000, caps 0x07,
   // extra 0x00}. Excluded from the compat set via no-disposition-callback.
   CHECK(DriverEventCapabilityMask(9000) == 0x07);
-  // No capability record on this build.
-  CHECK(DriverEventCapabilityMask(3010) == 0);
-  CHECK(DriverEventCapabilityMask(3011) == 0);
-  CHECK(DriverEventCapabilityMask(4001) == 0);
+  // mask 0x01 (bit 0x02 CLEAR). These records exist; they are not absent.
+  CHECK(DriverEventCapabilityMask(1) == 0x01);
+  CHECK(DriverEventCapabilityMask(2) == 0x01);
+  CHECK(DriverEventCapabilityMask(3) == 0x01);
+  CHECK(DriverEventCapabilityMask(1001) == 0x01);
+  CHECK(DriverEventCapabilityMask(1002) == 0x01);
+  CHECK(DriverEventCapabilityMask(3010) == 0x01);
+  CHECK(DriverEventCapabilityMask(3011) == 0x01);
+  CHECK(DriverEventCapabilityMask(4001) == 0x01);
   CHECK(DriverEventCapabilityMask(0) == 0);
 }
 
@@ -171,10 +176,11 @@ TEST_CASE("enforce-compat descriptor fields are kind 3 and size 16") {
   CHECK(offsetof(RuleDescriptor, event_modify_size) == 1092);
   CHECK(offsetof(RuleDescriptor, event_modify_ptr) == 1096);
 
-  // FoCreate and every compat type share the kind-3 AccessMask descriptor.
+  // FoCreate and every compat type use the empty modify kind. The
+  // disposition index is a separate field.
   for (const std::uint32_t type :
        {2000u, 1000u, 2001u, 2002u, 2003u, 3000u, 3008u, 4000u, 4002u}) {
-    CHECK(EnforceModifyKindForEvent(type) == kEventModifyKindFoCreate);
+    CHECK(EnforceModifyKindForEvent(type) == 0);
   }
   // FoCleanup is no longer a compat type, so it falls back to the natural
   // mapping (0: no event modify kind).
@@ -414,6 +420,19 @@ TEST_CASE(
   FakeImage image;
   g_image = &image;
   g_digest[0] ^= 0xFF;  // Arbitrary/new SHA-256
+
+  std::string error;
+  CHECK(ApplyFromFfiCompatPatchWithHooks(TestHooks(), &error));
+  CHECK(error.empty());
+  CHECK(image.SiteMatches(kFromFfiPatchedBytes));
+}
+
+TEST_CASE(
+    "from_ffi compat patch locates the 2026-10-14 client RVA 0x3AB47") {
+  ResetTestHooks();
+  FakeImage image;
+  image.SetupSiteAt(0x3AB47);
+  g_image = &image;
 
   std::string error;
   CHECK(ApplyFromFfiCompatPatchWithHooks(TestHooks(), &error));

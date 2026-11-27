@@ -315,6 +315,13 @@ bool EspSession::ConnectQueueToCallback(QueueNotifyAbi callback,
   return Succeeded(result);
 }
 
+bool EspSession::ConnectAndArm() {
+  if (!ConnectQueueToCallback(&OnQueueNotification, this)) {
+    return false;
+  }
+  return ArmNotification();
+}
+
 bool EspSession::ArmNotification() {
   const auto allocate_fn =
       RequireTyped<AllocateNotificationFn>("EspAllocateEventNotification");
@@ -469,6 +476,10 @@ bool EspSession::ExerciseContextKeys() {
     return false;
   }
   std::array<std::uint32_t, kContextKeyDwords> key_payload{};
+  // Kind 0 is rejected. Kind 4 is the update ContextKeyUpdate::new accepts
+  // without a value blob. Dword 2 is that kind (offset 8). The surrounding
+  // dwords stay inside the client's range checks.
+  key_payload[2] = 4;
   Record("EspSetClientContextKey",
          set_key_fn(AsSharedWrapper(client_handle_), key_payload.data()));
 

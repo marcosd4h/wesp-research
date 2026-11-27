@@ -35,6 +35,9 @@ struct Scratch {
     std::memcpy(wide_name, kDefaultClientNameWide,
                 sizeof(kDefaultClientNameWide));
     FillDefaultByPath(wide_path);
+    // ContextKeyUpdate::new rejects kind 0. Kind 4 is accepted with no
+    // value blob. Dword 2 is the kind (offset 8).
+    context[2] = 4;
   }
 
   static void FillDefaultByPath(wchar_t* dest) {
@@ -337,8 +340,10 @@ void FillByIdReference(const ExportDescriptor& descriptor, Client client,
                                       EspSession& session, Scratch& scratch,
                                       ArgVec& arguments) {
   if (IsQuery(name)) {
-    arguments = {Slot(session.ClientHandle()), 1,
-                 Slot(scratch.properties.data()), Slot(&scratch.handle2)};
+    // Same shape as QueryAllProperties: a count of 0 and a null id list.
+    // A count of 1 with a placeholder id makes EspQueryDesktopProperties
+    // fault the process when a log file is attached.
+    arguments = {Slot(session.ClientHandle()), 0, 0, Slot(&scratch.handle2)};
     return true;
   }
   if (IsSupportProbe(name)) {

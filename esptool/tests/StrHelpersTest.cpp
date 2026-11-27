@@ -25,11 +25,6 @@ namespace {
 
 constexpr char kEAcuteUtf8[] = "\xC3\xA9";
 
-[[nodiscard]] std::array<std::uint8_t, kGuidOctets> SampleGuidBytes() {
-  return {0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x78, 0x90,
-          0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89};
-}
-
 }  // namespace
 
 TEST_CASE("ToUtf8 and ToUtf16 empty ASCII Unicode and round-trip") {
@@ -170,18 +165,19 @@ TEST_CASE("ParseUnsigned decimal hex trim and failure modes") {
   CHECK_FALSE(ParseUnsigned("0xg", out));
 }
 
-TEST_CASE("ParseGuid and FormatGuid string-order hex with no mixed-endian swap") {
+TEST_CASE("ParseGuid and FormatGuid use Windows GUID byte order") {
   static_assert(kGuidOctets == 16);
 
-  const std::array<std::uint8_t, kGuidOctets> expected = SampleGuidBytes();
+  // Memory image of {a1b2c3d4-e5f6-7890-abcd-ef0123456789}.
+  const std::array<std::uint8_t, kGuidOctets> expected = {
+      0xd4, 0xc3, 0xb2, 0xa1, 0xf6, 0xe5, 0x90, 0x78,
+      0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89};
   std::array<std::uint8_t, kGuidOctets> bytes{};
 
   REQUIRE(ParseGuid("{a1b2c3d4-e5f6-7890-abcd-ef0123456789}", bytes));
   CHECK(bytes == expected);
-  CHECK(bytes[0] == 0xa1);
-  CHECK(bytes[1] == 0xb2);
-  CHECK(bytes[2] == 0xc3);
-  CHECK(bytes[3] == 0xd4);
+  CHECK(bytes[0] == 0xd4);
+  CHECK(bytes[3] == 0xa1);
 
   bytes = {};
   REQUIRE(ParseGuid("a1b2c3d4-e5f6-7890-abcd-ef0123456789", bytes));

@@ -90,7 +90,7 @@ Invoke-MonitorTrigger -Title 'filter_reg_delete_rko' -RulesPath (Join-Path $Rule
 ) -Want '1'
 Invoke-MonitorTrigger -Title 'filter_thread_create_thread' -RulesPath (Join-Path $RulesDir 'filter_thread_create_thread.xml') -TriggerLines @(
     "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-ThreadHandle.ps1`""
-) -Want '0' -ExpectEvent '1'
+) -Want '0' -ExpectEvent '2'
 if (-not $script:SkipHeavy) {
     Invoke-MonitorTrigger -Title 'filter_vol_fsctl_disk' -RulesPath (Join-Path $RulesDir 'filter_vol_fsctl_disk.xml') -TriggerLines @(
         (New-PendingTrigger 'volmount')
@@ -257,12 +257,12 @@ Invoke-MonitorTrigger -Title 'deny_file_create_blocks' -RulesPath (Join-Path $Ru
 ) -Want '1' -DurationMs 30000 -TriggerDelaySec 10 -Replace @{ '$nt:C:\tools\esptool-deny\file_target.txt' = ('$nt:' + $realDenyPath) }
 Add-Case 'deny_file_create_file_absent' '0' ([int](Test-Path -LiteralPath $realDenyPath)) 'deny' 'enforcing deny leaves the target absent'
 
-foreach ($denyLeaf in @('deny_process_create.xml', 'deny_fo_open_fileobject_deny.xml', 'deny_registry_object.xml')) {
+foreach ($denyLeaf in @('deny_process_create.xml', 'deny_fo_open_fileobject_deny.xml')) {
     $stem = [System.IO.Path]::GetFileNameWithoutExtension($denyLeaf)
     $title = 'deny_' + $stem
     $unique = New-UniqueRules (Join-Path $RulesDir $denyLeaf)
     if (-not $unique) {
-        Add-Case ($title + '_refused') '0' 1 'deny' $script:LastRulesError
+        Add-Case ($title + '_installs') '0' 1 'deny' $script:LastRulesError
         continue
     }
     $code = Invoke-SystemEsp $title ("--worker rules --no-provision --dll $Dll --rules " + $unique) 30
@@ -271,17 +271,26 @@ foreach ($denyLeaf in @('deny_process_create.xml', 'deny_fo_open_fileobject_deny
     if (Test-Path -LiteralPath $sysOut) {
         $sysText = Get-Content -LiteralPath $sysOut -Raw -ErrorAction SilentlyContinue
     }
+    # Invoke-SystemEsp also writes progress lines, so a successful exit is the
+    # last pipeline object. Comparing that array to 0 yields 0, which is falsy.
+    $exit = $code
+    if ($exit -is [System.Array]) { $exit = @($exit)[-1] }
+    $installed = ([int]$exit -eq 0) -and ($sysText -match 'EspUpdateRules\s+0x00000000')
+    Add-Case ($title + '_installs') '0' ($(if ($installed) { 0 } else { 1 })) 'deny' 'empty modify kind installs without the compat patch'
+}
+$registryDeny = New-UniqueRules (Join-Path $RulesDir 'deny_registry_object.xml')
+if (-not $registryDeny) {
+    Add-Case 'deny_deny_registry_object_refused' '0' 1 'deny' $script:LastRulesError
+} else {
+    $code = Invoke-SystemEsp 'deny_deny_registry_object' ("--worker rules --no-provision --dll $Dll --rules " + $registryDeny) 30
+    $sysOut = Join-Path $OutDir 'sys_deny_deny_registry_object.out'
+    $sysText = ''
+    if (Test-Path -LiteralPath $sysOut) {
+        $sysText = Get-Content -LiteralPath $sysOut -Raw -ErrorAction SilentlyContinue
+    }
     $named = Test-NamedDenyRefuseMarker $sysText
     $got = $(if (($code -eq 1) -and $named) { 0 } else { 1 })
-    $note = 'named-refuse-miss'
-    if ($sysText -match 'the rule document is empty') {
-        $note = 'rule-document-empty'
-    } elseif ($named) {
-        $note = 'enforcing action unavailable without --enforce-compat: fail closed'
-    } elseif ($sysText -match '(?m)^(warning:|fail |rule parse error:).+$') {
-        $note = $Matches[0].Trim()
-    }
-    Add-Case ($title + '_refused') '0' $got 'deny' $note
+    Add-Case 'deny_deny_registry_object_refused' '0' $got 'deny' 'registry deny stays unavailable'
 }
 
 $registryFixture = New-UniqueRules (Join-Path $RulesDir 'deny_registry_create.xml')

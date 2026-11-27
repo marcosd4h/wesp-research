@@ -2,10 +2,7 @@
 <esptool>
   <client name="esptool-filt-thr" altitude="410000"/>
   <rules>
-    <rule name="thr-tid" event="ThreadCreate" eventType="1"
-          lifetime="transient" action="1">
-      <filter type="11" comparand="1" property="1"
-              value="0"/>
-    </rule>
+    <rule name="thr-start" event="ThreadStart" eventType="2"
+          lifetime="transient" action="1"/>
   </rules>
 </esptool>

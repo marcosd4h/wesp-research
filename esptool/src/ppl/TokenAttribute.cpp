@@ -71,6 +71,10 @@ using text::Win32Message;
     std::array<wchar_t, std::size(kWespPermissionAttributeName)>& storage) {
   std::ranges::copy(kWespPermissionAttributeName, storage.begin());
   UNICODE_STRING name{};
+  // 17 wchar characters, not including the NUL. The driver keeps the claim
+  // only when (Length & 0xFFFE) == 0x22 and then compares those 0x22 bytes.
+  static_assert((std::size(kWespPermissionAttributeName) - 1) * sizeof(wchar_t) ==
+                0x22);
   name.Length = static_cast<USHORT>((storage.size() - 1) * sizeof(wchar_t));
   name.MaximumLength = name.Length;
   name.Buffer = storage.data();

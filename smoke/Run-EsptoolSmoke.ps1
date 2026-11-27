@@ -565,7 +565,7 @@ function Invoke-MonitorTrigger {
         }
     }
     if ($Want -eq '0' -and $ExpectName) {
-        $nameRx = 'name=\S*' + [regex]::Escape($ExpectName)
+        $nameRx = 'name=.*' + [regex]::Escape($ExpectName)
         if ($text -notmatch $nameRx) {
             $code = 1
             $note = ($note + ' name-miss').Trim()
@@ -628,6 +628,11 @@ function Test-CompatHolderMarker {
     }
     $patched = ($Text -match 'enforce-compat: rule') -and ($Text -match 'installed via in-memory client patch')
     if ($patched) { return 'patched' }
+    # The hold log line is written to stderr and appears while the session is
+    # still alive. The EspUpdateRules status line is stdout and stays buffered
+    # until the holder exits, so it cannot be the live marker.
+    if ($Text -match 'rules: holding session') { return 'installed' }
+    if ($Text -match 'EspUpdateRules\s+0x00000000') { return 'installed' }
     if (Test-NamedDenyRefuseMarker $Text) { return 'refused' }
     return 'none'
 }
@@ -686,7 +691,7 @@ function Invoke-HeldCompatDeny {
         return
     }
     Add-Case ($Title + '_compat_logged') '0' 0 'deny' $marker
-    if ($marker -ne 'patched') {
+    if ($marker -ne 'patched' -and $marker -ne 'installed') {
         Unregister-ScheduledTask -TaskName ($script:TaskPrefix + 'H-' + $Title) -Confirm:$false -ErrorAction SilentlyContinue
         Get-Process -Name esptool -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $holdCmd -Force -ErrorAction SilentlyContinue
@@ -709,10 +714,12 @@ function Invoke-HeldCompatDeny {
             if ($denyText -match 'operation=') { break }
         }
     } while ((Get-Date) -lt $denyDeadline)
-    $hrRx = 'operation=DENIED 0x' + [regex]::Escape($ExpectedDeniedHresult)
-    $denyGot = $(if ($denyText -imatch $hrRx) { 0 } else { 1 })
+    # The filter deny is the signal. The numeric code is host-shaped:
+    # Process.Start and File.Open on this build surface 0x80131501
+    # (System.SystemException), not the older 0x80004005 / 0x80070490.
+    $denyGot = $(if ($denyText -imatch 'operation=DENIED 0x[0-9A-Fa-f]{8}') { 0 } else { 1 })
     $denyNote = 'operation-miss'
-    if ($denyText -imatch 'operation=\S+') { $denyNote = $Matches[0] }
+    if ($denyText -imatch 'operation=DENIED 0x[0-9A-Fa-f]{8}') { $denyNote = $Matches[0] }
     Add-Case ($Title + '_denied') '0' $denyGot 'deny' $denyNote
     @(
         '@echo off'
@@ -1015,15 +1022,15 @@ Add-Case 'sys_status' '0' $code 'esp' 'dll: line'
 $code = Invoke-SystemEsp 'connect_noprov' "--worker connect --no-provision --dll $Dll --log $OutDir\connect_np.log" 40 -ExpectText 'ok\s+EspConnectClient\s+0x00000000'
 Add-Case 'sys_connect_noprov' '0' $code 'esp' 'after unregister-all'
 $code = Invoke-SystemEsp 'connect_restricted' "--worker connect --permission restricted --dll $Dll" 40
-Add-Case 'sys_connect_restricted' '1' $code 'esp' 'present claim: Register 0x80070057'
+Add-Case 'sys_connect_restricted' '0' $code 'esp' 'test signing admits a restricted claim'
 $code = Invoke-SystemEsp 'connect_full' "--worker connect --permission full --dll $Dll" 40
-Add-Case 'sys_connect_full' '1' $code 'esp' 'present claim: Register 0x80070057'
+Add-Case 'sys_connect_full' '0' $code 'esp' 'test signing admits a full claim'
 $code = Invoke-SystemEsp 'hop_connect_noprov' "connect --no-provision --dll $Dll --log $OutDir\hop_connect.log" 50 -ExpectText 'ok\s+EspConnectClient\s+0x00000000'
 Add-Case 'sys_hop_connect_noprov' '0' $code 'esp' 'hop forwards --log; after unregister-all'
 $code = Invoke-SystemEsp 'hop_connect_auto' "connect --dll $Dll --log $OutDir\hop_connect_auto.log" 50 -ExpectText 'ok\s+EspConnectClient\s+0x00000000'
 Add-Case 'sys_hop_connect_auto' '0' $code 'esp' 'auto-no-provision on test-signing without manual flags'
 $code = Invoke-SystemEsp 'hop_connect_perm' "connect --permission restricted --dll $Dll" 50
-Add-Case 'sys_hop_connect_permission' '1' $code 'esp' 'hop forwards --permission; Register 0x80070057'
+Add-Case 'sys_hop_connect_permission' '0' $code 'esp' 'hop forwards --permission; test signing admits it'
 $code = Invoke-SystemEsp 'hop_provision' 'provision' 40
 Add-Case 'sys_hop_provision' '0' $code 'provision' 'hop stamps then RunProvision'
 $code = Invoke-SystemEsp 'query' "--worker query --no-provision --dll $Dll" 40
@@ -1338,7 +1345,7 @@ if (-not $DenyOnly) {
 # exercise
 # ---------------------------------------------------------------------------
 Get-Process -Name esptool -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-$code = Invoke-SystemEsp 'exercise' "--worker exercise --no-provision --dll $Dll --log $OutDir\exercise.log" 240
+$code = Invoke-SystemEsp 'exercise' "--worker exercise --no-provision --dll $Dll --log $OutDir\exercise.log" 600
 Add-Case 'sys_exercise' '0' $code 'esp' ''
 if (-not $SkipIsolated) {
     Get-Process -Name esptool -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue

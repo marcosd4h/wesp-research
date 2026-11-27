@@ -525,43 +525,6 @@ InstallStatus EspSession::InstallRules(const model::RuleDocument& document) {
     descriptor.event_type = spec.eventType;
     descriptor.action_selector = selector;
     if (selector == kActionRewrite) {
-      const bool compat = IsEnforceCompatEventType(spec.eventType);
-      std::uint32_t kind = EventModifyKindForEvent(spec.eventType);
-      if (compat) {
-        // The unpatched client's EventModify::from_ffi builds the enforcing
-        // descriptor only for FoCreate (2000) and for 3007/8000/8001. The
-        // --enforce-compat opt-in applies an in-memory patch so every
-        // driver-ready type takes the FoCreate kind-3 path.
-        if (!enforce_compat_) {
-          Warn("rule '" + label + "': event type " +
-               std::to_string(spec.eventType) +
-               " needs the espclient.dll enforce-compat patch; re-run with "
-               "--enforce-compat to install this deny rule");
-          all_ok = false;
-          continue;
-        }
-        if (!EnsureEnforceCompatPatch()) {
-          Warn("rule '" + label +
-               "': the enforce-compat patch is unavailable (" +
-               enforce_compat_error_ + "); refusing the deny rule");
-          all_ok = false;
-          continue;
-        }
-        // The patched client routes every compat type through from_ffi's
-        // FoCreate arm, which requires the kind-3 AccessMask descriptor.
-        kind = kEventModifyKindFoCreate;
-        patched_install = true;
-      } else if (kind == 0) {
-        // EspCreateRule rejects the enforcing selector with a zero event modify
-        // kind (E_INVALIDARG). Refuse early with a named diagnostic instead of
-        // installing a rule that cannot enforce.
-        Warn("rule '" + label + "': event type " +
-             std::to_string(spec.eventType) +
-             " has no event modify kind; the enforcing action is unavailable "
-             "for this event type");
-        all_ok = false;
-        continue;
-      }
       if (!SupportsEnforcePayload(spec.eventType)) {
         // 3007, 8000, and 8001 have capability bit 0x02 clear (live 0x19), so
         // the driver cannot enforce them; 5000/6000 have the bit but no
@@ -574,22 +537,27 @@ InstallStatus EspSession::InstallRules(const model::RuleDocument& document) {
         all_ok = false;
         continue;
       }
-      std::uint32_t disposition_param =
-          spec.modify_kind_override.value_or(kind);
+      // Kind 0. A restricted client rejects the kind-3 access-mask payload
+      // (event 2000: access denied; every other type: invalid parameter).
+      const std::uint32_t kind = EnforceModifyKindForEvent(spec.eventType);
+      // Default disposition is not-found (client value 3, kernel index 2).
+      // Values 4 and 5 pass the client and are rejected by the driver.
+      std::uint32_t disposition_param = spec.modify_kind_override.value_or(3);
+      if (disposition_param < 1 || disposition_param > 3) {
+        Warn("rule '" + label + "': disposition " +
+             std::to_string(disposition_param) +
+             " is outside 1..3 (virus, access denied, not found)");
+        all_ok = false;
+        continue;
+      }
       // +1112 low dword is the action disposition selector (1=virus, 2=access
       // denied, 3=not found). A leftover queue pointer here is tag 89. High
       // bits stay 0 so CreateRule does not treat it as a queue handle.
       descriptor.event_queue =
           std::bit_cast<void*>(static_cast<std::uintptr_t>(disposition_param));
-      access_masks_.push_back(AccessMaskModification{});
-      EventModifyBlob header{};
-      header.count = 1;
-      header.entries = &access_masks_.back();
-      event_modify_blobs_.push_back(header);
-      // +1088 is from_ffi kind (3 for 2000), not the AccessMask count.
       descriptor.event_modify_count = kind;
-      descriptor.event_modify_size = kEventModifyAccessMaskBytes;
-      descriptor.event_modify_ptr = &event_modify_blobs_.back();
+      descriptor.event_modify_size = 0;
+      descriptor.event_modify_ptr = nullptr;
     } else if (selector == kActionMatchSubrules) {
       const void* array = kEmptySubruleArray;
       std::uint32_t count = 0;

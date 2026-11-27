@@ -39,7 +39,7 @@
 
 ## Overview
 
-The Windows Endpoint Security Platform (WESP) is an operating system subsystem introduced in Windows 11 Insider Preview builds (25H2). This specification describes reference build 10.0.29667. It provides endpoint security products with a unified, kernel-level activity telemetry pipeline and real-time policy enforcement capabilities.
+The Windows Endpoint Security Platform (WESP) is an operating system subsystem introduced in Windows 11 Insider Preview builds (25H2). This specification describes the image compiled on 2026-10-14 and extracted from Windows 11 build 10.0.29712. It provides endpoint security products with a unified, kernel-level activity telemetry pipeline and real-time policy enforcement capabilities.
 
 WESP operates as a dual-mode platform combining non-blocking event observation with pre-operation interception and final in-kernel disposition. In observation mode, intercepted activity is delivered to user-mode consumers asynchronously without stalling system I/O. In enforcement mode, pre-operation callbacks evaluate policy within the kernel and return an immediate, final disposition to Filter Manager before the intercepted operation completes.
 
@@ -151,7 +151,7 @@ sequenceDiagram
         Note over Agent,Driver: Control Plane: Authentication, Registration, and Rule Deployment
         Agent->>Client: EspConnectClient(ClientGuid)
         Client->>Port: FilterConnectCommunicationPort(Opcode 3)
-        Port->>Driver: Verify Token (WESP://Permission), PPL, and Capabilities
+        Port->>Driver: Query code integrity, then the token and the protection check
         Driver-->>Client: Session Port Established (Cookie 1)
         Agent->>Client: EspUpdateRules(RuleSet)
         Client->>Client: Compile Predicates to ROBDD Nodes (Unique Table)
@@ -216,7 +216,7 @@ The architecture of WESP is governed by six core architectural principles:
 - **Hierarchical Evaluation Order**: In-path evaluation enforces strict ordering: connected clients evaluate in descending altitude order; within a client, rules partition by event type and evaluate by explicit order keys, resolving ties by insertion order.
 - **Stable Object Identity Abstraction**: Kernel virtual addresses are shielded from user space through opaque 64-bit event object identifiers drawn from a monotonic counter, maintaining stable identity across the lifetime of held references.
 - **Quota-Driven Backpressure**: Kernel notification queues enforce strict memory quotas computed as a 4,096-byte baseline per notification plus 65,536 bytes per variable payload element. Under queue saturation, subsequent telemetry is dropped to protect host non-paged pool memory.
-- **Multi-Layered Trust Boundary**: Access to the platform is guarded by a multi-stage authorization sequence combining communication port access control, token security attributes (`WESP://Permission`), Protected Process Light verification, an altitude-sorted allowlist, and per-message capability gates.
+- **Multi-Layered Trust Boundary**: Access to the platform is guarded by port access control, a code-integrity query, the `WESP://Permission` token attribute, the protection check, an altitude-sorted allowlist, and per-message capability gates.
 
 ### Specification Scope and Purpose
 
@@ -224,12 +224,13 @@ This document establishes the self-contained high-level architectural specificat
 
 ### Build Provenance and Target Environment Identity
 
-Analysis of WESP spans two specific Windows 11 Insider Preview builds. Every empirical claim in this specification is grounded in one of these two targets:
+The current specification is grounded in the extraction from Windows 11 build 10.0.29712. `wesp.sys` and `wesp_elam.sys` carry PE compile time 2026-10-14. `espclient.dll` carries PE compile time 2070-05-17. Builds 10.0.29641 and 10.0.29667 are prior hosts. Where this image differs from those hosts, the text states the current behavior.
 
-| Target Identifier                 | Operating System Build | Binary Under Test                                             | File Size                 | Verified Functionality                                                                                                                                                                            |
-| :-------------------------------- | :--------------------- | :------------------------------------------------------------ | :------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Enforcement Verification Host** | `10.0.29641.0`         | `wesp.sys` / `espclient.dll`                                  | 4,223,608 B / 1,108,088 B | Dynamic kernel debugging (`kd.exe`) host: two-sided gate intersection, native `2000` FoCreate deny (`0x80070490`), `--enforce-compat` process create deny (`ERROR_NOT_FOUND`), and disposition tables. |
-| **Reference Build**               | `10.0.29667.1000`      | `wesp.sys` / `espclient.dll` (file version `0.1.0.156346177`) | 4,338,320 B / 1,122,960 B | Primary reference                                                                                                                                                                                 |
+| Target Identifier | Operating System Build | Binary Under Test | File Size | Identity |
+| :---------------- | :--------------------- | :---------------- | :-------- | :------- |
+| **Current reference** | `10.0.29712.1013` (`ntoskrnl.exe`) | `wesp.sys` / `wesp_elam.sys` compiled 2026-10-14; `espclient.dll` PE timestamp 2070-05-17; file version `0.1.0.0` | 4,151,432 B / 1,464,240 B / 1,115,280 B | Primary reference. `wesp.sys` has 4,093 functions and 50 exports. `espclient.dll` exports the same 120 C functions. |
+| **Prior enforcement host** | `10.0.29641.0` | `wesp.sys` / `espclient.dll` | 4,223,608 B / 1,108,088 B | Earlier live deny checks. |
+| **Prior static reference** | `10.0.29667.1000` | `wesp.sys` / `espclient.dll` (file version `0.1.0.156346177`) | 4,338,320 B / 1,122,960 B | Earlier static reference. |
 
 ### Dual-Language Architecture and Schema Invariants
 
@@ -505,7 +506,7 @@ The enumeration kinds share byte-identical request and reply layouts.
 - **Reader and Writer Contracts**: Binary decoding uses a three-word cursor tracking base, length, and offset. Cursor additions enforce overflow checks before advancing. Unaligned wide-character reads are rejected.
 - **Counted Arrays**: Enumerate responses append an unsigned 32-bit element count to the tail of the data buffer (`buffer[size - 4]`).
 - **Zero-Copy Invariant Validation**: Enum fields are validated using `is_bit_valid` predicates generated by `zerocopy`. Unrecognized discriminants fail parsing before reaching the rule engine.
-- **Magic Header Invariants**: Stored filter definitions (`StoredFilter`) and stored context keys (`StoredContextKeyUpdates`) require a 32-bit magic header (`0x57455350` / ASCII `"WESP"`) and version `1`.
+- **Persisted TLV records**: On-disk rule, client, collection, and queue payloads are `REG_BINARY` TLV records. Each record starts with a 16-bit version tag that must be 0, then a 32-bit length, then the payload. A nonzero tag is rejected. There is no `layout` version other than 0, and these blobs do not carry the 32-bit `WESP` magic used by older notes.
 - **Message-to-Rule Deserialization**: The reference build deserializes a rule-update batch through `RuleUpdateCommand_::try_from_message`, which dispatches on the command tag and calls `Rule::from_message` for the rule body and `RuleAction_::from_incoming` for the action list. `Rule::from_message` reads context-key updates, the notification configuration, event-object sources, access-mask modifications, and the predicate via `stored_predicate_from_msg`. That routine dispatches on the predicate property and comparison RHS kinds to per-comparand parsers (`stored_numeric_comparand_from_msg`, `stored_binary_comparand_from_msg`, `stored_string_comparand_from_msg`, `stored_boolean_comparand_from_msg`) and to `read_numeric_transforms`, which parses the 16-byte `NumericTransform` operator/operand list. Enum discriminants are validated by `is_bit_valid` predicates and, in the zero-copy reader (`Reader::read_zerocopy_*`), by bit-test predicates over the operator tag set.
 - **Structured Probe-and-Copy Primitives**: The probe layer is expressed as `probe_and_read_vec_u8_` and `probe_and_read_vec_u16_` (null check, `probe_for_read` over the full byte range, checked allocation, `copy_user_memory`, and, for `u16`, an alignment re-check) plus `probe_and_read_with_*` monomorphs over typed wire structs. `read_numeric_transforms` rejects a count at or above `2^60` with `STATUS_INTEGER_OVERFLOW` (`0xC0000095`).
 
@@ -525,7 +526,7 @@ The kernel communication port callback enforces strict memory validation before 
 
 ## Driver Lifecycle, Global State, and Publication Barriers
 
-The `wesp.sys` driver initializes through an ordered sequence: the `DriverEntry` wrapper initializes the stack cookie and delegates to the Rust driver initialization entry point, which verifies Code Integrity state, then opens its communication port, then registers kernel callbacks. `DriverEntry` is the PE entry point (export ordinal 1); `main` returns a Rust `Result` out-struct whose result status byte selects `Ok` (1, publish globals) or `Err` (2, return the NTSTATUS in the error status field with no globals written).
+The `wesp.sys` driver initializes through an ordered sequence: the `DriverEntry` wrapper initializes the stack cookie and delegates to the Rust driver initialization entry point, which checks safe mode and feature `54098957`, then opens its communication port, then registers kernel callbacks. `DriverEntry` does not query code integrity. `DriverEntry` is the PE entry point (export ordinal 1); `main` returns a Rust `Result` out-struct whose result status byte selects `Ok` (1, publish globals) or `Err` (2, return the NTSTATUS in the error status field with no globals written).
 
 ### Driver Initialization Sequence
 
@@ -545,14 +546,14 @@ The entry steps run in the fixed order below. A step that fails returns an `Err`
 Before filter registration, the driver performs state initialization in the following order (step 1 above runs first inside this phase; step 2 is built last, just before step 3):
 
 - Arms the ETW rundown guard (compare-exchange 0 to 1, store 2) and registers the ETW provider.
-- Runs the Code Integrity probe to set the test-sign gate.
+- Does not query code integrity. That 8-byte query runs on the connect path, before the token walk.
 - Probes the optional Policy key: a read-only `ZwOpenKey` (`KEY_READ` `0x20019`) issued from two sites, whose status serves only as a close guard and whose handle is never queried. No code path creates the key, and observation on a real VM reports the Policy key absent across connect, persist, and reboot legs.
 - Allocates the object-identity hash tables and the engine core (272-byte `EventObjectManager` pool allocation, tag `rust`).
-- Opens its service key under `\Registry\Machine\System\CurrentControlSet\Services\Wesp` (access `0xF003F`; deployed state: boot-start driver in group `FSFilter Anti-Virus` with a `FltMgr` dependency; distinct from the persisted-store root).
-- Creates two built-in `ClientObject`s named `internal_client0` (15-byte name, both with the create flag set).
-- Seeds internal rules `7000` (`REG_CREATE_KEY`) and `7001` (`REG_OPEN_KEY`) through `InternalClient::persisted_store_rule`.
+- Opens policy state under `\Registry\Machine\System\Wesp`. The persisted store and the boot-identity key live under that root, not under `CurrentControlSet\Services\Wesp`.
+- Creates two built-in client objects. One name is the 15-character string `internal_client`. The second name is a single character taken from the same name buffer. The name `internal_client0` is not present.
+- Seeds internal rules `7000` (`REG_CREATE_KEY`) and `7001` (`REG_OPEN_KEY`) through `InternalClient::protected_path_rule`, then calls `update_rules`. When the update result is not 3, `apply_counter_changes` runs.
 - Registers the DriverEntry thread as a trusted thread via `InternalClient::register_trusted_thread`, binding the calling thread to a `ThreadEventObjectRef` keyed by thread object and create time.
-- Loads persisted clients from the `PersistedStore\Clients` subtree (missing key treated as empty; per-client `Version == 1` check), applying counters through the load loop.
+- Loads persisted clients from `\Registry\Machine\System\Wesp\PersistedStore\Clients`. The store `Version` value must be 0. Each client payload is one TLV blob. A missing store is treated as empty.
 
 The persist load completes before `FltRegisterFilter` runs.
 
@@ -573,14 +574,16 @@ participant State as wesp.sys<br/>Global Driver State<br/>(EspState / EspCore)
         OS->>Driver: DriverEntry(DriverObject, RegistryPath)
         activate Driver
         Driver->>Driver: EtwRegister(ProviderId)<br/>Publish Traits via EtwSetInformation
-        Driver->>Driver: RtlQueryFeatureConfiguration(Feature 63778910)<br/>Evaluate Enable Bits into Gate Byte
-        alt Feature Enabled
-            Driver->>Driver: Set gate byte = 1 (Proceed)
-        else Feature Disabled
+        Driver->>Driver: Refuse safe mode (0xC000035F)<br/>RtlQueryFeatureConfiguration(Feature 54098957)
+        alt status is 0 and (flags & 0x30) == 0x10
             Driver->>Driver: Abort load (0xC00000BB)
+        else status is 0x80000022
+            Driver->>Driver: Leave gate byte unchanged and continue
+        else other status, or success with any other mask
+            Driver->>Driver: Set gate byte = 1 and continue
         end
-        Driver->>Driver: ZwCreateKey(ServiceKey)<br/>\\Registry\\Machine\\System\\CurrentControlSet\\Services\\Wesp
-        Driver->>Driver: Create 2 "internal_client0" ClientObjects<br/>Seed rules 7000/7001, deltas discarded, slots stay zero
+        Driver->>Driver: Open \\Registry\\Machine\\System\\Wesp
+        Driver->>Driver: Seed rules 7000/7001<br/>update_rules then apply_counter_changes
         Driver->>Driver: Load persisted clients from PersistedStore\\Clients<br/>apply_counter_changes
         Driver->>FltMgr: FltRegisterFilter(<br/>  FLT_REGISTRATION: 5 Context Types,<br/>  No-Unload Policy, NPFS/MSFS + DAX Support<br/>)
         activate FltMgr
@@ -621,11 +624,11 @@ participant State as wesp.sys<br/>Global Driver State<br/>(EspState / EspCore)
 
 ### Boot-State Arming Gate
 
-At driver load, `wesp.sys` probes the boot configuration using `RtlQueryFeatureConfiguration` with feature identifier `63778910`.
+`DriverEntry` returns `0xC000035F` when `InitSafeBootMode` is set, before any feature query. It then calls `RtlQueryFeatureConfiguration` with feature identifier `54098957`.
 
-The driver evaluates the returned enable bits into a gate byte: feature enabled yields `1` (proceed); feature disabled (`0`) aborts driver load with `0xC00000BB` (`STATUS_NOT_SUPPORTED`).
+A successful `RtlQueryFeatureConfiguration` aborts load with `0xC00000BB` (`STATUS_NOT_SUPPORTED`) only when `(configuration flags & 0x30) == 0x10`. A successful query with any other masked value continues. Any status other than success and other than `0x80000022` (`STATUS_NO_DATA_DETECTED`) continues. The same feature identifier and the same compare gate `wesp_elam.sys`.
 
-`ZwQuerySystemInformation` with information class `0x67` (System Code Integrity Information) no longer arms the driver at load. That call now occurs only in `connect::setup`, where it enforces the connect-time code-integrity checks (the PPL-or-CI fallback path).
+`ZwQuerySystemInformation` with information class `0x67` (System Code Integrity Information) does not run in `DriverEntry`. The connect path issues that 8-byte query before it walks the token.
 
 The gate byte governs driver load. Enforcement callbacks separately wait on a readiness flag reading `2` before executing (see Publication Barriers):
 
@@ -638,13 +641,13 @@ This check is distinct from caller authentication: it validates whether the kern
 
 The reference build contains a boot-generation recovery gate and a Windows Notification Facility (WNF) subscription. The two mechanisms detect a reboot and discard stale persisted client state before rule evaluation begins.
 
-**WNF BootMonitor subscription.** During `DriverEntry`, after the feature gate passes, the driver subscribes to a WNF state whose 64-bit state name is `0x418B0D3EA3BC0875` (a member of the `WNF_BOOT` state family; the low half `0xA3BC0875` matches the boot-state marker, and the state is absent from public WNF name tables). The subscription callback `wnf::closure_trampoline` (function ID 3428) forwards the state payload through a Rust closure registered at connect time. When the queried state payload is exactly 4 bytes with first DWORD `3`, the driver calls `ClientPersistedStore::set_boot_id` (ID 2429), which writes the current `KUSER_SHARED_DATA.BootId` as a 4-byte `boot_id` value under `HKLM\SYSTEM\CurrentControlSet\Services\Wesp\PersistedStore`. The subscription stays armed while the boot state has not yet reached `3` (an early-boot load) and is torn down on `BootMonitor` drop and on `DriverEntry` cleanup. The WNF channel is distinct from the startup feature gate `RtlQueryFeatureConfiguration(63778910)`: the feature gate selects whether the driver runs, while the WNF subscription selects when the driver refreshes its persisted boot identity.
+**WNF boot subscription.** After the feature gate, `DriverEntry` subscribes to a boot WNF state. When the payload length is 4 and the first dword is 3, `wesp.sys` writes the live `KUSER_SHARED_DATA.BootId` as `boot_id` under `HKLM\SYSTEM\Wesp\Boot`. `wesp_elam.sys` does not write `boot_id`. The numeric WNF state name from the 10.0.29667 notes is not present as an immediate in this image. The feature gate decides whether the driver loads. The WNF subscription decides when `boot_id` is refreshed.
 
-**Reboot detection and store recovery.** After the WNF query, `main` reads the persisted `boot_id` value and compares it against the live `KUSER_SHARED_DATA.BootId`. The driver loads the persisted store only when the stored value equals the current value or the immediately preceding value (a one-boot-attempt tolerance); otherwise, or when the value is missing or not a `REG_DWORD`, it calls `RecoveryMonitor::recover_persisted_store` (ID 3412). That routine registers a trusted thread, opens `HKLM\SYSTEM\CurrentControlSet\Services\Wesp\PersistedStore` with `KEY_ALL_ACCESS`, and recursively deletes every subkey by re-enumerating index `0` until the key is empty. Recovery is destructive and terminal: stale or partially written state is discarded, no rules are re-seeded or re-loaded, and the driver proceeds to `FltRegisterFilter` with an empty store.
+**Reboot detection and store recovery.** `recovery_needed` reads the stored boot value and compares its data length with 4. It does not require the registry type to be `REG_DWORD`. The distance is `BootId` minus the stored id when the stored id is less than or equal to `BootId`. When the stored id is ahead of `BootId`, the subtrahend is 0. Recovery runs when that distance is 4 or greater, and when the value is missing or not 4 bytes long. There is no `recover_persisted_store` routine and no one-boot tolerance. `init_core` deletes the `Version` value and the subtree, then creates the store again with `Version` equal to 0, when recovery is required and when the open result is layout error 26. Any other open failure is returned as an NTSTATUS and does not rebuild the store. `DriverEntry` returns `0xC0000489` only when `BootMarker` was created on this call and the persisted-client read fails or returns an empty set. Opening an existing `BootMarker` does not take that failure path.
 
-**Persisted client load.** When the `boot_id` gate passes, `PersistedStateLoader::read_clients` (ID 2912) enumerates `PersistedStore\Clients`, converting each GUID subkey into a descriptor carrying the `version` DWORD (must equal `1` when present and typed), the `altitude` string, and the `client_name` string. `ClientManager::load_persisted_clients` (ID 3291) then materializes each descriptor through `load_client`, reading the per-client `Rules`, `Collections`, and event-queue subkeys and applying per-event-type counter deltas through `RegisteredClients::update_rules_for`. The per-client `version` gate guards individual records; the `boot_id` gate guards the whole store.
+**Persisted client load.** When the boot-id gate passes, the driver enumerates `PersistedStore\Clients`. Each GUID subkey holds a TLV blob with the altitude and client-name strings. There is no per-client `version` DWORD that must equal 1. The store `Version` dword must be 0. `boot_id` is not stored in this subtree.
 
-Per-rule records under `Rules\{rule-guid}` carry `version` (REG_DWORD, must equal `1`), `event_type` (REG_DWORD), `lifetime` (REG_DWORD; `0` transient, `1` persistent), `order_group` (REG_QWORD), `enabled` (REG_DWORD), `flags` (REG_DWORD), and `is_top_level` (REG_DWORD), plus a 32-byte `action` REG_BINARY and optional `filter` and `modify` REG_BINARY values. The `action` deserializer requires exactly 32 bytes with a leading QWORD selector that must not exceed 8; selector 3 additionally requires the final QWORD to be less than 5. Values outside these bounds return `STATUS_INVALID_PARAMETER`.
+Per-rule records under `Rules\{rule-guid}` are TLV `REG_BINARY` values, not a set of `REG_DWORD` fields named `version`, `lifetime`, and `order_group`, and not a fixed 32-byte `action` blob. The version tag must be 0.
 
 ### Filter Manager Registration Contract
 
@@ -685,7 +688,7 @@ Two properties follow. First, the gate is a conjunction: a callback proceeds whe
 
 The gate applies to pre-operations. Post-operation callbacks do not re-check the counters; they consume their correlation record instead. The object-manager post callback uses its `CallContext`, and the registry post classes use `get_post_correlation`.
 
-The driver also seeds two rules without a port client. The two built-in `internal_client0` objects register internal rules `7000` (`REG_CREATE_KEY`) and `7001` (`REG_OPEN_KEY`) at boot through `InternalClient::persisted_store_rule`, which builds the `Rule` Arc without calling `update_rules` or `apply_counter_changes` (its outgoing calls contain neither call; the single `main` `apply_counter_changes` invocation in the persisted-client load path serves the persisted-client load loop). The only `apply_counter_changes` invocation locations are the persisted-client load loop and the unregister path, so on a clean, persist-empty boot the registry create-key and open-key slots (the active registry create and open event counters) remain zero and those two registry pre-operations take the early-out. Client-identity creation consequently has a second route that does not pass the port gates. `InternalClient::persisted_store_rule` scopes the seeded rules with a `StoredPredicate` path pattern of `\Registry\Machine\System\ControlSet*\Services\Wesp\PersistedStore*`, so those rules match only the persisted-store subtree. The seeded rules are present in the per-type buckets on the two `internal_client0` objects, but with the active registry create and open event counters at zero the counter gate early-outs before matching; the driver's own store writes run on trusted threads.
+The driver also seeds two rules without a port client. The two built-in client objects register internal rules `7000` (`REG_CREATE_KEY`) and `7001` (`REG_OPEN_KEY`) at boot through `InternalClient::protected_path_rule`, which then calls `update_rules` and, when the result byte is not 3, `apply_counter_changes`. A predicate byte of 0 increments the selected counter slot. A predicate byte of 2 skips the add. The full path pattern is not stored as one string literal in this image, so the old `\Registry\Machine\System\ControlSet*\Services\Wesp\PersistedStore*` scope is not the current literal. Client-identity creation still has a route that does not pass the port gates. The driver's own store writes run on trusted threads.
 
 ### Context Type Registrations
 
@@ -711,7 +714,7 @@ No file or volume context is registered.
 
 ### Instance Attachment and Data-Scan Enlistment
 
-Filter Manager invokes the instance setup callback when `FltStartFiltering` walks the live volumes and when a volume arrives later. The callback invokes `EspFltInstanceSetup` only when the Code Integrity gate is `2`, propagates a negative result, and normalizes any non-negative result to `0`. When the gate is not `2`, the callback returns `STATUS_SUCCESS` and the instance attaches without the engine context. When the gate is `2`, `EspFltInstanceSetup` refuses attachment with `STATUS_FLT_DO_NOT_ATTACH` (`0xC01C000F`) in three cases: the volume is already on the engine instance list, the instance-context allocation fails, or the volume carries Cluster Shared Volumes. The Cluster Shared Volumes refusal applies to NTFS and to filesystem type 28 (tentatively ReFS per WDK documentation; no corresponding literal in the binary). The driver does not reject Named Pipe, Mailslot, or MUP volumes; combined with the `SUPPORT_NPFS_MSFS` registration flag, it attaches to NPFS, MSFS, disk filesystems, and MUP. The teardown-complete and transaction callbacks also execute only when the gate equals `2`.
+Filter Manager invokes the instance setup callback when `FltStartFiltering` walks the live volumes and when a volume arrives later. The callback always calls `EspFltInstanceSetup`. A negative status is returned unchanged, and a non-negative result is normalized to `0`. `EspFltInstanceSetup` refuses attachment with `STATUS_FLT_DO_NOT_ATTACH` (`0xC01C000F`) when the volume is already on the engine instance list, the instance-context allocation fails, or the volume carries Cluster Shared Volumes. The compare against 2 in that function is the NTFS filesystem type, not a code-integrity gate. The driver does not reject Named Pipe, Mailslot, or MUP volumes; combined with the `SUPPORT_NPFS_MSFS` registration flag, it attaches to NPFS, MSFS, disk filesystems, and MUP. The instance query-teardown callback always returns `STATUS_FLT_DO_NOT_DETACH` (`0xC01C0010`).
 
 On a successful instance-context allocation, the driver calls `FltRegisterForDataScan` (resolved via `EspFltGetSystemRoutines` into the data-scan registration routine pointer) for volumes whose filesystem type passes the bitmask `0x1840203C` and whose type is at most `0x1C`. A zero return sets bit `2` of the instance flags field. This is the only extra Filter Manager enlistment after `FltRegisterFilter`; it is per volume and is not a second filter registration. `FltCreateSectionForDataScan` and `FltCloseSectionForDataScan` are resolved at initialization (into the data-scan section-creation routine pointer and the data-scan section-close routine pointer (the second routine of the pair)) but are never invoked. Transaction enlistment happens on first sight of each `KTRANSACTION` via `FltEnlistInTransaction` with mask `0x4000000C` (commit, rollback, commit-finalize); `TmEnableCallbacks` is not imported. The instance query-teardown callback always returns `STATUS_FLT_DO_NOT_DETACH` (`0xC01C0010`), so a user-mode detach request cannot remove an instance.
 
@@ -732,7 +735,7 @@ The driver publishes its global state through readiness bytes paired with `EX_RU
 | Byte                                                  | Armed when                                              | Callback family that waits on it                                                                                                                      |
 | ----------------------------------------------------- | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
 | the filesystem/registry/object-manager readiness flag | After `CmRegisterCallbackEx` and `EspState` allocation  | Filesystem, registry, and object-manager pre-operations; ELAM drain thread                                                                            |
-| the test-sign gate byte                         | After the Code Integrity probe                          | Checked (not waited) by the `Mp*`, `cm::*`, `ps::*`, and `ob::*` engines                                                                                                                      |
+| the test-sign gate byte                         | Set from the connect-path code-integrity query          | Checked (not waited) by the `Mp*`, `cm::*`, `ps::*`, and `ob::*` engines                                                                                                                      |
 | the process/thread/image notify readiness flag        | After `EspCore` allocation                              | Process, thread, and image notify routines                                                                                                            |
 | the ETW rundown guard                                 | Before `EtwRegister` (compare-exchange 0 to 1, store 2) | ETW write paths contain no wait on the ETW rundown guard; the paths use level guards instead; the barrier is the guard transition and rundown pairing |
 
@@ -779,7 +782,7 @@ The `wesp.sys` driver establishes interception hooks across multiple Windows exe
   - Subsystem Threads (type 1): Intercepts user-mode subsystem threads, generating `ThreadCreate` and `ThreadTerminate` events. It evaluates thread process identity against the calling process, asserting a cross-process flag (`CurrentProcess != TargetProcess`) to identify remote thread injection.
   - Non-System Threads (type 0): Intercepts native non-system thread creation, generating `ThreadStart` events.
 - **Image Load Interception**: Registered via `PsSetLoadImageNotifyRoutineEx`. It captures executable and DLL module mappings. When process identifier `0` is passed, the driver normalizes the value to the System process identifier (`4`). The driver inspects image properties; if the system-mode image flag is set, it extracts the backing file object to link image execution with filesystem origin.
-- **Object Manager Handle Interception**: Registered via `ObRegisterCallbacks` (the altitude string supplied with this registration is a 4-character value recorded as `L"1234"`). It registers pre-operation and post-operation callbacks covering `PsProcessType`, `PsThreadType`, and `ExDesktopObjectType` for both `OB_OPERATION_HANDLE_CREATE` and `OB_OPERATION_HANDLE_DUPLICATE` (operation mask 3). The pre-operation callback evaluates requested access masks against policy, and its mask store reaches the `DesiredAccess` field: both guarded stores (conditional on action `1` or `2`) write the computed mask into the `DesiredAccess` field of the operation parameters for handle creation and duplication. The post-operation callback reports the correlated final access mask (entry gated on the combined GrantedAccess/ReturnStatus field; the duplicate path reads `Parameters->GrantedAccess` into rule evaluation). When intercepting operations on `ExDesktopObjectType`, desktop objects are managed through an internal `DesktopMarker` borrow; the driver resolves desktop object names via `ObQueryNameString`, initiating with a 1,024-byte stack buffer and dynamically allocating a non-paged pool buffer if `STATUS_BUFFER_TOO_SMALL` is returned.
+- **Object Manager Handle Interception**: Registered via `ObRegisterCallbacks` (the altitude string supplied with this registration is a 4-character value recorded as `L"1234"`). It registers pre-operation and post-operation callbacks covering `PsProcessType`, `PsThreadType`, and `ExDesktopObjectType` for both `OB_OPERATION_HANDLE_CREATE` and `OB_OPERATION_HANDLE_DUPLICATE` (operation mask 3). The pre-operation callback evaluates requested access masks against policy, and its mask store reaches the `DesiredAccess` field: both guarded stores (conditional on action `1` or `2`) write the computed mask into the `DesiredAccess` field of the operation parameters for handle creation and duplication. The post-operation callback reports the status stored with the operation. It does not read `GrantedAccess` from the parameter block. When intercepting operations on `ExDesktopObjectType`, desktop objects are managed through an internal `DesktopMarker` borrow; the driver resolves desktop object names via `ObQueryNameString`, initiating with a 1,024-byte stack buffer and dynamically allocating a non-paged pool buffer if `STATUS_BUFFER_TOO_SMALL` is returned.
 - **Configuration Manager Registry Interception**: Registered via `CmRegisterCallbackEx` at altitude `1000001`. It maps the registry notify classes through a 31-slot jump table. Callbacks synchronize with ELAM boot state through an idempotent barrier (`wait_for_elam_cm_stop`).
 
 A kernel-side constraint applies to three of the four notify registrations. `PsSetCreateProcessNotifyRoutineEx2`, `PsSetCreateThreadNotifyRoutineEx`, and `ObRegisterCallbacks` require the registering image to be signed (`MmVerifyCallbackFunctionCheckFlags`) and fail with `STATUS_ACCESS_DENIED` otherwise. `PsSetLoadImageNotifyRoutineEx` does not perform this check.
@@ -896,7 +899,7 @@ The driver creates four system threads.
 | State-change worker  | Connect (opcode mapping untraced) | Per state-change port                    | Deliver 4-byte state-change pings                              |
 | Disk identity worker | On demand                         | Short                                    | Query the disk instance identifier                             |
 
-No timer, DPC, or work-item polling loop is registered. The only `ZwQuerySystemInformation` call in `DriverEntry` is the one-shot Code Integrity probe.
+No timer, DPC, or work-item polling loop is registered. `DriverEntry` does not call `ZwQuerySystemInformation` for code integrity. That query is on the connect path.
 
 ### Absent OS Listeners
 
@@ -976,17 +979,17 @@ The minifilter pre-create callback delegates inspection to the internal engine b
 
 ### ELAM Producer Driver (`wesp_elam.sys`)
 
-The `wesp_elam.sys` driver (1,524,152 bytes, 1,363 functions, 19 classes, 6 exports) is the early-boot telemetry producer for the platform. It builds the 64MB shared queue section, records boot-time activity into it, and stages it for draining by `wesp.sys`. It is a sensor, not a trust provider: it links only against `ntoskrnl`, exposes `DriverEntry` as its sole code export (the remaining exports are CRT handlers and `_fltused`), exposes no `Elam*` exports, and creates no device object.
+The `wesp_elam.sys` driver (1,464,240 bytes, 1,558 functions, 22 classes, 5 exports, compiled 2026-10-14) is the early-boot telemetry producer for the platform. It builds the 64MB shared queue section, records boot-time activity into it, and stages it for draining by `wesp.sys`. It is a sensor, not a trust provider: it links only against `ntoskrnl`, exposes `DriverEntry` as its sole code export (the remaining exports are CRT handlers and `_fltused`), exposes no `Elam*` exports, and creates no device object.
 
-The reference-build image is identified by MD5 `5d20bc643e672aea9aaf56434ea86c9e` and SHA-256 `2cf98638904ab9c6bef8e13504b5f114e9ae9b73dcd80bf976bb0acbf17296ef`, with compilation timestamp `2026-08-31 18:42:18` and PDB `wesp_elam.pdb`. The 1,363 functions split into 1,329 named and 34 unnamed; 458 functions contain 1,918 loops. The function inventory mirrors `wesp.sys`: the same `wesp_api_types::schema::filter` read and write deserializers, the same `wesp_lib::rule::engine::RuleEngine` monomorphs, and the same `string_match` pattern-matching engine, with the module set (`hashbrown`, `alloc`, `core`, `falloc`, `sorted_map`, `string_match`) confirming the Rust implementation.
+This extraction of `wesp_elam.sys` is SHA-256 `753b5d76f1563874b3cbaa0d1d59f7368260cfb772ed17e8661988261d03e469`, MD5 `3a8d8caa4f21eeecf678fc1d488b487b`, compiled `2026-10-14`, 1,464,240 bytes, and 1,558 functions. An earlier image, not this extraction, is MD5 `5d20bc643e672aea9aaf56434ea86c9e`, SHA-256 `2cf98638904ab9c6bef8e13504b5f114e9ae9b73dcd80bf976bb0acbf17296ef`, compiled `2026-08-31 18:42:18`, with 1,363 functions.
 
-Initialization refuses safe-mode boot before any allocation and evaluates a feature kill-switch (feature identifier `63778910`) before creating state. `DriverEntry` creates the `Wesp`, `PersistedStore`, and `ElamBoot` registry keys, opens the `Policy` subtree read-only, allocates client, event, lookaside, tracker, and core state, maps the 64MB queue section into system space through `ElamQueue::create`, loads persisted clients, registers a registry callback at altitude `1000000`, initializes ELAM state under rundown protection, spawns a single one-shot worker thread, registers the boot-driver callback, and returns success. Unload is idempotent and rundown-based: it drops implementation state, unregisters the boot-driver callback, signals `\WespElamQueueDrained`, waits for `\WespBootDoneReadingElamQueue`, then destroys the queue.
+`DriverEntry` refuses safe mode before allocation and evaluates feature identifier `54098957` before creating state. It creates state under `\Registry\Machine\System\Wesp`, including `Boot` and a volatile `ElamMarker` key. An existing `ElamMarker` returns `0xC0000510`. A `BootId` gap of 4 or more aborts entry with `0xC0000227`. There is no recovery-mode `0x35` branch. The `Policy` subtree opens read-only. The driver maps the 64MB queue, loads persisted clients, registers a registry callback at altitude `1000000`, and registers the boot-driver callback. Unload signals `\WespElamQueueDrained`, waits up to 120 seconds for `\WespBootDoneReadingElamQueue`, and destroys the queue only if that wait succeeds.
 
 Queue records carry kinds `0` through `4` (thread, process, registry key object, token, registry path); the producer never emits kind `5` or above (panic path, no error return). The append path hashes the incoming notification identifier and probes the per-queue in-flight table; on a hit it drops the incoming entry, retains the existing entry, and returns `0xC0000017`.
 
 The producer creates the four events and the section while the consumer opens them. The producer creates `\WespStarted` and waits on it while the consumer sets it; the consumer opens all four events with `SYNCHRONIZE` access. All signaling uses `ZwSetEvent` with sticky signaled state; no pulse primitive exists.
 
-Registry state lives under the `Wesp` service key (`Services\Wesp`): the service root is created with full access while the `Policy` subtree opens read-only, and the `PersistedStore` rules and event-queue subtrees are created with full access (`0xF003F`) through transacted writes carrying version and capacity words. The boot-driver callback handles class-1 notifications: it gates on driver initialization state, evaluates each load record against platform rules, and writes a DWORD verdict back through the callback out-parameter. The written verdict values are `1` allow, `2` block, and `3` boot-critical; the decode path writes no value for rule-engine outcome `5` (abstain, fail-open), writes `1` for outcome `6`, writes `2` for outcomes `7` and `3`, and writes `3` for outcome `4`. The write-back is telemetry only, as the boot callback returns `void` with no in-driver enforcement sink. The producer performs no enforcement itself; blocking on a block verdict is operating-system-side behavior. The producer registry callback at altitude `1000000` and the `wesp.sys` callback at altitude `1000001` are independent instruments on the same registry stream.
+Registry state lives under `\Registry\Machine\System\Wesp`. The `Policy` subtree opens read-only, and `PersistedStore` is written with full access through registry transactions. The boot-driver callback handles class-1 notifications: it gates on driver initialization state, evaluates each load record against platform rules, and writes a DWORD verdict back through the callback out-parameter. The class-1 boot callback returns void and writes one dword. Outcome 6 stores 1 (allow). Outcome 4 stores 3 (boot-critical). Outcome 5 stores nothing. Outcomes 0, 1, 2, 3, and 7 through 255 store 2 (block). A failed stack expansion forces outcome 5 before that mapping. The producer does not itself block the load. The write-back is telemetry only, as the boot callback returns `void` with no in-driver enforcement sink. The producer performs no enforcement itself; blocking on a block verdict is operating-system-side behavior. The producer registry callback at altitude `1000000` and the `wesp.sys` callback at altitude `1000001` are independent instruments on the same registry stream.
 
 #### Local rule evaluation
 
@@ -994,7 +997,7 @@ Registry state lives under the `Wesp` service key (`Services\Wesp`): the service
 
 #### Initialization and teardown
 
-Initialization refuses safe-mode boot before allocation, evaluates the feature kill-switch (feature identifier `63778910`), refuses on a pre-existing volatile `ElamBoot` key (`0xC0000510`), and branches on recovery mode (`0x35` recovers with client load skipped; other modes abort). The `Policy` subtree opens read-only and its failure degrades without aborting. Callbacks, worker progress, and teardown block until the init flag reaches state `2`. `DriverEntry` assigns `DriverUnload`, creates registry state, allocates client, event, lookaside, tracker, and core state, creates and maps the queue section, conditionally loads persisted clients, registers the registry callback at altitude `1000000`, publishes state under rundown protection, spawns the single one-shot worker thread, registers the boot-driver callback, and returns success. Teardown is idempotent: boot-callback unregister, `\WespElamQueueDrained` signal with the queue frozen first, infinite wait on `\WespBootDoneReadingElamQueue`, queue destroy, handle close, rundown release.
+Initialization refuses safe-mode boot before allocation, evaluates the feature kill-switch (feature identifier `54098957`), refuses on a pre-existing volatile `ElamMarker` key (`0xC0000510`). A `BootId` gap of 4 or more aborts with `0xC0000227`. There is no recovery-mode `0x35` branch. The `Policy` subtree opens read-only and its failure degrades without aborting. Callbacks, worker progress, and teardown block until the init flag reaches state `2`. `DriverEntry` assigns `DriverUnload`, creates registry state, allocates client, event, lookaside, tracker, and core state, creates and maps the queue section, conditionally loads persisted clients, registers the registry callback at altitude `1000000`, publishes state under rundown protection, spawns the single one-shot worker thread, registers the boot-driver callback, and returns success. Teardown is idempotent: boot-callback unregister, `\WespElamQueueDrained` signal with the queue frozen first, waits up to 120 seconds on `\WespBootDoneReadingElamQueue`, queue destroy, handle close, rundown release.
 
 #### Queue fill policy
 
@@ -1002,11 +1005,11 @@ The section fills linearly until full. The cursor word advances monotonically wi
 
 #### Section and record layout
 
-The section object name is exactly `\WespElamQueue` (the decompiler renders an adjacent `.rdata` literal as a `1000000` tail that is not part of the name). `ElamQueue::create` calls `ZwCreateSection` with `SECTION_ALL_ACCESS` (`0xF001F`), `OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE` (`0x240`) attributes, `PAGE_READWRITE` page protection, `SEC_COMMIT` (`0x8000000`) allocation, and `MaximumSize = 0x4000000` (64 MiB). After mapping with `MmMapViewInSystemSpace`, the section header stores the size `0x4000000` in the first QWORD and `32` in the second QWORD. Records are contiguous and 8-aligned: a 104-byte header (total length, `EventId` dedup key, header length, entry count, entries end, payload size) followed by per-kind 24-byte entries. Kind `0` carries a thread object, kind `1` a process object, kind `2` a registry key object, kind `3` a token object, and kind `4` a registry path Unicode blob. Class-1 boot-driver load records carry 4 `UNICODE_STRING` pointer/length pairs (image path, second path/registry string, two signer strings), DWORD flags, two pointer-plus-length hash/certificate blobs, and control fields; malformed strings are zeroed, not rejected.
+The section object name is exactly `\WespElamQueue` (the decompiler renders an adjacent `.rdata` literal as a `1000000` tail that is not part of the name). `ElamQueue::create` calls `ZwCreateSection` with `SECTION_ALL_ACCESS` (`0xF001F`), `OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE` (`0x240`) attributes, `PAGE_READWRITE` page protection, `SEC_COMMIT` (`0x8000000`) allocation, and `MaximumSize = 0x4000000` (64 MiB). After mapping with `MmMapViewInSystemSpace`, the section header stores the size `0x4000000` in the first QWORD and `32` in the second QWORD. Records are contiguous and 8-aligned: an 80-byte header followed by 24-byte entries. Kind `0` carries a thread object, kind `1` a process object, kind `2` a registry key object, kind `3` a token object, and kind `4` a registry path Unicode blob. Class-1 boot-driver load records carry 4 `UNICODE_STRING` pointer/length pairs (image path, second path/registry string, two signer strings), DWORD flags, two pointer-plus-length hash/certificate blobs, and control fields; malformed strings are zeroed, not rejected.
 
 #### Registry map
 
-Registry state lives under the `Wesp` service key (`Services\Wesp`). The service root is created with full access and the `Policy` subtree opens read-only (`0x20019`); the `PersistedStore/Rules/boot_id/Clients` subtree is created with full access. Per-client GUID subkeys carry a version DWORD that must equal `1`, plus altitude and client-name strings; `notification_version` and `queue_typemax_capacity_bytes` DWORDs and the `boot_id` recovery oracle travel with the persisted state. Per-client rules, event queues, and collections persist through transacted writes with commit/rollback, and rule updates take the pushlock exclusively while readers hold it shared. Each driver loads its own copy of persisted clients at its own `DriverEntry`; the handoff is schema-shared and registry-persisted, not live-shared.
+Registry state for both drivers lives under `\Registry\Machine\System\Wesp`. The `Policy` subtree opens read-only. `PersistedStore` holds `Clients`, `Rules`, `Collections`, and `EventQueues` as TLV `REG_BINARY` values whose version tag must be 0. The store `Version` dword must be 0. `boot_id` lives under `Boot`, not under `PersistedStore`. Each driver loads its own copy of persisted clients at its own `DriverEntry`.
 
 #### Ownership and synchronization
 
@@ -1065,7 +1068,7 @@ The boot synchronization thread sets `\WespStarted`, then executes its single wa
 
 The remap covers five object kinds: `0` thread, `1` process, `2` registry key object, `3` token, and `4` registry path (a Unicode string carried in the extra blob). A record with a kind of `5` or greater is never emitted by the producer (the producer switch panics on kind `5` and above with no error return); invalid-kind records are skipped consumer-side at drain. There is no image, file, or driver related-object kind; driver-load payloads remain inside the serialized record.
 
-The remap is applied by `patch_event_object_ids` (function ID 3089, source `lib\src\event_queue\elam_boot.rs`), invoked by the boot drain thread. The routine copies each serialized boot notification into a per-notification lookaside buffer, then rewrites the boot-time event-object IDs in place: it binary-searches the sorted key vector of the `SortedMap<ElamEventObjectId, RemapEntry>` for each ID and overwrites the ID field with the remapped client-visible reference (the first 8 bytes of the matching `RemapEntry`). A final exhaustiveness pass requires every `RemapEntry` to be consumed exactly once; an unconsumed entry rejects the whole notification. The function returns `9` on success and `1`, `3`, or `5` on structural, bounds, or overflow failure. `wesp::server::TraceEventQueueClear` (a `start`/`stop`/`stop_error_i32_` ETW span) is telemetry only and is not part of the drain path.
+`\WespElamQueue` is opened and its boot-time event-object IDs are remapped inside `nt_types::system_thread::thread_entry`. This image has no symbol named `patch_event_object_ids`. The section is 64MB. The drain requires a header of at least 32 bytes, records of at least 80 bytes, and entries of 24 bytes. `wesp::server::TraceEventQueueClear` is telemetry only and is not part of the drain path.
 
 There is no replay for late-connecting clients. The boot thread performs a single pass over the mapped queue and delivers each boot notification only to a client already registered with an openable event queue; otherwise the notification is freed and nothing is retained. Delivery to client event queues rejects duplicate `NotificationId` values; per-queue FIFO order and cross-queue ordering are not established.
 
@@ -1233,7 +1236,7 @@ The object identity table implements a dual-stage reference model:
 The driver decouples pre-operation rule evaluation from post-operation processing via two dedicated tracking engines:
 
 - **Current Thread Tracker (`ThreadTracker`)**: A 256-bucket open-addressed hash table keyed by the tuple `(ThreadId, ThreadCreateTime)` using FNV-1a hashing. Upon callback entry, `EventDispatcher::enter` registers the active thread. If the key is already present in the table, it returns an empty guard to prevent recursive re-entrancy. The creation timestamp check guarantees that if a thread identifier is recycled while processing an event, state collision cannot occur.
-- **Pre/Post Correlation Table (`CorrelationTable`)**: A generational storage table storing a 144-byte correlation payload keyed by a 64-bit `EventId`. When pre-operation rules require post-operation telemetry, a correlation entry is inserted. To bound memory usage, the table implements a two-generation swap at 1,024 entries, retiring older entries. Post-operation lookups perform a consume-once removal.
+- **Pre/Post Correlation Table (`CorrelationTable`)**: `CorrelationTable::insert` copies a 192-byte payload and stores the 64-bit `EventId` in front of that copy. The lookup stride is 200 bytes. When pre-operation rules require post-operation telemetry, a correlation entry is inserted. To bound memory usage, the table implements a two-generation swap at 1,024 entries, retiring older entries. Post-operation lookups perform a consume-once removal.
 - **Post-Operation Client Tracking (`PostOperationClientMap`)**: An open-addressed table mapping client GUIDs to active post-operation interest states. Clients lacking post-operation interest for a specific event (indicated by sentinel state 2) are skipped during post-callback dispatch.
 
 WESP processes intercepted operations through a lazy argument resolution model that minimizes evaluation overhead.
@@ -1285,10 +1288,10 @@ Each event type implements a monomorphized resolver trait supporting 13 core res
   - `resolve_context_key`: Resolves client and event context keys.
   - `resolve_ea_list`: Resolves extended attribute chains.
   - `evaluate_at_parent_chain`: Traverses the process ancestry chain.
-- **Optional Arms (Omitted on Incompatible Events)**:
-  - `resolve_byte_range`: Resolves file lock byte offsets and lengths (omitted on `ThreadTerminate`, `KtmTransactionCommit`, `RegEnumKey`, `RegSaveKey`).
-  - `resolve_ecp_list`: Resolves Extra Create Parameter lists (omitted on `ThreadStart`, `KtmTransactionCommit`, `RegEnumValueKey`, `RegSaveKey`).
-  - `resolve_ip_address`: Resolves remote network transport addresses (omitted on `ThreadStart`, `KtmTransactionCommit`, `RegEnumKey`, `RegRestoreKey`).
+- **Optional Arms**:
+  - `resolve_byte_range` is present for `KtmTransactionCommit` and `RegSaveKey`. It is absent for `ThreadTerminate` and `RegEnumKey`.
+  - `resolve_ecp_list` is present for `KtmTransactionCommit` and `RegSaveKey`. It is absent for `ThreadStart` and `RegEnumValueKey`.
+  - `resolve_ip_address` is present for `KtmTransactionCommit`, `ThreadStart`, `RegEnumKey`, and `RegRestoreKey`. It is absent for `ThreadTerminate`.
 
 ### Field Resolution Cache
 
@@ -1317,10 +1320,10 @@ Numeric comparands can be dynamically transformed before comparison:
 
 The `wesp.sys` driver implements a seven-layer authorization model covering caller authentication at connect time and message authorization at dispatch time, plus thread attribution for administrative mutations:
 
-- Layer 1: Token Security Attribute Verification (`WESP://Permission` attribute on primary token).
-- Layer 2: Permission Tier Determination (Full Trust `2` vs Restricted Trust `1`).
-- Layer 3: Process Protection Audit (Protected Process Light with Antimalware signer).
-- Layer 4: Code Integrity Fallback (Laboratory/test-signing bypass mode via `CODEINTEGRITY_OPTION_TESTSIGN`).
+- Layer 1: Code Integrity Query (8-byte system query, test-sign bit `0x2`), before the token walk.
+- Layer 2: Token Security Attribute Verification (`WESP://Permission` on the primary token).
+- Layer 3: Permission Tier Determination (Full Trust `2` vs Restricted Trust `1`), including the `0x4D564900` discriminator when test signing is off.
+- Layer 4: Process Protection Audit, one byte, `(protection & 0xF7) == 0x31`, only for full trust with test signing off and a matching discriminator.
 - Layer 5: Client Descriptor Validation and Altitude-Sorted Allowlist.
 - Layer 6: Per-Message Capability Gate (Tier 0 Full vs Tier 1 Restricted vs Tier 2+ Denied with sentinel code `8`).
 - Layer 7: Per-Property Query Restriction (Tier 1 callers limited to property kinds 1 to 20 on the byte-array variant).
@@ -1356,50 +1359,42 @@ sequenceDiagram
         Port->>Auth: Evaluate Caller Credentials
     end
     rect rgb(245, 247, 250)
-        Note over Auth,Policy: Token Security Attribute Verification
+        Note over Auth,Policy: Code integrity, then the token
+        Auth->>Policy: Query code integrity (8-byte buffer, test-sign bit 0x2)
         Auth->>Token: Query Primary Token Attributes<br/>(TokenSecurityAttributes, class 39)
-        alt Attribute "WESP://Permission" Missing
-            Auth->>Policy: Check Test-Signing Status (Code Integrity)
-        else Attribute Found
-            Auth->>Auth: Verify Tag == 1 & Octet Length >= 16 bytes
-            Note over Auth,Policy: Malformed attribute (wrong type, length, or tag)<br/>falls through to the same Code Integrity check
+        alt Attribute missing or malformed
+            alt Test signing is on
+                Auth->>Auth: Admit as full trust
+            else Test signing is off
+                Auth-->>Caller: STATUS_ACCESS_DENIED (0xC0000022)
+            end
+        else Attribute well formed
+            Auth->>Auth: Read permission from the second dword
         end
     end
     rect rgb(255, 250, 240)
-        Note over Caller,Auth: Permission Tier Determination
-        alt Permission == 2
-            Auth->>Auth: Designate Full Trust Tier
-        else Permission == 1
-            Auth->>Auth: Check Request Discriminator DWORD
+        Note over Caller,Auth: Test signing is already known
+        alt Permission == 2 and test signing is off
+            alt Discriminator == 0x4D564900
+                Auth->>Token: One-byte protection query
+                alt (byte and 0xF7) == 0x31
+                    Auth->>Auth: Full trust
+                else Query failed or byte mismatch
+                    Auth-->>Caller: STATUS_ACCESS_DENIED (0xC0000022)
+                end
+            else Any other discriminator
+                Auth-->>Caller: STATUS_ACCESS_DENIED (0xC0000022)
+            end
+        else Permission == 1 and test signing is off
             alt Discriminator == 0x4D564900
                 Auth-->>Caller: STATUS_ACCESS_DENIED (0xC0000022)
-            else Discriminator != 0x4D564900
-                Auth->>Auth: Designate Restricted Trust Tier
+            else Any other discriminator
+                Auth->>Auth: Restricted trust, no protection query
             end
-        else Unrecognized Permission Value
+        else Test signing is on and permission is 1 or 2
+            Auth->>Auth: Admit that tier, skip discriminator and protection query
+        else Unrecognized permission
             Auth-->>Caller: STATUS_INVALID_PARAMETER (0xC000000D)
-        end
-    end
-    rect rgb(240, 245, 255)
-        Note over Auth,Policy: Process Protection Audit
-        alt Full Trust Tier Selected
-            Auth->>Token: Query ProcessProtectionInformation (class 0x3D)
-            alt Signer == Antimalware AND Type == ProtectedLight
-                Auth->>Auth: PPL Verification Succeeded
-            else PPL Audit Failed
-                Auth->>Policy: Check Test-Signing Fallback (Code Integrity)
-            end
-        end
-    end
-    rect rgb(250, 245, 255)
-        Note over Caller,Policy: Code Integrity Fallback (Lab/Debug Mode)
-        alt Attribute Missing OR PPL Mismatch
-            Auth->>Policy: Query SystemCodeIntegrityInformation (class 0x67)
-            alt Test-Signing Flag Enabled (CODEINTEGRITY_OPTION_TESTSIGN)
-                Auth->>Auth: Permit Connection (Development Mode)
-            else Production Mode (Test-Signing Disabled)
-                Auth-->>Caller: STATUS_ACCESS_DENIED (0xC0000022)
-            end
         end
     end
     rect rgb(245, 247, 250)
@@ -1443,6 +1438,7 @@ NTSTATUS OnConnect(port, context, connection):
     if (g_readiness_flag != 2)                       // readiness gate
         return STATUS_ACCESS_DENIED;                   // readiness flag not armed on this host
 
+    test_sign = QueryCodeIntegrity();                // 8-byte query, bit 0x2, before the token walk
     token = PsReferencePrimaryToken(connecting_process);      // impersonation tokens bypassed
     attrs = QueryToken(token, TokenSecurityAttributes);       // information class 39
     attr  = find(attrs, name == "WESP://Permission");         // 34-byte compare, no terminator
@@ -1450,23 +1446,30 @@ NTSTATUS OnConnect(port, context, connection):
     if (attr present and well-formed) {                // OCTET_STRING (0x10), >= 16 bytes, value tag == 1
         permission = attr.value.u32[1];
         if (permission == 2) {                             // full trust
-            level = QueryProcess(ProcessProtectionInformation); // class 0x3D
-            if ((level & 0xF700) != 0x3100)            // signer Antimalware (3), type ProtectedLight (1)
-                if (!CodeIntegrityTestSignEnabled())   // class 0x67, bit 0x2; mismatch-only path
-                    return STATUS_ACCESS_DENIED;       // query failure denies directly, no fallback
-            tier = FULL_TRUST;
+            if (CodeIntegrityTestSignEnabled())        // class 0x67, bit 0x2, queried first
+                tier = FULL_TRUST;                     // no discriminator, no PPL query
+            else if (request_field != 0x4D564900)
+                return STATUS_ACCESS_DENIED;           // no process query
+            else {
+                level = QueryProcess(1-byte protection); // class rendered as ProcessProtectionInformation
+                if ((level & 0xF7) != 0x31)            // Antimalware signer, ProtectedLight, audit bit ignored
+                    return STATUS_ACCESS_DENIED;       // query failure denies, no second test-sign check
+                tier = FULL_TRUST;
+            }
         } else if (permission == 1) {                  // restricted trust
-            if (request_field == 0x4D564900)
-                return STATUS_ACCESS_DENIED;           // reserved discriminator cutoff
-            tier = RESTRICTED;                         // PPL audit bypassed by construction
+            if (CodeIntegrityTestSignEnabled())
+                tier = RESTRICTED;                     // no discriminator, no PPL query
+            else if (request_field == 0x4D564900)
+                return STATUS_ACCESS_DENIED;
+            else
+                tier = RESTRICTED;
         } else {
-            return STATUS_INVALID_PARAMETER;
+            return STATUS_INVALID_PARAMETER;           // test signing does not rescue this value
         }
     } else {
         if (!CodeIntegrityTestSignEnabled())           // laboratory fallback
             return STATUS_ACCESS_DENIED;
-        tier = FULL_TRUST;                             // CI fallback; PPL query still executes (mismatch tolerated, query-failure denies); static assignment recovered
-                                                       // at the connect-time tier assignment (the client session trust tier)
+        tier = FULL_TRUST;                             // test signing admits full trust and does not call ZwQueryInformationProcess
     }
 
     ValidateDescriptor(guid, name, altitude);          // GUID not all-zero/all-0xFF; strings <= 0x100 chars
@@ -1522,21 +1525,19 @@ Connect-time validation constrains the attribute by name, type, and value only a
 
 The second 4 bytes of the attribute payload contain the permission value, which assigns the caller to an operational trust tier:
 
-- **Full Trust Tier (`2`)**: Designates a trusted endpoint agent. Callers proceed to the process protection audit.
-- **Restricted Trust Tier (`1`)**: Designates a constrained client. Callers bypass the process protection audit, but are subjected to message-level discriminator validation. The connection request discriminator DWORD is inspected; if it equals the reserved value `0x4D564900`, the connection is rejected with `STATUS_ACCESS_DENIED` (`0xC0000022`).
-- **Invalid Permission**: Any other value results in connection termination with `STATUS_INVALID_PARAMETER` (`0xC000000D`).
+- **Full Trust Tier (`2`)**: With test signing clear, the caller reaches the process-protection query only when the connect-context discriminator equals `0x4D564900`. Any other value returns `STATUS_ACCESS_DENIED` (`0xC0000022`) and does not query the process. Test signing admits this tier without the discriminator and without the protection query.
+- **Restricted Trust Tier (`1`)**: With test signing clear, a discriminator of `0x4D564900` is denied. Any other discriminator is accepted and the process-protection query is skipped. Test signing admits this tier without the discriminator check.
+- **Invalid Permission**: Any other value returns `STATUS_INVALID_PARAMETER` (`0xC000000D`). Test signing does not change that result.
 
 ### Process Protection Audit
 
-Callers evaluated under the Full Trust tier must satisfy Windows Protected Process Light (PPL) requirements. The driver queries `ProcessProtectionInformation` (class `0x3D`) from the connecting process.
-
-The returned `PS_PROTECTION` byte encodes signer identity and protection type. The driver asserts that the protection level matches Protected Light with the Antimalware signer (`PsProtectedSignerAntimalware`, `PsProtectedTypeProtectedLight`), accepting audit bit variants.
+Callers that reach the Full Trust protection query must satisfy Windows Protected Process Light (PPL). The driver issues a one-byte process-information query and requires `(protection & 0xF7) == 0x31`: Antimalware signer, Protected Light type, with the audit bit ignored. A failed query returns `STATUS_ACCESS_DENIED` and does not consult test signing again.
 
 ### Code Integrity Fallback
 
-If the caller lacks the `WESP://Permission` attribute or fails the PPL audit, the driver evaluates system-wide code integrity state via `SystemCodeIntegrityInformation` (class `0x67`).
+`DriverEntry` does not query code integrity. The connect path does, before it walks the token. The query uses an 8-byte buffer and treats bit `0x2` (`CODEINTEGRITY_OPTION_TESTSIGN`) as test signing.
 
-If mask `0x2` (`CODEINTEGRITY_OPTION_TESTSIGN`) is asserted, the driver bypasses both the token attribute check and the PPL protection check. This mechanism allows developers to test client integrations on test-signed Windows installations without requiring Microsoft-signed antimalware certificates or custom token provisioners. In production environments where test signing is disabled, this fallback is completely non-functional.
+When that bit is set, a missing or malformed `WESP://Permission` attribute is admitted as full trust, and both permission 1 and permission 2 skip the discriminator and the protection query. When the bit is clear, the discriminator and protection rules above apply. In a production boot with test signing off, an unprovisioned caller is denied.
 
 ### Client Descriptor Validation and Durable Allowlist
 
@@ -1547,7 +1548,7 @@ Following authentication, the driver parses the connection context descriptor:
 - Altitude Ordering: The client is inserted into an altitude-sorted collection ordered via `RtlCompareAltitudes`. Collision with an existing client altitude results in rejection.
 - Durable Store: Client identity and active configurations are transactionally persisted into the system registry using `ZwCreateRegistryTransaction`.
 
-The durable store is a driver-owned `PersistedStore` registry subtree with fixed category subkeys (`Clients`, `Rules`, `Collections`, `EventQueues`) and per-object GUID subkeys holding `REG_BINARY` payloads. The driver initialization entry point opens the store root with `KEY_ALL_ACCESS`; the root is `HKLM\SYSTEM\CurrentControlSet\Services\Wesp\PersistedStore`. The service key DACL grants `NT AUTHORITY\SYSTEM` and `BUILTIN\Administrators` full control and `BUILTIN\Users` read access, and the `PersistedStore` subtree inherits that DACL. Administrators are not DACL-excluded, so the `CmRegisterCallbackEx` registry callback is the runtime mediation point.
+The durable store is a driver-owned `PersistedStore` registry subtree under `HKLM\SYSTEM\Wesp\PersistedStore`, with category subkeys `Clients`, `Rules`, `Collections`, and `EventQueues`. Payloads are TLV `REG_BINARY` values. The store `Version` dword must be 0. `boot_id` is stored under `HKLM\SYSTEM\Wesp\Boot`, not inside the persisted-store key.
 
 ### Per-Message Capability Gate and Post-Connect Escalation Barrier
 
@@ -1605,7 +1606,7 @@ The authorization model defines a small set of hard trust boundaries. Evaluating
 
 ### Boundary Inventory
 
-- **Boundary 1: Process to Port**. Any local process can attempt `FilterConnectCommunicationPort` on `\EspFilterPort`. The connect callback is the first enforcement point: primary-token attribute, permission tier, PPL signer and type, and the code-integrity fallback are all evaluated here. Nothing supplied before this point is trusted.
+- **Boundary 1: Process to Port**. Any local process can attempt `FilterConnectCommunicationPort` on `\EspFilterPort`. The connect callback queries code integrity first, then the primary-token attribute, the permission tier, and, when required, the one-byte protection check. Nothing supplied before this point is trusted.
 - **Boundary 2: Connection to Message Dispatch**. An accepted connection does not imply message authorization. Every `FilterSendMessage` request passes the per-message capability gate, which switches on the internal message discriminant and the connection tier state held in kernel memory. Dispatch proceeds only when the verifier returns the sentinel value `8`.
 - **Boundary 3: User Buffers to Kernel Parsers**. Request buffers are probed, length-checked with overflow-safe arithmetic, and copied into kernel memory before decode. Enum discriminants are validated by zero-copy predicates before any dispatch table is consulted, so malformed input is rejected at the reader rather than at the consumer.
 - **Boundary 4: Session to Durable State**. Registry persistence executes inside transactions and is attributed to registered threads. Client descriptors are length-bounded, and altitude collisions are rejected before the store is modified.
@@ -1621,19 +1622,19 @@ The authorization model defines a small set of hard trust boundaries. Evaluating
 | Restricted-tier client (attribute present, non-PPL)     | Role 1 messages minus gated operations | Context-key updates and reference creation denied unconditionally; collection and queue creation denied when selector flags are set; property queries limited to kinds 1 to 20 | Rule deployment and removal, collection updates, bounded property queries                                                                                                    |
 | Full-trust client (attribute plus PPL antimalware)      | All message kinds                      | Sentinel gate and per-kind decode validation                                                                                                                                   | Full platform control, including rule replacement and queue teardown                                                                                                         |
 
-Two structural properties govern this matrix. First, rule deployment (wire tag 0) is not on the Tier 1 deny list: a restricted-tier principal can load compiled BDD policy into the kernel and influence enforcement dispositions for the entire machine, which makes the restricted tier a meaningful principal rather than a telemetry-only one. Second, the tier byte that drives the capability gate is kernel state rather than caller input, so the gate cannot be influenced by message content.
+Two structural properties govern this matrix. First, rule deployment (wire tag 0) is not on the Tier 1 message deny list, so a restricted client can still submit some rules. `Rule::build` rejects the enforcing action (internal discriminant 5) with error 67 when the client capability byte is 1. Full trust (byte 0) skips that gate and can install the action, including empty modify variant 4, when the event type's capability bit `0x02` is set. Second, the tier byte that drives the capability gate is kernel state rather than caller input, so the gate cannot be influenced by message content.
 
 ### Design Observations
 
-- **The arming gate and the authentication fallback key off the same bit.** The boot arming check and the connect-time code-integrity fallback both test `CODEINTEGRITY_OPTION_TESTSIGN`. Where the bit is clear, the driver never arms and denies every connection. Where the bit is set, all callbacks execute and the fallback admits unprovisioned callers. The full token-and-PPL path is therefore only ever exercised by provisioned callers on test-signed hosts, and this build does not exercise a retail enforcement configuration, because with test-signing off (the retail default) the driver is inert. On the examined host, an unprovisioned, non-PPL process registers a client, opens a session, and passes the capability gate as full trust.
+- **Load arming and connect authentication use different checks.** `DriverEntry` aborts on feature `54098957` when the query succeeds and `(configuration flags & 0x30) == 0x10`. It does not read `CODEINTEGRITY_OPTION_TESTSIGN`. The connect path reads that bit before the token walk. A clear test-sign bit does not keep the driver from loading. It does deny an unprovisioned connect. On a test-signed host, an unprovisioned process can still register and connect as full trust.
 - **Session connect requires prior registration.** The image contains a distinct `STATUS_NOT_FOUND` (`0xC0000225`, surfacing as `0x80070490`) constant apart from `STATUS_ACCESS_DENIED` (`0xC0000022`); session-connect attribution and allowlist stage ordering were not traced, so the failure-class distinction is unproven. Test runs contain no session-connect with an unregistered GUID; the code returns distinct statuses for the two cases (`STATUS_NOT_FOUND` for unknown GUIDs, `STATUS_ACCESS_DENIED` for denied callers).
 - **No provisioner ships on the examined image.** No binary in the analyzed module set references `WESP://Permission`; `wesp.sys` is the sole string holder in a 4767-file sweep; zero of 180 processes carry the attribute (token census); and user-mode self-stamping requires `SeTcbPrivilege`. On this build the gap is masked because the test-signing fallback admits callers without the attribute. In a configuration where the driver arms without test-signing, the absence of a provisioner would make the port unreachable to every caller.
-- **PPL is required for full trust but not for restricted trust.** Protected Process Light (PPL) verification is enforced for Full Trust but waived for Restricted Trust because message capability gates strictly confine Tier 1 callers. The trade is that a non-PPL process holding the restricted attribute can still deploy and remove rules.
+- **PPL is required for full trust but not for restricted trust.** Protected Process Light (PPL) verification is enforced for Full Trust but waived for Restricted Trust because message capability gates strictly confine Tier 1 callers. A restricted client can still deploy and remove rules other than the enforcing deny. `Rule::build` rejects that deny when the capability byte is 1.
 - **Enforcement never waits on user mode.** The absence of `FilterReplyMessage` and of the pended-completion imports removes the classical antivirus minifilter failure modes: a hung user-mode agent cannot stall filesystem I/O, and paging-path deadlocks against a user-mode scan are structurally impossible. The cost is that all policy must compile into kernel-evaluable BDD form; policy that cannot be expressed in that form cannot be enforced.
 - **Telemetry loss is preferred over backpressure.** Quota exhaustion drops notifications with `STATUS_QUOTA_EXCEEDED` rather than stalling producers. This protects system availability at the cost of detection completeness: an attacker able to cheaply generate intercepted activity can force drops of the events a security product relies on. Event flooding is a detection-evasion vector against the telemetry plane, though never an enforcement bypass.
-- **`ForceAllow` cannot be persisted.** The override action exists only in engine memory, and neither the wire schema nor the registry schema can express it. A blanket-allow rule therefore cannot survive a reboot through registry tampering; persistence is limited to compilable rule definitions.
+- **`ForceAllow` is not persisted.** Wire selector 9 stores internal discriminant 11, and `RuleAction::from_incoming` reports success. `Rule::to_persisted` panics on discriminant 11, so the action is not written to the registry.
 - **The capability gate is fail-closed by construction.** Dispatch requires the verifier to return exactly the sentinel value `8`; any other value, including error codes and uninitialized states, denies the message.
-- **The restricted discriminator is a reserved cutoff.** Restricted-tier connections carrying `0x4D564900` in the connect-context discriminator DWORD are denied outright. The check is a reserved deny sentinel on the connect-context discriminator dword (the opcode-3 context's `GUID.Data1`), applied only to the restricted tier and before the allowlist lookup. No examined client emits the value.
+- **`0x4D564900` is `GUID.Data1`.** With test signing off, permission 2 returns `STATUS_ACCESS_DENIED` when that dword is not `0x4D564900`, and permission 1 returns `STATUS_ACCESS_DENIED` when that dword is `0x4D564900`. The compare is the request field at offset 4, which is `GUID.Data1`. Test signing skips the compare for both permissions.
 - **Two-stage retrieval keeps the hot read path fixed in size.** The armed `FilterGetMessage` read always lands in a fixed 4,112-byte buffer, so the listener never guesses a message size at arm time. Variable-length payloads are pulled on demand with message kind 28, and the pointer fixup table makes the kernel-built buffer position-independent across the address-space boundary.
 
 <br>
@@ -1701,7 +1702,7 @@ A rule pairs an event type with a predicate tree, context key assignments, and a
 - **Enforcing Action**: Wire case 3 maps to internal variant 5, stores the index at the action-result index field, and requires capability bit `0x02`. It may wrap a `VirtualQueue` (the pointer can be null). Index `> 2` on a non-`9000` type returns tag `46`. This is the deny ingest path documented in [Policy Enforcement, Disposition Tables, and Deny Flow](#policy-enforcement-disposition-tables-and-deny-flow).
 - **Non-Notification Actions**: Wire cases 5, 6, 7, 8, and 9 map to internal discriminants 7, 8, 0, 10, and 11. These actions update internal state or take non-queue outcomes other than the case-3 deny path.
 - **Subrule Matching (`RuleActionMatchSubrules`)**: Encapsulates a hierarchy of subrules evaluated sequentially against event properties. Wire case 3 can also transition to internal discriminant 46 under specialized conditions (tag 46; subrule-mode label unconfirmed). Subrule graphs are finalized via `RuleTable::finalize_subrules`.
-- **In-Memory Override Action (`ForceAllow`)**: An internal action variant that forces an operation to pass evaluation without persisting the rule. The in-memory-only behavior follows from the `from_incoming` conversion, which never yields discriminants `1` or `9`; `Rule::to_schema` carries a `ForceAllow` must-not-persist string. Symbolic names for the remaining discriminants are unconfirmed; no `Debug` or `Display` implementation for `RuleAction` was located in the examined scope.
+- **In-Memory Override Action (`ForceAllow`)**: Wire selector 9 stores internal discriminant 11. `Rule::to_persisted` panics on that discriminant, so the action is not written to the registry.
 
 ### Functional Filter Type Space (Types 1 to 18)
 
@@ -2065,7 +2066,7 @@ Collection identifiers are session-local. A shipped document does not embed a ho
 | Match subrules      | `7`            | Evaluate a listed set of other rules. An empty list still requires a valid empty array.                                                                                                                                                                                                           |
 | Access-mask rewrite | not identified | Change the access mask (create path) and continue. No runtime measurement identifies the selector that reaches this branch.                                                                                                                                                                       |
 
-The client ABI labels selector `4` deny and `5` rewrite. On build 10.0.29641 the behavior is the inverse: selector `5` refuses the operation and selector `4` only suppresses the queued notification. The enforcing selector is constructible only for the event types the client accepts (`2000`, `3007`, `8000`, `8001`); the client rejects the enforcing selector with a zero modify kind for every other event type. The `3007` entry requires the 4-byte query-open payload; kind-sweep coverage of `3007` is the 16-byte access-mask payload only, and its rejection there is a payload-shape outcome, per the kind-sweep table in [The Two-Sided Enforcement Gate](#the-two-sided-enforcement-gate). The client acceptance set and the driver capability bit `0x02` intersect at `{2000}`, so an unmodified client enforces file creation only. The process-creation notify routine is a separate consumer with its own disposition table. Reaching it through `EspCreateRule` still requires a nonzero modify kind, which the unpatched client refuses for type `1000`. The in-memory `from_ffi` patch in [Policy Enforcement, Disposition Tables, and Deny Flow](#policy-enforcement-disposition-tables-and-deny-flow) supplies kind `3` and reaches that table. The full per-family inventory is documented in [Policy Enforcement, Disposition Tables, and Deny Flow](#policy-enforcement-disposition-tables-and-deny-flow).
+The client ABI labels selector `4` deny and `5` rewrite. On build 10.0.29641 the behavior is the inverse: selector `5` refuses the operation and selector `4` only suppresses the queued notification. A kind of 0 stores modify byte 0 and returns before the event-type compares. Nonzero kinds are accepted only as `2000` with kind 3, `3007` with kind 4, `8000` with kind 1, and `8001` with kind 2. Any other nonzero kind stores error 108. The `3007` entry requires the 4-byte query-open payload; kind-sweep coverage of `3007` is the 16-byte access-mask payload only, and its rejection there is a payload-shape outcome, per the kind-sweep table in [The Two-Sided Enforcement Gate](#the-two-sided-enforcement-gate). The client acceptance set and the driver capability bit `0x02` intersect at `{2000}`, so an unmodified client enforces file creation only. The process-creation notify routine is a separate consumer with its own disposition table. Reaching process creation through `EspCreateRule` with kind 0 is accepted by `from_ffi`. A nonzero kind for type `1000` stores error 108 unless the in-memory `from_ffi` patch in [Policy Enforcement, Disposition Tables, and Deny Flow](#policy-enforcement-disposition-tables-and-deny-flow) forces the kind-3 path. The full per-family inventory is documented in [Policy Enforcement, Disposition Tables, and Deny Flow](#policy-enforcement-disposition-tables-and-deny-flow).
 
 Notify and enforce can coexist across different rules. Hierarchical evaluation runs connected clients in altitude order, then rules of one client by order key. A later ForceAllow override exists as an in-memory action and is not persisted.
 
@@ -2206,7 +2207,7 @@ Enforcement requires two independent per-event-type gates to agree: the client `
 
 #### Client Gate (`EventModify::from_ffi`)
 
-`espclient_rs::rule::modify::EventModify::from_ffi` (on the 1,108,088-byte DLL from build 10.0.29641.0) accepts an enforcing descriptor only for four pairs:
+`EventModify::from_ffi` on the current `espclient.dll` (1,115,280 bytes) accepts an enforcing descriptor only for four pairs:
 
 | Sparse type | Name                | Required modify kind |
 | :---------- | :------------------ | :------------------- |
@@ -2215,9 +2216,9 @@ Enforcement requires two independent per-event-type gates to agree: the client `
 | `8000`      | `ObCreateHandle`    | `1`                  |
 | `8001`      | `ObDuplicateHandle` | `2`                  |
 
-The event-type check on the 1,108,088-byte DLL from build 10.0.29641.0 compares the event type against `FoCreate` (2000) and branches to the `FoCreate` path on match, which is the `FoCreate` kind-`3` path. The build-10.0.29641.0 DLL implements this converter and check. Every other event type fails with error code `109`, which the client error-mapping routine maps to `E_INVALIDARG` (`0x80070057`). Kind `4` for `3007` is accepted only with the 4-byte query-open payload, not with the 16-byte access-mask payload.
+`EventModify::from_ffi` compares the event type with 2000 and takes the file-create path on a match. Event types above 7999 are handled as object-handle creates. Event type 3007 is handled only with modify kind 4 and a 4-byte payload. Every other event type stores error `108`, which the client maps to `E_INVALIDARG` (`0x80070057`). A null payload pointer stores `107`. Kind 0 returns before those checks as an empty success.
 
-The kind field is the descriptor modify-kind field. The action selector is the descriptor action-selector field. A zero kind on selector `5` is rejected with error `110` before `from_ffi` runs. `from_ffi` itself treats kind `0` as an empty success.
+`EspRsCreateRule` rejects a lifetime above 4, a modify-kind dword above 4 at offset 1088, and a selector at or above 10 at offset 1104, each with error `88`. Selector 0 stores `90`. Lifetime 0 stores `91` and skips `from_ffi`. One selector-5 path stores `109`. The function copies the `0x41C`-byte configuration blob from offset 36 and does not compare the descriptor length with 1152 or 1128.
 
 `EspRsCreateRule` runs `EventConfig::new` on the configuration blob **before** `from_ffi`. A type that fails `EventConfig` never reaches the four-pair check. For example, `7003` (`RegSetValue`) fails in `EventConfig::new` before `from_ffi` via set-value configuration validation, returning `0x80070057` even after the `from_ffi` patch (constructor-tag details unconfirmed). In contrast, `7000` and `7001` fail at `from_ffi` without the patch, but pass `EventConfig` through `RegCreateKeyConfig` and `RegOpenKeyConfig`.
 
@@ -2355,7 +2356,7 @@ Writing a nonzero `CreationStatus` causes the Windows process manager to abort a
 
 #### Object Manager Handle Access Modification
 
-Within the pre-operation callback for handle creation and duplication (`ObRegisterCallbacks`), the driver evaluates policy for processes, threads, and desktop objects, but its mask store does not reach the `DesiredAccess` field. Both guarded stores (conditional on action `1` or `2`) write through the pointer loaded from the registration context parameter whose registered value is `1`, rather than the `DesiredAccess` field at the parameters block base.
+Within the pre-operation callback for handle creation and duplication (`ObRegisterCallbacks`), the driver evaluates policy for processes, threads, and desktop objects. When the action is `1` or `2`, both guarded stores write the computed mask into `DesiredAccess` at the start of the create or duplicate parameter block. `CallContext` is a separate field and is not the destination of those stores.
 
 Permission restrictions (`PROCESS_VM_WRITE`, `THREAD_SET_CONTEXT`, or zero-mask denial) take effect through this path. The callback consumes no disposition table; the mask store is its enforcement mechanism.
 
@@ -2371,8 +2372,8 @@ The driver zeroes `IoStatus.Information`, replaces `IoStatus.Status` with the hi
 
 | Item           | Value                                                                                                                   |
 | :------------- | :---------------------------------------------------------------------------------------------------------------------- |
-| Guard          | SHA-256 `6ea81fe48b9068ff893ae76ebd00f5e7e1397d422b71ba48477d64a3f5ef73f8` (build-10.0.29641.0 file is 1,108,088 bytes) |
-| Site           | The event-kind comparison in `from_ffi`                                                                                 |
+| Guard          | Current image SHA-256 `ff6c1d1b1993a5e0091f86f0dcca1291ae0183e600940bfc6e15ecd7573a7b08` (1,115,280 bytes). The 10.0.29641 hash does not match this file. |
+| Site           | The compare of the event type with 2000 inside `EventModify::from_ffi`, located by the 7999 and 3007 anchors. Hint RVAs from builds 10.0.29641 and 10.0.29667 do not match this image. |
 | Original bytes | A six-byte comparison of the event kind against 2000 (`FoCreate`)                                                       |
 | Patched bytes  | A self-compare that always matches, padded with NOPs to six bytes                                                       |
 | Effect         | The branch always selects the `FoCreate` path.                                                                          |
@@ -2418,7 +2419,7 @@ sequenceDiagram
         App->>Driver: Intercepted Activity (e.g., Registry SetValue)
         activate Driver
         Driver->>Driver: Rule Match: Notification Required
-        Driver->>Driver: Allocate 64 KiB Region from Lookaside
+        Driver->>Driver: Allocate from 4 KiB and 64 KiB nonpaged lookasides
         Driver->>Driver: Write Header (0x78) & Event Data (0xA8)
         Driver->>Driver: Populate Pointer Fixup Table (_ESP_POINTER_FIXUP_)
 
@@ -2495,7 +2496,7 @@ The kernel-side `EventQueue` manages event buffering:
 
 ### Notification Formatting and Pointer Relocation
 
-Notification buffers are composed within 64 KiB kernel lookaside regions:
+The kernel keeps two nonpaged lookasides for notifications. The envelope slab is 4 KiB. The payload slab is 64 KiB. The fixed header and the 168-byte event block are written into those slabs:
 
 - `_ESP_EVENT_NOTIFICATION_HEADER_`: 120-byte (`0x78`) fixed header recording total payload length, notification identifier, and context handles.
 - `_ESP_EVENT_NOTIFICATION_DATA_V1_`: 168-byte data block storing the event index, flags, event type, and embedded sub-object descriptors.
@@ -2610,7 +2611,7 @@ participant Store as ntoskrnl.exe<br/>Registry Store<br/>(Allowlist)
         Client->>Client: Allocate 48-byte block (16-byte refcount header + 32-byte Esp::ClientObject body)
         Client->>Port: FilterConnectCommunicationPort(<br/>  Context: Opcode 3 + ClientGuid<br/>)
         activate Port
-        Port->>Driver: Verify Token Attributes (WESP://Permission)<br/>Audit PPL Antimalware Status<br/>Check Capability Tier
+        Port->>Driver: Query code integrity, then token attributes<br/>Apply the discriminator and protection check when test signing is off
         activate Driver
         Driver-->>Port: Accept Session (cookie 1, Role 1 port handle)
         deactivate Driver
@@ -2748,7 +2749,7 @@ Clients reference runtime kernel objects through opaque handles constructed acro
 - Process and Thread References: Keyed by 32-bit process identifier (`EspCreateProcessReference`, Key 2, Size 4) or thread identifier (`EspCreateThreadReference`, Key 3, Size 4).
 - Security Token References: Keyed by target process (`EspCreateProcessTokenReference`, Key 13, Size 4) or target thread (`EspCreateThreadTokenReference`, Key 14, Size 4).
 - Filesystem References: Keyed by path (`EspCreateFileReferenceByPath`, Key 4, Size 16; `EspCreateFileStreamReferenceByPath`, Key 6, Size 16) or by physical 128-bit file ID and volume GUID (`EspCreateFileReferenceById`, Key 5, Size 32; `EspCreateFileStreamReferenceById`, Key 7, Size 48, covering volume GUID, file id, and stream name). Path strings require even byte lengths and are normalized to NT format via `EnsureNtPath`. The Key 7 stream name is the only optional key component and may be empty.
-- IPC References: Keyed by normalized pipe path (`EspCreatePipeReference`, Key 10, Size 16) or mailslot path (`EspCreateMailslotReference`, Key 11, Size 16). Pipe paths accept the `\??\pipe\...` spelling; the `\Device\NamedPipe\...` spelling is rejected with `ERROR_INVALID_NAME` (`0x8007007B`).
+- IPC References: Keyed by normalized pipe path (`EspCreatePipeReference`, Key 10, Size 16) or mailslot path (`EspCreateMailslotReference`, Key 11, Size 16). The driver accepts both `\??\pipe` and `\Device\NamedPipe`, requires a following backslash, and stores the NT prefix `\Device\NamedPipe`. The client copies an already-NT path through and does not apply a separate `\Device\NamedPipe` rejection.
 - Storage References: Keyed by volume GUID (`EspCreateVolumeReference`, Key 8, Size 16) or disk path (`EspCreateDiskReference`, Key 9, Size 16).
 - Registry References: Keyed by normalized registry path (`EspCreateRegistryKeyReference`, Key 12, Size 16). Any path mints an entry, including paths that do not exist; the driver performs no registry open on this path.
 - Desktop References: Keyed by desktop handle value (`EspCreateDesktopReference`, Key 15, Size 8). The client translates the desktop name to an `HDESK` via `OpenDesktopW` and sends the handle value; the name never crosses the port.
@@ -3024,7 +3025,7 @@ sequenceDiagram
         activate Port
         Port->>Driver: fltmgr::connect_callback_wesp()
         activate Driver
-        Driver->>Driver: Verify Token Attributes<br/>& Process Protection (PPL)
+        Driver->>Driver: Query code integrity, then the token<br/>Apply the protection check only when required
         Driver-->>Port: Accept Connection (Port Handle, cookie 1)
         deactivate Driver
         Port-->>DLL: Connection Established
@@ -3113,7 +3114,7 @@ This workflow establishes an authenticated client connection:
 1. Application registers the identity with `EspRegisterClient` (opcode 1; the port closes immediately), then calls `EspConnectClient(ClientGuid, &ClientHandle)`.
 2. `espclient.dll` allocates `Esp::ClientObject` and formats a 20-byte connect context (Opcode 3 + GUID).
 3. `FilterConnectCommunicationPort` transmits context to `\\EspFilterPort`.
-4. `wesp.sys` intercepts connection, verifies `WESP://Permission` token attribute, validates PPL antimalware level, and checks capability tiers.
+4. `wesp.sys` queries code integrity, then reads `WESP://Permission`, applies the discriminator and the one-byte protection check, and checks capability tiers.
 5. `wesp.sys` registers client into altitude-sorted collection and returns port handle.
 6. `espclient.dll` stores port handle in `Esp::ClientObject` and returns 16-byte handle pair to caller.
 
@@ -3135,8 +3136,9 @@ participant Policy as ntoskrnl.exe<br/>Token & Policy
         activate Port
         Port->>Driver: fltmgr::connect_callback_wesp()
         activate Driver
+        Driver->>Policy: Query code integrity (8-byte buffer, test-sign bit 0x2)
         Driver->>Policy: Query TokenSecurityAttributes (class 39)<br/>Validate WESP://Permission (Tag 1, Octet Length >= 16)
-        Driver->>Policy: Audit Process Protection (PsProtectedSignerAntimalware / PPL)
+        Driver->>Policy: If test signing is off and permission is 2, require discriminator 0x4D564900 and (byte and 0xF7) == 0x31
         Driver->>Driver: Verify Client State Tier (Tier 0 Full / Tier 1 Restricted)
         Driver->>Driver: Insert into Altitude-Sorted Collection (RtlCompareAltitudes)
         Driver-->>Port: Accept (Role 1 Port Handle)
@@ -3312,7 +3314,7 @@ participant Agent as Consumer Process<br/>Security Agent
         App->>Driver: Intercepted File Write Operation
         activate Driver
         Driver->>Driver: Rule Engine Match: Enqueue Telemetry
-        Driver->>Driver: Allocate 64 KiB Lookaside Region<br/>Format Header (0x78) & Event Data (0xA8)<br/>Build Pointer Fixup Table (_ESP_POINTER_FIXUP_)
+        Driver->>Driver: Allocate from 4 KiB and 64 KiB nonpaged lookasides<br/>Format Header (0x78) and Event Data (0xA8)
         Driver->>Queue: Enqueue Async Notification<br/>Charge Quota: (element_count << 16) | 0x1000
         activate Queue
         deactivate Driver
@@ -3513,11 +3515,11 @@ This section documents empirical validation findings and kernel debugging observ
 
 ### Target Host Environment and Binary Provenance
 
-Enforcement and callback behavior were evaluated on a real VM (Windows 11 Insider Preview, build `10.0.29641.0`). The target host executed with kernel-mode Address Space Layout Randomization (KASLR) active, randomizing the `wesp.sys` image base on each boot (no boot-config capture attached).
+The live rows in this section were collected on Windows 11 build 10.0.29641. The current static image is the 2026-10-14 compile from build 10.0.29712, listed in the provenance table. Capability masks and disposition statuses match across those images.
 
-Binary provenance across test environments:
+Binary provenance for the older live host:
 
-- **Kernel Driver (`wesp.sys`)**: The extracted static binary comprises 4,217,568 bytes (3,898 functions). The driver on build `10.0.29641.0` represents a subsequent build, presumed to carry identical export ordinals and capability table structures (VM image not pulled for comparison).
+- **Kernel Driver (`wesp.sys`)**: The 10.0.29641 live host used an earlier image. The current driver is 4,151,432 bytes, with 4,093 functions and 50 exports. Capability masks on that image match the table in this specification.
 - **User-Mode Client (`espclient.dll`)**: The build-10.0.29641.0 library comprises 1,108,088 bytes (SHA-256 `6ea81fe48b9068ff893ae76ebd00f5e7e1397d422b71ba48477d64a3f5ef73f8`). The extracted static reference comprises 1,102,048 bytes. The extracted static reference exhibits `EventModify::from_ffi` conversion logic and error code mappings to which the build-10.0.29641.0 library is presumed identical (comparison pending a DLL pull from the VM).
 
 ### Results on Build 10.0.29641.0
@@ -3640,7 +3642,7 @@ When multiple clients attach to WESP and register overlapping rules on the same 
 
 - Rules are evaluated in altitude order according to client registration altitudes.
 - If a higher-altitude client evaluates an operation and returns a blocking action (`FLT_PREOP_COMPLETE` with error status), the operation terminates immediately. Lower-altitude clients receive no notification (no trace covers the dispatcher loop short-circuit; this half follows from mechanism plus structure).
-- If a rule evaluates to `ForceAllow` (working name; zero code occurrences), the in-memory override supersedes other non-blocking actions, guaranteeing pass-through for trusted operations (no trace covers this behavior).
+- If a rule evaluates to `ForceAllow` (internal discriminant 11, wire selector 9), the in-memory override supersedes other non-blocking actions. `Rule::to_persisted` panics on that discriminant, so the action is not written to the registry. No trace covers the dispatcher behavior.
 
 #### Client Disconnection During In-Flight Payload Retrieval
 
@@ -4017,7 +4019,7 @@ Key numerical constants, bitmasks, and operational boundaries across WESP:
 | `DISCONNECT_DRAIN_TIMEOUT`      | `300` seconds               | Client / Listener    | Unbiased-time bound for draining in-flight I/O during port disconnect (bound not located in the analyzed image).                                                               |
 | `PROPERTY_RETRY_BUDGET`         | `10` attempts               | Client / Query       | Maximum resize negotiation attempts before returning timeout.                                                                                                                  |
 | `WIRE_MAGIC_HEADER`             | `0x57455350` (`"WESP"`)     | Wire Schema          | 32-bit validation magic in `StoredFilter` and `StoredContextKeyUpdates` (literal unrecovered: no occurrence in code; byte order unresolved against the wire tag `0x50534557`). |
-| `WNF_BOOT_STATE_NAME`           | `0x418B0D3EA3BC0875`        | Boot / WNF           | 64-bit WNF state the BootMonitor subscribes to; payload DWORD `3` triggers the `boot_id` stamp.                                                                                |
+| `WNF_BOOT_STATE_NAME` | not an immediate in this image | Boot / WNF | The 10.0.29667 notes published `0x418B0D3EA3BC0875`. This image does not contain that qword as an immediate. A 4-byte WNF payload whose first dword is 3 still stamps `boot_id`. |
 | `KERNEL_STACK_THRESHOLD`        | `0x4000` (16,384 bytes)     | Rule Engine / Stack  | Free kernel stack below which `process_event_internal_<Event>` bounces through `KeExpandKernelStackAndCalloutEx`.                                                              |
 | `KERNEL_STACK_EXPAND_SIZE`      | `0x6000` (24,576 bytes)     | Rule Engine / Stack  | Stack guarantee passed to `KeExpandKernelStackAndCalloutEx` on the slow path.                                                                                                  |
 
@@ -4281,7 +4283,7 @@ The table below defines terms as used in this specification; the defining sectio
 | APC_LEVEL                                | The IRQL ceiling for pageable buffer variants: user/kernel buffer gates require `KeGetCurrentIrql() <= APC_LEVEL`. ( Streaming and Input Output Buffers)                                                                                                                                                                                                                                                                                                                            |
 | PASSIVE_LEVEL                            | The IRQL at which KTM queries run and at which a SYNCHRONIZE post-operation is forced to execute in the caller thread context. ( Kernel Transaction Manager Integration; Disposition Determination and Disposition Tables)                                                                                                                                                                                                                                                          |
 | rundown protection                       | `EX_RUNDOWN_REF` domains (EspState, EspCore, boot-init) that callbacks acquire on entry and release on exit so teardown drains in-flight work before freeing state. ( Object Hierarchy and Rundown Protection)                                                                                                                                                                                                                                                                      |
-| lookaside list                           | Pre-allocated pool backing for hot paths (string-match scratch buffers, 64 KiB notification regions); the string-match path draws scratch per evaluation with pool fallback on miss. ( String Pattern Matching Engine; Producer-Consumer Queue Architecture)                                                                                                                                                                                                                        |
+| lookaside list | Pre-allocated nonpaged slabs for hot paths. Notification envelopes use a 4 KiB slab and payloads use a 64 KiB slab. String matching draws scratch from its own lookaside. |
 | minifilter altitude                      | Installation-time Filter Manager ordering key (service-key property, not compiled in); `wesp.sys` attaches at `329500` (`FSFilter Anti-Virus`), above `WdFilter.sys` at `328010`. ( Operating Environment and Altitudes)                                                                                                                                                                                                                                                            |
 | WdFilter                                 | The standard Windows Defender minifilter (`WdFilter.sys`, altitude 328010) that `wesp.sys` pre-processes; the static 129-function engine (`Mp*` in the baseline fork analysis, `EspFlt*` in the current build) is a trimmed derivative of its engine, not a link dependency. ( Operating Environment and Altitudes; Engine Architecture and Feature Flags)                                                                                                                          |
 | MpRtp                                    | Defender Real-Time Protection SideBand plugin (`MpRtp.dll`, build 4.18.26080.3), the sole in-image linker against `espclient.dll` (15 bound-IAT imports, no delay-load machinery), client GUID `{EDCF342B-E484-43A0-A8A6-A76C7ACAE8BF}`. ( Target Host Integration)                                                                                                                                                                                                                 |
@@ -4298,11 +4300,11 @@ The table below defines terms as used in this specification; the defining sectio
 | order key                                | The explicit integer that orders rules within one client (clients order by altitude); install path `OrderGroupedRules::insert_or_replace(OrderKey)`. ( Core Architectural Principles; Anatomy of One Rule)                                                                                                                                                                                                                                                                          |
 | BDD bucket                               | The serialized per-rule BDD node set produced by `RuleBddBuilder` at `EspUpdateRules` time and shipped inside the kind-0 batch. ( Client-Side Rule Pipeline)                                                                                                                                                                                                                                                                                                                        |
 | stable items arena (`StableItems`)       | Client-side pointer-stability store (`StableItems::stash`) where comparison RHS values are copied so their addresses stay valid during serialization. ( Client-Side Rule Pipeline)                                                                                                                                                                                                                                                                                                  |
-| ForceAllow (in-memory override)          | Working-name internal action variant that forces pass-through without persisting; neither the wire nor the registry schema can express it. ( Rule Definition and Action Model; Design Observations)                                                                                                                                                                                                                                                                                 |
+| ForceAllow (in-memory override)          | Wire selector 9 stores internal discriminant 11. `Rule::to_persisted` panics on that discriminant, so the action is not written to the registry. ( Rule Definition and Action Model; Design Observations)                                                                                                                                                                                                                                                                                 |
 | BootMonitor                              | The WNF subscription registered at `DriverEntry` that stamps the persisted `boot_id` from `KUSER_SHARED_DATA.BootId` when a boot-state WNF payload equals `3`. ( Boot-Time Persisted-Store Recovery and WNF BootMonitor)                                                                                                                                                                                                                                                            |
-| boot_id                                  | A `REG_DWORD` under `PersistedStore` recording the OS loader `KUSER_SHARED_DATA.BootId` at the last stamp; the reboot-detection oracle that gates persisted-store load versus recovery. ( Boot-Time Persisted-Store Recovery and WNF BootMonitor)                                                                                                                                                                                                                                   |
+| boot_id | A 4-byte value under `HKLM\SYSTEM\Wesp\Boot` recording `KUSER_SHARED_DATA.BootId`. Recovery does not require the registry type to be `REG_DWORD`. A length other than 4, or a gap of 4 or more, discards stale persisted state. |
 | WNF (Windows Notification Facility)      | Kernel notification mechanism (`ExSubscribeWnfStateChange` / `ExQueryWnfStateData`) the driver uses to detect boot completion and trigger the `boot_id` refresh; distinct from the `RtlQueryFeatureConfiguration` feature gate. ( Boot-Time Persisted-Store Recovery and WNF BootMonitor)                                                                                                                                                                                           |
-| RecoveryMonitor                          | The `wesp_lib::recovery` routine that recursively wipes `HKLM\SYSTEM\CurrentControlSet\Services\Wesp\PersistedStore` when the `boot_id` oracle indicates stale state. ( Boot-Time Persisted-Store Recovery and WNF BootMonitor)                                                                                                                                                                                                                                                                                |
+| RecoveryMonitor | `recovery_needed` compares `boot_id` under `HKLM\SYSTEM\Wesp\Boot` with `KUSER_SHARED_DATA.BootId`. A gap of 4 or more, a missing value, or a value whose length is not 4 bytes discards stale persisted state. |
 | kernel stack expansion                   | The `IoGetStackLimits` plus `KeExpandKernelStackAndCalloutEx` guard that re-dispatches rule evaluation onto a fresh 24 KB stack when less than 16 KB of kernel stack remains. ( Kernel Stack Expansion in Rule Evaluation)                                                                                                                                                                                                                                                          |
 
 ## Easily Confused Pairs

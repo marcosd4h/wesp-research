@@ -278,7 +278,9 @@ void ReportSession(const esp::EspSession& session, bool log_steps) {
   const model::ClientSpec client;
   const bool connected = session.Connect(client);
   (void)session.CreateQueue();
-  (void)session.ArmNotification();
+  // This client returns ERROR_INVALID_STATE from EspArmEventNotification
+  // until the queue has a completion callback.
+  (void)session.ConnectAndArm();
   ReportSession(session, false);
   session.Disconnect();
   return connected ? 0 : 1;
@@ -1600,7 +1602,10 @@ int Dispatch(const Options& options) {
     return Fail(plan_error);
   }
 
-  if (plan.auto_no_provision_applied) {
+  const bool record_explicit_provision =
+      options.command == "service" && !options.positional.empty() &&
+      options.positional[0] == "install";
+  if (plan.auto_no_provision_applied && !record_explicit_provision) {
     effective_options.no_provision = true;
     if (Log::WouldLog(LogLevel::Info)) {
       Log::Info(

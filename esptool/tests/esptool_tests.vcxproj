@@ -44,7 +44,7 @@
       <TreatWarningAsError>true</TreatWarningAsError>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
-      <PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;UNICODE;_UNICODE;DOCTEST_CONFIG_USE_STD_HEADERS;ESPTOOL_RULES_DIR=R"($(ProjectDir)..\rules)";%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;UNICODE;_UNICODE;DOCTEST_CONFIG_USE_STD_HEADERS;ESPTOOL_RULES_DIR=R"($(ProjectDir)..\..\rules)";%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalIncludeDirectories>$(ProjectDir);$(ProjectDir)..\src;$(ProjectDir)..\third_party\doctest;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
       <AdditionalOptions>/external:I "$(ProjectDir)..\third_party\doctest" /Zc:__cplusplus /utf-8 %(AdditionalOptions)</AdditionalOptions>
