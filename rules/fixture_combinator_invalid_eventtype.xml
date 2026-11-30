@@ -1,10 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Sample esptool rule document.
-
-  The numeric fields are authoritative. The symbolic attributes (event,
-  propertyName, op, value) are labels carried into logs and reports. See
-  README.md for the schema reference.
+  Intentional negative fixture with out-of-domain eventType values (12, 30,
+  and 1 paired with incompatible Process combinators). Filter comparands are
+  valid so the XML parses cleanly and fails closed at rule validation/install.
 -->
 <esptool>
   <client name="esptool-demo" altitude="385000"/>
@@ -13,7 +11,7 @@
     <rule name="file-write-under-temp" event="FileWrite" eventType="12"
           lifetime="transient" flags="0" action="0">
       <and>
-        <filter type="5" comparand="1" operand="0" property="3"
+        <filter type="5" comparand="3" operand="0" property="3"
                 propertyName="path" op="contains" value="C:\temp"/>
         <filter type="10" comparand="1" operand="0" property="1"
                 propertyName="processId" op="equals" value="1234"/>
@@ -32,9 +30,9 @@
     <rule name="process-create-or-load-image" event="ProcessCreate" eventType="1"
           lifetime="transient">
       <or>
-        <filter type="10" comparand="1" operand="0" property="2"
-                propertyName="imageName" op="equals" value="notepad.exe"/>
-        <filter type="10" comparand="1" operand="0" property="3"
+        <filter type="10" comparand="1" operand="0" property="20"
+                propertyName="imageFileNtPath" op="equals" value="$nt:C:\Windows\System32\notepad.exe"/>
+        <filter type="10" comparand="3" operand="0" property="1"
                 propertyName="commandLine" op="contains" value="powershell"/>
       </or>
     </rule>

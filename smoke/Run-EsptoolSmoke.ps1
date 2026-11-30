@@ -5,7 +5,7 @@
 
 .DESCRIPTION
   Copy this folder and esptool.exe onto the guest. Rule XML lives in
-  tools/esptool/rules on the host; the pusher places those leaves in
+  ..\rules in the repository; a staged guest folder places those leaves in
   rules\ next to this script on the guest.
   Run elevated. SYSTEM hops use scheduled tasks. Each case writes
   stdout plus EXIT= under -OutDir and a TSV/JSON summary.
@@ -25,7 +25,7 @@
 
 .PARAMETER RulesDir
   Rule XML directory. Default: rules\ next to this script (guest
-  payload), then ..\rules (in-repo tools/esptool/rules), then
+  payload), then ..\rules (repository layout), then
   C:\tools\esptool-rules.
 
 .PARAMETER OutDir
@@ -38,8 +38,8 @@
   Skip diskpart VHD volume mount and dismount pumps.
 
 .PARAMETER DenyOnly
-  Run host facts, --help / enforce-compat, and the XML deny coverage
-  block only. Used to retest deny scoring without the full suite.
+  Run host facts, --help, and the native 33-event Block + EventModify 1..4
+  deny matrix only. Used to retest deny scoring without the full suite.
 #>
 param(
     [string]$Exe,
@@ -74,6 +74,8 @@ function Resolve-RulesDir([string[]]$Candidates) {
 if (-not $Exe) {
     $Exe = Resolve-Existing @(
         (Join-Path $script:Root 'esptool.exe')
+        (Join-Path (Split-Path -Parent $script:Root) 'esptool.exe')
+        (Join-Path (Split-Path -Parent $script:Root) 'esptool\build\bin\Release\esptool.exe')
         'C:\tools\esptool.exe'
     )
 }
@@ -93,7 +95,7 @@ if (-not $Exe -or -not (Test-Path -LiteralPath $Exe)) {
     exit 2
 }
 if (-not $RulesDir -or -not (Test-Path -LiteralPath $RulesDir)) {
-    Write-Error 'rules directory not found. Pass -RulesDir or use tools/esptool/rules.'
+    Write-Error 'rules directory not found. Pass -RulesDir or place rules\ next to smoke\.'
     exit 2
 }
 if (-not (Test-Path -LiteralPath $Dll)) {
@@ -114,6 +116,7 @@ $script:SummaryJson = Join-Path $OutDir 'summary.json'
 $script:CoverageJson = Join-Path $OutDir 'coverage.json'
 $script:Cases = New-Object System.Collections.Generic.List[object]
 $script:RulesUsed = New-Object 'System.Collections.Generic.HashSet[string]'
+$script:ActiveRuleLeaf = ''
 Set-Content -LiteralPath $script:SummaryTsv -Value "case`twant`tgot`tverdict`tgroup`tnote" -Encoding UTF8
 $script:TaskPrefix = 'Esptool-Smoke-'
 $script:Wd = Split-Path -Parent $Exe
@@ -138,17 +141,19 @@ function Add-Case {
     elseif ($Want -eq '2' -and $Got -eq 2) { $verdict = 'PASS' }
     elseif ($Want -eq 'nz' -and $Got -ne 0) { $verdict = 'PASS' }
     $row = [pscustomobject]@{
-        name    = $Name
-        want    = $Want
-        got     = $Got
-        verdict = $verdict
-        group   = $Group
-        note    = $Note
+        name      = $Name
+        want      = $Want
+        got       = $Got
+        verdict   = $verdict
+        group     = $Group
+        note      = $Note
+        rule_leaf = [string]$script:ActiveRuleLeaf
     }
     $script:Cases.Add($row)
     $line = "{0}`t{1}`t{2}`t{3}`t{4}`t{5}" -f $Name, $Want, $Got, $verdict, $Group, ($Note -replace "`t", ' ')
     Add-Content -LiteralPath $script:SummaryTsv -Value $line -Encoding UTF8
     Write-Output ("RESULT {0} want={1} got={2} {3} [{4}] {5}" -f $Name, $Want, $Got, $verdict, $Group, $Note)
+    $script:ActiveRuleLeaf = ''
 }
 
 function Start-SystemCmd {
@@ -241,7 +246,9 @@ function New-UniqueRules {
         return $null
     }
     if ($null -ne $script:RulesUsed) {
-        [void]$script:RulesUsed.Add([System.IO.Path]::GetFileName($Src))
+        $srcLeaf = [System.IO.Path]::GetFileName($Src)
+        [void]$script:RulesUsed.Add($srcLeaf)
+        $script:ActiveRuleLeaf = $srcLeaf
     }
     return $dst
 }
@@ -280,7 +287,7 @@ function Add-UniqueEqualsFilter {
         [string]$Value
     )
     $leaf = switch ($Kind) {
-        'process' { '<filter type="10" comparand="1" property="1" value="{0}"/>' -f $Value }
+        'process' { '<filter type="10" comparand="1" property="20" value="{0}"/>' -f $Value }
         'fileobject' { '<filter type="6" comparand="1" property="1" value="{0}"/>' -f $Value }
         'registry' { '<filter type="8" comparand="1" property="1" value="{0}"/>' -f $Value }
     }
@@ -329,14 +336,60 @@ function New-RegProbe {
     }
 }
 
+function Split-CommandLineArgs {
+    param([string]$Line)
+    $result = New-Object System.Collections.Generic.List[string]
+    if ([string]::IsNullOrWhiteSpace($Line)) {
+        return ,$result.ToArray()
+    }
+    $sb = New-Object System.Text.StringBuilder
+    $inQuotes = $false
+    $hasToken = $false
+    for ($i = 0; $i -lt $Line.Length; $i++) {
+        $ch = $Line[$i]
+        if ($ch -eq '\' -and ($i + 1) -lt $Line.Length -and $Line[$i + 1] -eq '"') {
+            [void]$sb.Append('"')
+            $hasToken = $true
+            $i++
+            continue
+        }
+        if ($ch -eq '"') {
+            $inQuotes = -not $inQuotes
+            $hasToken = $true
+            continue
+        }
+        if (-not $inQuotes -and [char]::IsWhiteSpace($ch)) {
+            if ($hasToken) {
+                $result.Add($sb.ToString())
+                [void]$sb.Clear()
+                $hasToken = $false
+            }
+            continue
+        }
+        [void]$sb.Append($ch)
+        $hasToken = $true
+    }
+    if ($hasToken) {
+        $result.Add($sb.ToString())
+    }
+    return ,$result.ToArray()
+}
+
 function Invoke-AdminEsp {
     param([string]$Title, [string]$ArgLine)
     Write-Output ""
     Write-Output ("===== admin:" + $Title + " =====")
+    if ($null -ne $script:RulesUsed -and $ArgLine -match '--rules(?:\s+|=)(?:"([^"]+)"|(\S+))') {
+        $rPath = $(if ($Matches[1]) { $Matches[1] } else { $Matches[2] })
+        $rLeaf = ([System.IO.Path]::GetFileName($rPath)) -replace '-\d+(?=\.xml$)', ''
+        if (Test-Path -LiteralPath (Join-Path $RulesDir $rLeaf)) {
+            [void]$script:RulesUsed.Add($rLeaf)
+            $script:ActiveRuleLeaf = $rLeaf
+        }
+    }
     $stdout = Join-Path $OutDir ("admin_{0}.out" -f $Title)
     Remove-Item -LiteralPath $stdout -Force -ErrorAction SilentlyContinue
-    $argArray = @()
-    if ($ArgLine) { $argArray = $ArgLine -split ' ' }
+    $argArray = @(Split-CommandLineArgs $ArgLine)
     & $Exe @argArray > $stdout 2>&1
     $code = [int]$LASTEXITCODE
     "EXIT=$code" | Add-Content -LiteralPath $stdout
@@ -353,8 +406,13 @@ function Invoke-SystemEsp {
     )
     Write-Output ""
     Write-Output ("===== system:" + $Title + " =====")
-    if ($null -ne $script:RulesUsed -and $ArgLine -match '--rules(?:\s+|=)(\S+)') {
-        [void]$script:RulesUsed.Add([System.IO.Path]::GetFileName($Matches[1]))
+    if ($null -ne $script:RulesUsed -and $ArgLine -match '--rules(?:\s+|=)(?:"([^"]+)"|(\S+))') {
+        $rPath = $(if ($Matches[1]) { $Matches[1] } else { $Matches[2] })
+        $rLeaf = ([System.IO.Path]::GetFileName($rPath)) -replace '-\d+(?=\.xml$)', ''
+        if (Test-Path -LiteralPath (Join-Path $RulesDir $rLeaf)) {
+            [void]$script:RulesUsed.Add($rLeaf)
+            $script:ActiveRuleLeaf = $rLeaf
+        }
     }
     $stdout = Join-Path $OutDir ("sys_{0}.out" -f $Title)
     $wrapper = Join-Path $env:TEMP ("esptool_smoke_{0}.cmd" -f $Title)
@@ -432,16 +490,62 @@ function Invoke-SystemScript {
     return [int]$code
 }
 
+function Invoke-TriggerBatch {
+    param(
+        [string]$TaskTag,
+        [string]$CmdFile,
+        [string]$OutFile,
+        [string[]]$Lines,
+        [string]$DoneMarker,
+        [switch]$DirectAdmin,
+        [int]$WaitSec = 25
+    )
+    $innerCmd = $CmdFile + '.inner.cmd'
+    Remove-Item -LiteralPath $OutFile, $innerCmd -Force -ErrorAction SilentlyContinue
+    $innerBody = @(
+        '@echo off'
+        "cd /d `"$script:Wd`""
+    ) + $Lines
+    $innerBody -join "`r`n" | Set-Content -LiteralPath $innerCmd -Encoding ASCII
+    $outerBody = @(
+        '@echo off'
+        "call `"$innerCmd`" >> `"$OutFile`" 2>&1"
+        "echo $DoneMarker >> `"$OutFile`""
+    )
+    $outerBody -join "`r`n" | Set-Content -LiteralPath $CmdFile -Encoding ASCII
+    try {
+        if ($DirectAdmin) {
+            cmd.exe /c "`"$CmdFile`"" | Out-Null
+        } else {
+            $tName = $script:TaskPrefix + $TaskTag
+            Start-SystemCmd $tName $CmdFile -NoPsExec
+            $dl = (Get-Date).AddSeconds($WaitSec)
+            do {
+                Start-Sleep -Milliseconds 150
+                if (Test-Path -LiteralPath $OutFile) {
+                    $raw = Get-Content -LiteralPath $OutFile -Raw -ErrorAction SilentlyContinue
+                    if ($raw -and $raw -match [regex]::Escape($DoneMarker)) { break }
+                }
+            } while ((Get-Date) -lt $dl)
+            Unregister-ScheduledTask -TaskName $tName -Confirm:$false -ErrorAction SilentlyContinue
+        }
+    } finally {
+        Remove-Item -LiteralPath $CmdFile, $innerCmd -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Invoke-MonitorTrigger {
     param(
         [string]$Title,
         [string]$RulesPath,
         [string[]]$TriggerLines,
-        [int]$DurationMs = 12000,
+        [string[]]$NegativeTriggerLines = @(),
+        [int]$DurationMs = 7000,
         [string]$Want = '0',
         [switch]$Iocp,
+        [string]$StateCallback = '',
+        [switch]$DirectAdminTrigger,
         [string]$ExpectEvent = '',
-        [string]$ExpectEventAny = '',
         [string]$ExpectName = '',
         [string]$ExpectProps = '',
         [hashtable]$Replace = @{},
@@ -451,17 +555,32 @@ function Invoke-MonitorTrigger {
         [string]$BindValue = '',
         [string]$BindFileValue = '',
         [string]$BindRegValue = '',
-        [int]$MaxNotifications = 20,
-        [int]$TriggerDelaySec = 4,
+        [int]$MaxNotifications = 0,
+        [int]$TriggerDelaySec = 1,
         [string]$ExpectText = ''
     )
     Write-Output ""
     Write-Output ("===== monitor:" + $Title + " =====")
+    $ruleLeaf = [System.IO.Path]::GetFileName($RulesPath)
+    if ($Want -eq '0' -and $ruleLeaf -like 'filter_*' -and $NegativeTriggerLines.Count -eq 0) {
+        Add-Case ("monitor_" + $Title) '0' 1 'monitor' 'missing-negative-control'
+        return
+    }
+    if ($MaxNotifications -le 0) {
+        if ($Want -eq '0' -and $ExpectEvent -and ($ExpectEvent -notmatch ',')) {
+            $MaxNotifications = 1
+        } else {
+            $MaxNotifications = 30
+        }
+    }
     $monOut = Join-Path $OutDir ("mon_{0}.out" -f $Title)
+    $monLog = Join-Path $OutDir ("mon_{0}.log" -f $Title)
+    $negOut = Join-Path $OutDir ("neg_{0}.out" -f $Title)
     $trigOut = Join-Path $OutDir ("trig_{0}.out" -f $Title)
     $monCmd = Join-Path $env:TEMP ("esptool_smoke_mon_{0}.cmd" -f $Title)
+    $negCmd = Join-Path $env:TEMP ("esptool_smoke_neg_{0}.cmd" -f $Title)
     $trigCmd = Join-Path $env:TEMP ("esptool_smoke_trig_{0}.cmd" -f $Title)
-    Remove-Item -LiteralPath $monOut, $trigOut -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $monOut, $monLog, $negOut, $trigOut -Force -ErrorAction SilentlyContinue
     $bindNote = ''
     $unique = New-UniqueRules -Src $RulesPath -Replace $Replace
     if (-not $unique) {
@@ -490,28 +609,53 @@ function Invoke-MonitorTrigger {
         [System.IO.File]::WriteAllText($unique, $xmlText, [System.Text.UTF8Encoding]::new($false))
     }
     $iocpFlag = $(if ($Iocp) { ' --iocp' } else { '' })
-    $waitSec = [int]([Math]::Ceiling($DurationMs / 1000.0) + 18)
+    $stateCbFlag = $(if ($StateCallback) { ' --state-callback ' + $StateCallback } else { '' })
+    $effDuration = $DurationMs
+    if ($NegativeTriggerLines.Count -gt 0 -and $effDuration -lt 10000) {
+        $effDuration = 10000
+    }
+    $waitSec = [int]([Math]::Ceiling($effDuration / 1000.0) + 18)
     @(
         '@echo off'
         "cd /d `"$script:Wd`""
-        "`"$Exe`" --worker monitor --duration $DurationMs --max $MaxNotifications --rules `"$unique`" --no-provision --dll `"$Dll`" --log `"$OutDir\mon_$Title.log`"$iocpFlag > `"$monOut`" 2>&1"
+        "`"$Exe`" --worker monitor --duration $effDuration --max $MaxNotifications --rules `"$unique`" --no-provision --dll `"$Dll`" --log `"$monLog`"$iocpFlag$stateCbFlag > `"$monOut`" 2>&1"
         "echo EXIT=%ERRORLEVEL% >> `"$monOut`""
     ) -join "`r`n" | Set-Content -LiteralPath $monCmd -Encoding ASCII
-    $trigBody = @(
-        '@echo off'
-        "cd /d `"$script:Wd`""
-        "echo TRIGGER_START >> `"$trigOut`""
-    ) + $TriggerLines + @(
-        "echo TRIGGER_DONE >> `"$trigOut`""
-    )
-    $trigBody -join "`r`n" | Set-Content -LiteralPath $trigCmd -Encoding ASCII
+
     Start-SystemCmd ($script:TaskPrefix + 'M-' + $Title) $monCmd -NoPsExec
-    if ($TriggerDelaySec -lt 1) { $TriggerDelaySec = 1 }
-    Start-Sleep -Seconds $TriggerDelaySec
-    Start-SystemCmd ($script:TaskPrefix + 'T-' + $Title) $trigCmd -NoPsExec
+    $readyDeadline = (Get-Date).AddSeconds(12)
+    do {
+        Start-Sleep -Milliseconds 150
+        if (Test-Path -LiteralPath $monLog) {
+            $lt = Get-Content -LiteralPath $monLog -Raw -ErrorAction SilentlyContinue
+            if ($lt -and ($lt -match 'monitor: rules installed, pumping')) { break }
+        }
+        if (Test-Path -LiteralPath $monOut) {
+            $ot = Get-Content -LiteralPath $monOut -Raw -ErrorAction SilentlyContinue
+            if ($ot -and ($ot -match 'EXIT=')) { break }
+        }
+    } while ((Get-Date) -lt $readyDeadline)
+    Start-Sleep -Milliseconds 150
+
+    $negFailed = $false
+    if ($NegativeTriggerLines.Count -gt 0) {
+        Invoke-TriggerBatch -TaskTag ('N-' + $Title) -CmdFile $negCmd -OutFile $negOut -Lines $NegativeTriggerLines -DoneMarker 'NEG_TRIGGER_DONE' -DirectAdmin:$DirectAdminTrigger
+        Start-Sleep -Milliseconds 350
+        if (Test-Path -LiteralPath $monLog) {
+            $negLog = Get-Content -LiteralPath $monLog -Raw -ErrorAction SilentlyContinue
+            if ($negLog -and ($negLog -match '\[INFO \]\s+notification\s+#')) {
+                $negFailed = $true
+            }
+        }
+    }
+
+    Invoke-TriggerBatch -TaskTag ('T-' + $Title) -CmdFile $trigCmd -OutFile $trigOut -Lines $TriggerLines -DoneMarker 'POS_TRIGGER_DONE' -DirectAdmin:$DirectAdminTrigger -WaitSec $waitSec
     [void](Wait-Out $monOut $waitSec)
     $code = -1
     $note = $(if ($bindNote) { $bindNote } else { '' })
+    if ($NegativeTriggerLines.Count -gt 0) {
+        $note = ($note + $(if ($negFailed) { ' neg=FIRED' } else { ' neg=0' })).Trim()
+    }
     $text = ''
     if (Test-Path -LiteralPath $monOut) {
         $text = Get-Content -LiteralPath $monOut -Raw
@@ -528,9 +672,13 @@ function Invoke-MonitorTrigger {
             ForEach-Object { Write-Output $_.Line }
     }
     Unregister-ScheduledTask -TaskName ($script:TaskPrefix + 'M-' + $Title) -Confirm:$false -ErrorAction SilentlyContinue
-    Unregister-ScheduledTask -TaskName ($script:TaskPrefix + 'T-' + $Title) -Confirm:$false -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $monCmd, $trigCmd -Force -ErrorAction SilentlyContinue
-    if ($Want -eq '0' -and -not $ExpectEvent -and -not $ExpectEventAny -and -not $ExpectName) {
+    Remove-Item -LiteralPath $monCmd -Force -ErrorAction SilentlyContinue
+
+    if ($negFailed) {
+        $code = 1
+        $note = ($note + ' neg-ctrl-fired').Trim()
+    }
+    if ($Want -eq '0' -and -not $ExpectEvent -and -not $ExpectName) {
         $code = 1
         $note = ($note + ' unbound-want0').Trim()
     }
@@ -547,21 +695,15 @@ function Invoke-MonitorTrigger {
         }
     }
     if ($Want -eq '0' -and $ExpectEvent) {
-        $eventRx = 'event=' + [regex]::Escape($ExpectEvent) + '(\s|$)'
-        if ($text -notmatch $eventRx) {
-            $code = 1
-            $note = ($note + ' event-miss').Trim()
-        }
-    }
-    if ($Want -eq '0' -and $ExpectEventAny) {
-        $anyHit = $false
-        foreach ($ev in ($ExpectEventAny -split ',')) {
-            $eventRx = 'event=' + [regex]::Escape($ev.Trim()) + '(\s|$)'
-            if ($text -match $eventRx) { $anyHit = $true; break }
-        }
-        if (-not $anyHit) {
-            $code = 1
-            $note = ($note + ' event-miss').Trim()
+        foreach ($ev in ($ExpectEvent -split ',')) {
+            $evTrim = $ev.Trim()
+            if ($evTrim) {
+                $eventRx = 'event=' + [regex]::Escape($evTrim) + '(?:\(|\s|$)'
+                if ($text -notmatch $eventRx) {
+                    $code = 1
+                    $note = ($note + ' event-miss:' + $evTrim).Trim()
+                }
+            }
         }
     }
     if ($Want -eq '0' -and $ExpectName) {
@@ -572,12 +714,13 @@ function Invoke-MonitorTrigger {
         }
     }
     if ($Want -eq '0' -and $ExpectText) {
-        if ($text -notlike ('*' + $ExpectText + '*')) {
+        if ($text -notmatch $ExpectText) {
             $code = 1
-            $note = ($note + ' text-miss').Trim()
+            $note = ($note + ' text-miss:' + $ExpectText).Trim()
         }
     }
     Add-Case ("monitor_" + $Title) $Want $code 'monitor' $note
+    $script:ActiveRuleLeaf = ''
 }
 
 function New-PendingTrigger {
@@ -595,10 +738,11 @@ function Invoke-SerializeRules {
     $unique = New-UniqueRules $src
     if (-not $unique) {
         Add-Case $Title '0' 1 'gap' $script:LastRulesError
+        $script:ActiveRuleLeaf = ''
         return 1
     }
     $stdout = Join-Path $OutDir ("sys_{0}.out" -f $Title)
-    $code = Invoke-SystemEsp $Title "--worker rules --no-provision --dll $Dll --rules $unique" 40
+    $code = Invoke-SystemEsp $Title "--worker rules --no-provision --dll `"$Dll`" --rules `"$unique`"" 40
     $note = ''
     if (Test-Path -LiteralPath $stdout) {
         $text = Get-Content -LiteralPath $stdout -Raw
@@ -607,146 +751,16 @@ function Invoke-SerializeRules {
     }
     $ok = ($note -match 'create=0x00000000' -and $note -match ('update=' + [regex]::Escape($ExpectUpdate)))
     Add-Case $Title '0' ($(if ($ok) { 0 } else { 1 })) 'gap' $note
+    $script:ActiveRuleLeaf = ''
     return $code
 }
 
-function Test-NamedDenyRefuseMarker {
-    param([string]$Text)
-    if (-not $Text) { return $false }
-    return [bool](
-        ($Text -match 'needs the espclient.dll enforce-compat patch') -or
-        ($Text -match 'the enforce-compat patch is unavailable') -or
-        ($Text -match 'enforcing action is unavailable') -or
-        ($Text -match 'has no event modify kind')
-    )
+$denyMatrixScript = Join-Path $script:Root 'Invoke-EsptoolDenyMatrix.ps1'
+if (-not (Test-Path -LiteralPath $denyMatrixScript)) {
+    Write-Error ("deny matrix script missing: {0}" -f $denyMatrixScript)
+    exit 2
 }
-
-function Test-CompatHolderMarker {
-    param([string]$Text)
-    if (-not $Text) {
-        return 'none'
-    }
-    $patched = ($Text -match 'enforce-compat: rule') -and ($Text -match 'installed via in-memory client patch')
-    if ($patched) { return 'patched' }
-    # The hold log line is written to stderr and appears while the session is
-    # still alive. The EspUpdateRules status line is stdout and stays buffered
-    # until the holder exits, so it cannot be the live marker.
-    if ($Text -match 'rules: holding session') { return 'installed' }
-    if ($Text -match 'EspUpdateRules\s+0x00000000') { return 'installed' }
-    if (Test-NamedDenyRefuseMarker $Text) { return 'refused' }
-    return 'none'
-}
-
-function Invoke-HeldCompatDeny {
-    param(
-        [string]$Title,
-        [string]$RulesPath,
-        [hashtable]$Replace = @{},
-        [string]$TriggerScript,
-        [string]$DeniedPath,
-        [string]$ControlPath,
-        [string]$ExpectedDeniedHresult,
-        [int]$DurationMs = 45000,
-        [int]$PollSeconds = 20,
-        [int]$PostPatchDelaySec = 3
-    )
-    Write-Output ""
-    Write-Output ("===== compat-deny:" + $Title + " =====")
-    $unique = New-UniqueRules -Src $RulesPath -Replace $Replace
-    if (-not $unique) {
-        Add-Case ($Title + '_compat_logged') '0' 1 'deny' $script:LastRulesError
-        return
-    }
-    $holdOut = Join-Path $OutDir ("hold_{0}.out" -f $Title)
-    $denyOut = Join-Path $OutDir ("deny_{0}.out" -f $Title)
-    $ctrlOut = Join-Path $OutDir ("ctrl_{0}.out" -f $Title)
-    $holdCmd = Join-Path $env:TEMP ("esptool_smoke_hold_{0}.cmd" -f $Title)
-    $denyCmd = Join-Path $env:TEMP ("esptool_smoke_deny_{0}.cmd" -f $Title)
-    $ctrlCmd = Join-Path $env:TEMP ("esptool_smoke_ctrl_{0}.cmd" -f $Title)
-    Remove-Item -LiteralPath $holdOut, $denyOut, $ctrlOut -Force -ErrorAction SilentlyContinue
-    $waitSec = [int]([Math]::Ceiling($DurationMs / 1000.0) + 12)
-    @(
-        '@echo off'
-        "cd /d `"$script:Wd`""
-        "`"$Exe`" --worker rules --enforce-compat --duration $DurationMs --no-provision --dll `"$Dll`" --rules `"$unique`" > `"$holdOut`" 2>&1"
-        "echo EXIT=%ERRORLEVEL% >> `"$holdOut`""
-    ) -join "`r`n" | Set-Content -LiteralPath $holdCmd -Encoding ASCII
-    Start-SystemCmd ($script:TaskPrefix + 'H-' + $Title) $holdCmd -NoPsExec
-    $marker = 'none'
-    $deadline = (Get-Date).AddSeconds($PollSeconds)
-    $holdText = ''
-    do {
-        Start-Sleep -Milliseconds 400
-        if (Test-Path -LiteralPath $holdOut) {
-            $holdText = Get-Content -LiteralPath $holdOut -Raw -ErrorAction SilentlyContinue
-            $marker = Test-CompatHolderMarker $holdText
-            if ($marker -ne 'none') { break }
-        }
-    } while ((Get-Date) -lt $deadline)
-    if ($marker -eq 'none') {
-        Add-Case ($Title + '_compat_logged') '0' 1 'deny' 'compat-marker-miss'
-        Unregister-ScheduledTask -TaskName ($script:TaskPrefix + 'H-' + $Title) -Confirm:$false -ErrorAction SilentlyContinue
-        Get-Process -Name esptool -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $holdCmd -Force -ErrorAction SilentlyContinue
-        return
-    }
-    Add-Case ($Title + '_compat_logged') '0' 0 'deny' $marker
-    if ($marker -ne 'patched' -and $marker -ne 'installed') {
-        Unregister-ScheduledTask -TaskName ($script:TaskPrefix + 'H-' + $Title) -Confirm:$false -ErrorAction SilentlyContinue
-        Get-Process -Name esptool -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $holdCmd -Force -ErrorAction SilentlyContinue
-        return
-    }
-    if ($PostPatchDelaySec -gt 0) { Start-Sleep -Seconds $PostPatchDelaySec }
-    $trigPs = Join-Path $script:Root $TriggerScript
-    @(
-        '@echo off'
-        "cd /d `"$script:Wd`""
-        "powershell -NoProfile -ExecutionPolicy Bypass -File `"$trigPs`" -Path `"$DeniedPath`" > `"$denyOut`" 2>&1"
-    ) -join "`r`n" | Set-Content -LiteralPath $denyCmd -Encoding ASCII
-    Start-SystemCmd ($script:TaskPrefix + 'D-' + $Title) $denyCmd -NoPsExec
-    $denyDeadline = (Get-Date).AddSeconds(20)
-    $denyText = ''
-    do {
-        Start-Sleep -Milliseconds 300
-        if (Test-Path -LiteralPath $denyOut) {
-            $denyText = Get-Content -LiteralPath $denyOut -Raw -ErrorAction SilentlyContinue
-            if ($denyText -match 'operation=') { break }
-        }
-    } while ((Get-Date) -lt $denyDeadline)
-    # The filter deny is the signal. The numeric code is host-shaped:
-    # Process.Start and File.Open on this build surface 0x80131501
-    # (System.SystemException), not the older 0x80004005 / 0x80070490.
-    $denyGot = $(if ($denyText -imatch 'operation=DENIED 0x[0-9A-Fa-f]{8}') { 0 } else { 1 })
-    $denyNote = 'operation-miss'
-    if ($denyText -imatch 'operation=DENIED 0x[0-9A-Fa-f]{8}') { $denyNote = $Matches[0] }
-    Add-Case ($Title + '_denied') '0' $denyGot 'deny' $denyNote
-    @(
-        '@echo off'
-        "cd /d `"$script:Wd`""
-        "powershell -NoProfile -ExecutionPolicy Bypass -File `"$trigPs`" -Path `"$ControlPath`" > `"$ctrlOut`" 2>&1"
-    ) -join "`r`n" | Set-Content -LiteralPath $ctrlCmd -Encoding ASCII
-    Start-SystemCmd ($script:TaskPrefix + 'C-' + $Title) $ctrlCmd -NoPsExec
-    $ctrlDeadline = (Get-Date).AddSeconds(20)
-    $ctrlText = ''
-    do {
-        Start-Sleep -Milliseconds 300
-        if (Test-Path -LiteralPath $ctrlOut) {
-            $ctrlText = Get-Content -LiteralPath $ctrlOut -Raw -ErrorAction SilentlyContinue
-            if ($ctrlText -match 'operation=') { break }
-        }
-    } while ((Get-Date) -lt $ctrlDeadline)
-    $ctrlGot = $(if ($ctrlText -imatch 'operation=OK') { 0 } else { 1 })
-    $ctrlNote = 'operation-miss'
-    if ($ctrlText -imatch 'operation=\S+') { $ctrlNote = $Matches[0] }
-    Add-Case ($Title + '_negative') '0' $ctrlGot 'deny' $ctrlNote
-    [void](Wait-Out $holdOut $waitSec)
-    Unregister-ScheduledTask -TaskName ($script:TaskPrefix + 'H-' + $Title) -Confirm:$false -ErrorAction SilentlyContinue
-    Unregister-ScheduledTask -TaskName ($script:TaskPrefix + 'D-' + $Title) -Confirm:$false -ErrorAction SilentlyContinue
-    Unregister-ScheduledTask -TaskName ($script:TaskPrefix + 'C-' + $Title) -Confirm:$false -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $holdCmd, $denyCmd, $ctrlCmd -Force -ErrorAction SilentlyContinue
-}
-
+. $denyMatrixScript
 $xmlOnDisk = @(Get-ChildItem -LiteralPath $RulesDir -Filter '*.xml')
 $manifestPath = Join-Path $script:Root 'rules.manifest.json'
 if (-not (Test-Path -LiteralPath $manifestPath)) {
@@ -777,11 +791,7 @@ Stop-SmokeTasks
 if ($DenyOnly) {
     $code = Invoke-AdminEsp 'help' '--help'
     Add-Case 'cli_help' '0' $code 'cli' '--help'
-    $helpText = ''
-    $helpOut = Join-Path $OutDir 'admin_help.out'
-    if (Test-Path -LiteralPath $helpOut) { $helpText = Get-Content -LiteralPath $helpOut -Raw }
-    $compatHelpGot = $(if ($helpText -match '--enforce-compat') { 0 } else { 1 })
-    Add-Case 'cli_help_enforce_compat' '0' $compatHelpGot 'cli' '--enforce-compat'
+    Invoke-DenyCoverageSuite
 }
 
 if (-not $DenyOnly) {
@@ -790,11 +800,6 @@ if (-not $DenyOnly) {
 # ---------------------------------------------------------------------------
 $code = Invoke-AdminEsp 'help' '--help'
 Add-Case 'cli_help' '0' $code 'cli' '--help'
-$helpText = ''
-$helpOut = Join-Path $OutDir 'admin_help.out'
-if (Test-Path -LiteralPath $helpOut) { $helpText = Get-Content -LiteralPath $helpOut -Raw }
-$compatHelpGot = $(if ($helpText -match '--enforce-compat') { 0 } else { 1 })
-Add-Case 'cli_help_enforce_compat' '0' $compatHelpGot 'cli' '--enforce-compat'
 $code = Invoke-AdminEsp 'help_h' '-h'
 Add-Case 'cli_help_h' '0' $code 'cli' '-h'
 $code = Invoke-AdminEsp 'no_command' ''
@@ -823,8 +828,8 @@ $code = Invoke-AdminEsp 'missing_log' 'status --log'
 Add-Case 'cli_missing_log' '2' $code 'cli' ''
 $code = Invoke-AdminEsp 'missing_level' 'status --level'
 Add-Case 'cli_missing_level' '2' $code 'cli' ''
-$code = Invoke-AdminEsp 'missing_target' 'status --target'
-Add-Case 'cli_missing_target' '2' $code 'cli' ''
+$code = Invoke-AdminEsp 'missing_event_opt' 'capabilities --event'
+Add-Case 'cli_missing_event_opt' '2' $code 'cli' ''
 $code = Invoke-AdminEsp 'missing_guid' 'unregister --guid'
 Add-Case 'cli_missing_guid' '2' $code 'cli' ''
 $code = Invoke-AdminEsp 'missing_kind' 'query --kind'
@@ -871,29 +876,55 @@ $code = Invoke-AdminEsp 'dashdash' '-- connect'
 Add-Case 'cli_dashdash' '2' $code 'cli' '-- eats the command'
 $code = Invoke-AdminEsp 'dll_missing_file' "exports --dll C:\this\does\not\exist\espclient.dll"
 Add-Case 'cli_dll_missing_file' '2' $code 'cli' ''
-$code = Invoke-AdminEsp 'status_levels_trace' "status --dll $Dll --level TRACE --verbose -v --json --target unused --log $OutDir\status_trace.log"
+$code = Invoke-AdminEsp 'status_levels_trace' "status --dll `"$Dll`" --level TRACE --verbose -v --json --log `"$OutDir\status_trace.log`""
 Add-Case 'cli_status_level_TRACE' '0' $code 'cli' 'EqualsIgnoreCase'
-$code = Invoke-AdminEsp 'status_levels_debug' "status --dll $Dll --level DEBUG"
+$jsonRaw = ''
+$jsonOk = $false
+try {
+    $rawLines = @(Get-Content -LiteralPath (Join-Path $OutDir 'admin_status_levels_trace.out') | Where-Object { $_ -match '^\s*\{' })
+    $jsonRaw = ($rawLines | Select-Object -Last 1).Trim()
+    $parsedJson = $jsonRaw | ConvertFrom-Json
+    $jsonOk = ($null -ne $parsedJson -and $parsedJson.ok -eq $true -and $parsedJson.command -eq 'status')
+} catch {
+    $jsonOk = $false
+}
+Add-Case 'cli_json_rfc8259_parse' '0' ($(if ($jsonOk) { 0 } else { 1 })) 'cli' 'RFC 8259 JSON parsed'
+$code = Invoke-AdminEsp 'bad_state_cb' 'monitor --state-callback 50:80'
+Add-Case 'cli_invalid_state_callback' '2' $code 'cli' 'rec >= mem rejected fail-closed'
+$code = Invoke-AdminEsp 'bad_mvi_guid' 'connect --mvi-guid={12345678-0000-4000-8000-000000000001}'
+Add-Case 'cli_invalid_mvi_guid' '2' $code 'cli' 'Data1 != 0x4D564900 rejected fail-closed'
+$code = Invoke-AdminEsp 'status_levels_debug' "status --dll `"$Dll`" --level DEBUG"
 Add-Case 'cli_status_level_DEBUG' '0' $code 'cli' ''
-$code = Invoke-AdminEsp 'status_levels_warn' "status --dll $Dll --level warn"
+$code = Invoke-AdminEsp 'status_levels_warn' "status --dll `"$Dll`" --level warn"
 Add-Case 'cli_status_level_warn' '0' $code 'cli' ''
-$code = Invoke-AdminEsp 'status_levels_error' "status --dll $Dll --level error"
+$code = Invoke-AdminEsp 'status_levels_error' "status --dll `"$Dll`" --level error"
 Add-Case 'cli_status_level_error' '0' $code 'cli' ''
-$code = Invoke-AdminEsp 'status_levels_info' "status --dll $Dll --level info"
+$code = Invoke-AdminEsp 'status_levels_info' "status --dll `"$Dll`" --level info"
 Add-Case 'cli_status_level_info' '0' $code 'cli' ''
-$code = Invoke-AdminEsp 'status_levels_bogus' "status --dll $Dll --level not-a-level"
-Add-Case 'cli_status_level_unknown' '0' $code 'cli' 'unknown level stays Info'
-$code = Invoke-AdminEsp 'exports_eq' ("exports --dll=" + $Dll)
+$code = Invoke-AdminEsp 'status_levels_bogus' "status --dll `"$Dll`" --level not-a-level"
+Add-Case 'cli_status_level_unknown' '2' $code 'cli' 'unknown --level rejected fail-closed'
+$code = Invoke-AdminEsp 'exports_eq' ("exports --dll=`"" + $Dll + "`"")
 Add-Case 'cli_exports_equals_dll' '0' $code 'cli' '--flag=value'
-$code = Invoke-AdminEsp 'status_log_eq' ("status --dll $Dll --log=" + $OutDir + '\status_log_eq.log')
+$code = Invoke-AdminEsp 'status_log_eq' ("status --dll `"$Dll`" --log=`"" + $OutDir + '\status_log_eq.log"')
 Add-Case 'cli_status_log_eq' '0' $code 'cli' '--log=value'
-$code = Invoke-AdminEsp 'status_level_eq' "status --dll $Dll --level=DEBUG"
+$code = Invoke-AdminEsp 'status_level_eq' "status --dll `"$Dll`" --level=DEBUG"
 Add-Case 'cli_status_level_eq' '0' $code 'cli' '--level=value'
-$code = Invoke-AdminEsp 'status_target_eq' "status --dll $Dll --target=unused"
-Add-Case 'cli_status_target_eq' '0' $code 'cli' '--target=value'
-$code = Invoke-AdminEsp 'exports_admin' "exports --dll $Dll --verbose -v"
+$code = Invoke-AdminEsp 'match_pattern_ok' "match-pattern --dll `"$Dll`" --pattern `"*cmd.exe`" --input `"C:\Windows\System32\CMD.EXE`" --ignore-case"
+Add-Case 'admin_match_pattern' '0' $code 'esp' 'offline EspStringMatchesPattern'
+$code = Invoke-AdminEsp 'match_pattern_alt' "match-pattern --dll `"$Dll`" --pattern `"notepad.exe|*cmd.exe`" --input `"C:\Windows\System32\CMD.EXE`" --ignore-case"
+Add-Case 'admin_match_pattern_alternator' '0' $code 'esp' '|* alternator + --ignore-case'
+$code = Invoke-AdminEsp 'match_pattern_nomatch' "match-pattern --dll `"$Dll`" --pattern `"*notepad.exe`" --input `"C:\Windows\System32\CMD.EXE`" --ignore-case"
+$nmExit = [int]($code | Select-Object -Last 1)
+$nmText = Get-Content -LiteralPath (Join-Path $OutDir 'admin_match_pattern_nomatch.out') -Raw -ErrorAction SilentlyContinue
+$nmCode = $(if ($nmExit -eq 0 -and $nmText -match 'matched=false') { 0 } else { 1 })
+Add-Case 'admin_match_pattern_nomatch' '0' $nmCode 'esp' 'non-matching pattern emits matched=false'
+$code = Invoke-AdminEsp 'ifeo_set_and_clear' 'ifeo-tag esptool_smoke_probe.exe:1'
+Add-Case 'admin_ifeo_tag_set' '0' $code 'esp' 'IFEO WespPermissions=1'
+$code = Invoke-AdminEsp 'ifeo_clear' 'ifeo-tag esptool_smoke_probe.exe:clear'
+Add-Case 'admin_ifeo_tag_clear' '0' $code 'esp' 'IFEO WespPermissions cleared'
+$code = Invoke-AdminEsp 'exports_admin' "exports --dll `"$Dll`" --verbose -v"
 Add-Case 'admin_exports' '0' $code 'esp' 'no hop'
-$code = Invoke-AdminEsp 'status_admin' "status --dll $Dll"
+$code = Invoke-AdminEsp 'status_admin' "status --dll `"$Dll`""
 Add-Case 'admin_status' '0' $code 'esp' 'no hop'
 
 # ---------------------------------------------------------------------------
@@ -909,11 +940,11 @@ Add-Case 'admin_ppl_status' '0' $code 'ppl' ''
 $code = Invoke-AdminEsp 'token_missing' 'token'
 Add-Case 'admin_token_missing' '2' $code 'token' ''
 $code = Invoke-AdminEsp 'token_unknown' 'token not-a-sub'
-Add-Case 'admin_token_unknown' '1' $code 'token' 'non-status token hops TCB first'
+Add-Case 'admin_token_unknown' '2' $code 'token' 'ValidateUsageBeforeHop rejects unknown subcommand'
 $code = Invoke-AdminEsp 'token_status' 'token status'
 Add-Case 'admin_token_status' '0' $code 'token' ''
 $code = Invoke-AdminEsp 'token_bad_perm' 'token set not-a-perm'
-Add-Case 'admin_token_bad_perm' '1' $code 'token' 'set hops TCB before ParsePermission'
+Add-Case 'admin_token_bad_perm' '2' $code 'token' 'ValidateUsageBeforeHop rejects invalid permission'
 $code = Invoke-AdminEsp 'token_set_denied' 'token set restricted'
 Add-Case 'admin_token_set_denied' '1' $code 'token' 'admin lacks SYSTEM+TCB'
 $code = Invoke-AdminEsp 'token_clear_denied' 'token clear'
@@ -921,43 +952,41 @@ Add-Case 'admin_token_clear_denied' '1' $code 'token' ''
 
 $code = Invoke-AdminEsp 'provision_admin' 'provision'
 Add-Case 'admin_provision_hop' '1' $code 'provision' 'hop requires SYSTEM+TCB'
-$code = Invoke-AdminEsp 'connect_denied' "connect --dll $Dll"
-Add-Case 'admin_connect_hop' '1' $code 'esp' 'hop requires SYSTEM+TCB'
-$code = Invoke-AdminEsp 'query_denied' "query --dll $Dll"
+$code = Invoke-AdminEsp 'connect_denied' "connect --force-provision --dll `"$Dll`""
+Add-Case 'admin_connect_hop' '1' $code 'esp' 'token provisioning requires SYSTEM+TCB'
+$code = Invoke-AdminEsp 'query_denied' "query --force-provision --dll `"$Dll`""
 Add-Case 'admin_query_hop' '1' $code 'esp' ''
-$code = Invoke-AdminEsp 'refs_denied' "refs process --dll $Dll"
+$code = Invoke-AdminEsp 'refs_denied' "refs process --pid self --force-provision --dll `"$Dll`""
 Add-Case 'admin_refs_hop' '1' $code 'esp' ''
-$code = Invoke-AdminEsp 'collections_denied' "collections --dll $Dll"
+$code = Invoke-AdminEsp 'collections_denied' "collections --force-provision --dll `"$Dll`""
 Add-Case 'admin_collections_hop' '1' $code 'esp' ''
-$code = Invoke-AdminEsp 'context_denied' "context --dll $Dll"
+$code = Invoke-AdminEsp 'context_denied' "context --force-provision --dll `"$Dll`""
 Add-Case 'admin_context_hop' '1' $code 'esp' ''
-$code = Invoke-AdminEsp 'monitor_denied' "monitor --duration 1500 --dll $Dll"
+$code = Invoke-AdminEsp 'monitor_denied' "monitor --rules `"$RulesDir\monitor_process_create.xml`" --duration 1500 --force-provision --dll `"$Dll`""
 Add-Case 'admin_monitor_hop' '1' $code 'monitor' ''
-$code = Invoke-AdminEsp 'exercise_denied' "exercise --dll $Dll"
+$code = Invoke-AdminEsp 'exercise_denied' "exercise --force-provision --dll `"$Dll`""
 Add-Case 'admin_exercise_hop' '1' $code 'esp' ''
-$code = Invoke-AdminEsp 'clients_denied' "clients --dll $Dll"
+$code = Invoke-AdminEsp 'clients_denied' "clients --force-provision --dll `"$Dll`""
 Add-Case 'admin_clients_hop' '1' $code 'session' 'hop requires SYSTEM+TCB'
-$code = Invoke-AdminEsp 'unregister_denied' 'unregister --guid 00000000-0000-0000-0000-000000000000'
+$code = Invoke-AdminEsp 'unregister_denied' 'unregister --force-provision --guid 00000000-0000-0000-0000-000000000000'
 Add-Case 'admin_unregister_hop' '1' $code 'session' ''
-$code = Invoke-AdminEsp 'enum_rules_denied' "enum-rules --dll $Dll"
+$code = Invoke-AdminEsp 'enum_rules_denied' "enum-rules --force-provision --dll `"$Dll`""
 Add-Case 'admin_enum_rules_hop' '1' $code 'session' ''
-$code = Invoke-AdminEsp 'remove_rules_denied' "remove-rules --dll $Dll"
+$code = Invoke-AdminEsp 'remove_rules_denied' "remove-rules --force-provision --dll `"$Dll`""
 Add-Case 'admin_remove_rules_hop' '1' $code 'session' ''
-$code = Invoke-AdminEsp 'persist_denied' "persist-rules --dll $Dll --rules $RulesDir\persist_process_create_empty_deny.xml"
+$code = Invoke-AdminEsp 'persist_denied' "persist-rules --force-provision --dll `"$Dll`" --rules `"$RulesDir\persist_process_create_empty_deny.xml`""
 Add-Case 'admin_persist_rules_hop' '1' $code 'session' ''
-$code = Invoke-AdminEsp 'open_queue_denied' "open-queue --dll $Dll"
+$code = Invoke-AdminEsp 'open_queue_denied' "open-queue --force-provision --dll `"$Dll`""
 Add-Case 'admin_open_queue_hop' '1' $code 'session' ''
-$code = Invoke-AdminEsp 'trust_denied' "trust --dll $Dll"
+$code = Invoke-AdminEsp 'trust_denied' "trust --force-provision --dll `"$Dll`""
 Add-Case 'admin_trust_hop' '1' $code 'session' ''
 $code = Invoke-AdminEsp 'call_one_missing' 'call-one'
-Add-Case 'admin_call_one_missing' '1' $code 'esp' 'hop requires SYSTEM before missing-name 2'
-# call-one without name: EnsureWorkerOrTcb hops first, so admin gets 1 not 2.
-# Re-run with --worker so parse/dispatch reaches RunCallOne.
+Add-Case 'admin_call_one_missing' '2' $code 'esp' 'ValidateUsageBeforeHop returns 2'
 $code = Invoke-AdminEsp 'call_one_missing_worker' '--worker call-one'
-Add-Case 'admin_call_one_missing_worker' '1' $code 'esp' '--worker skips hop; PrepareThisProcess still requires SYSTEM'
+Add-Case 'admin_call_one_missing_worker' '2' $code 'esp' 'ValidateUsageBeforeHop returns 2'
 
 $code = Invoke-AdminEsp 'rules_missing' 'rules'
-Add-Case 'admin_rules_missing_hop' '1' $code 'rules' 'hop first'
+Add-Case 'admin_rules_missing_hop' '2' $code 'rules' 'ValidateUsageBeforeHop returns 2'
 $code = Invoke-AdminEsp 'ipc_missing' 'ipc'
 Add-Case 'admin_ipc_missing' '2' $code 'ipc' ''
 $code = Invoke-AdminEsp 'ipc_unknown' 'ipc not-a-sub'
@@ -1013,103 +1042,186 @@ $code = Invoke-SystemScript 'provision_after_set' @(
 ) 30
 Add-Case 'sys_provision_after_set' '0' $code 'provision' ''
 
-$code = Invoke-SystemEsp 'unregister_all' "--worker unregister --all --no-provision --dll $Dll" 120
+$code = Invoke-SystemEsp 'unregister_all' "--worker unregister --all --no-provision --dll `"$Dll`"" 120
 Add-Case 'sys_unregister_all' '0' $code 'session' 'clear leftover registered clients'
-$code = Invoke-SystemEsp 'exports' "--worker exports --dll $Dll --verbose --log $OutDir\exports.log" 30 -ExpectText 'resolved [1-9][0-9]* of [1-9][0-9]*'
+$code = Invoke-SystemEsp 'exports' "--worker exports --dll `"$Dll`" --verbose --log `"$OutDir\exports.log`"" 30 -ExpectText 'resolved [1-9][0-9]* of [1-9][0-9]*'
 Add-Case 'sys_exports' '0' $code 'esp' 'resolved N of M'
-$code = Invoke-SystemEsp 'status' "--worker status --dll $Dll --level info" 30 -ExpectText 'dll:'
+$code = Invoke-SystemEsp 'status' "--worker status --dll `"$Dll`" --level info" 30 -ExpectText 'dll:'
 Add-Case 'sys_status' '0' $code 'esp' 'dll: line'
-$code = Invoke-SystemEsp 'connect_noprov' "--worker connect --no-provision --dll $Dll --log $OutDir\connect_np.log" 40 -ExpectText 'ok\s+EspConnectClient\s+0x00000000'
+$code = Invoke-SystemEsp 'connect_noprov' "--worker connect --no-provision --dll `"$Dll`" --log `"$OutDir\connect_np.log`"" 40 -ExpectText 'ok\s+EspConnectClient\s+0x00000000'
 Add-Case 'sys_connect_noprov' '0' $code 'esp' 'after unregister-all'
-$code = Invoke-SystemEsp 'connect_restricted' "--worker connect --permission restricted --dll $Dll" 40
+$code = Invoke-SystemEsp 'connect_restricted' "--worker connect --permission restricted --dll `"$Dll`"" 40
 Add-Case 'sys_connect_restricted' '0' $code 'esp' 'test signing admits a restricted claim'
-$code = Invoke-SystemEsp 'connect_full' "--worker connect --permission full --dll $Dll" 40
+$code = Invoke-SystemEsp 'connect_full' "--worker connect --permission full --dll `"$Dll`"" 40
 Add-Case 'sys_connect_full' '0' $code 'esp' 'test signing admits a full claim'
-$code = Invoke-SystemEsp 'hop_connect_noprov' "connect --no-provision --dll $Dll --log $OutDir\hop_connect.log" 50 -ExpectText 'ok\s+EspConnectClient\s+0x00000000'
+$code = Invoke-SystemEsp 'hop_connect_noprov' "connect --no-provision --dll `"$Dll`" --log `"$OutDir\hop_connect.log`"" 50 -ExpectText 'ok\s+EspConnectClient\s+0x00000000'
 Add-Case 'sys_hop_connect_noprov' '0' $code 'esp' 'hop forwards --log; after unregister-all'
-$code = Invoke-SystemEsp 'hop_connect_auto' "connect --dll $Dll --log $OutDir\hop_connect_auto.log" 50 -ExpectText 'ok\s+EspConnectClient\s+0x00000000'
+$code = Invoke-SystemEsp 'hop_connect_auto' "connect --dll `"$Dll`" --log `"$OutDir\hop_connect_auto.log`"" 50 -ExpectText 'ok\s+EspConnectClient\s+0x00000000'
 Add-Case 'sys_hop_connect_auto' '0' $code 'esp' 'auto-no-provision on test-signing without manual flags'
-$code = Invoke-SystemEsp 'hop_connect_perm' "connect --permission restricted --dll $Dll" 50
+$code = Invoke-SystemEsp 'hop_connect_perm' "connect --permission restricted --dll `"$Dll`"" 50
 Add-Case 'sys_hop_connect_permission' '0' $code 'esp' 'hop forwards --permission; test signing admits it'
 $code = Invoke-SystemEsp 'hop_provision' 'provision' 40
 Add-Case 'sys_hop_provision' '0' $code 'provision' 'hop stamps then RunProvision'
-$code = Invoke-SystemEsp 'query' "--worker query --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'query' "--worker query --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_query' '0' $code 'esp' ''
-$code = Invoke-SystemEsp 'hop_query' "query --no-provision --dll $Dll" 50
+$code = Invoke-SystemEsp 'hop_query' "query --no-provision --dll `"$Dll`"" 50
 Add-Case 'sys_hop_query' '0' $code 'esp' ''
-$code = Invoke-SystemEsp 'refs' "--worker refs process --pid self --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'refs' "--worker refs process --pid self --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_refs' '0' $code 'esp' ''
-$code = Invoke-SystemEsp 'hop_refs' "refs process --pid self --no-provision --dll $Dll" 50
+$code = Invoke-SystemEsp 'hop_refs' "refs process --pid self --no-provision --dll `"$Dll`"" 50
 Add-Case 'sys_hop_refs' '0' $code 'esp' ''
-$code = Invoke-SystemEsp 'collections' "--worker collections --no-provision --dll $Dll" 40
-Add-Case 'sys_collections' '0' $code 'esp' ''
-$code = Invoke-SystemEsp 'hop_collections' "collections --no-provision --dll $Dll" 50
+$code = Invoke-SystemEsp 'collections' "--worker collections --no-provision --dll `"$Dll`"" 40 -ExpectText 'collection-entries-after-clear 0'
+Add-Case 'sys_collections' '0' $code 'esp' 'string create + 0x1 clear verified'
+$code = Invoke-SystemEsp 'hop_collections' "collections --no-provision --dll `"$Dll`"" 50
 Add-Case 'sys_hop_collections' '0' $code 'esp' ''
 $code = Invoke-SystemEsp 'refs_nokind' '--worker refs --no-provision' 20
-Add-Case 'sys_refs_missing_kind' '1' $code 'esp' 'refs requires a kind'
-$code = Invoke-SystemEsp 'refs_props' "--worker refs process --pid self --properties 6 --supported 6 --no-provision --dll $Dll" 40
+Add-Case 'sys_refs_missing_kind' '2' $code 'esp' 'ValidateUsageBeforeHop requires a kind'
+$code = Invoke-SystemEsp 'refs_props' "--worker refs process --pid self --properties 6 --supported 6 --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_refs_props' '0' $code 'esp' 'create plus query and support probe'
-$code = Invoke-SystemEsp 'refs_dup' "--worker refs process --pid self --duplicate --context-enum --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'refs_ctx_set' "--worker refs process --pid self --context-set --context-enum --properties 6,context:1 --supported 6 --no-provision --dll `"$Dll`"" 40 -ExpectText 'event-object-context-keys [1-9]'
+Add-Case 'sys_refs_context_set_and_query' '0' $code 'esp' 'event-object context set + enum + context:1 query'
+$code = Invoke-SystemEsp 'refs_dup' "--worker refs process --pid self --duplicate --context-enum --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_refs_duplicate' '0' $code 'esp' ''
-$code = Invoke-SystemEsp 'refs_file' "--worker refs file --path C:\Windows\System32\ntdll.dll --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'refs_file' "--worker refs file --path C:\Windows\System32\ntdll.dll --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_refs_file' '0' $code 'esp' ''
-$code = Invoke-SystemEsp 'refs_reg' "--worker refs registry --path HKLM\Software --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'refs_reg' "--worker refs registry --path HKLM\Software --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_refs_registry' '0' $code 'esp' 'kind-1 descriptor; EnsureNtRegistryPath'
-$code = Invoke-SystemEsp 'refs_thread' "--worker refs thread --tid self --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'refs_thread' "--worker refs thread --tid self --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_refs_thread' '0' $code 'esp' ''
-$code = Invoke-SystemEsp 'refs_desktop' "--worker refs desktop --name Default --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'refs_desktop' "--worker refs desktop --name Default --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_refs_desktop' '0' $code 'esp' ''
-$code = Invoke-SystemEsp 'refs_ptok' "--worker refs process-token --pid self --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'refs_ptok' "--worker refs process-token --pid self --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_refs_process_token' '0' $code 'esp' ''
-$code = Invoke-SystemEsp 'refs_ttok' "--worker refs token --tid self --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'refs_ttok' "--worker refs token --tid self --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_refs_thread_token' '1' $code 'esp' 'SYSTEM task thread has no impersonation token (0x8007051D)'
-$code = Invoke-SystemEsp 'refs_stream' "--worker refs stream --path C:\Windows\System32\ntdll.dll --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'refs_stream' "--worker refs stream --path C:\Windows\System32\ntdll.dll --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_refs_stream' '0' $code 'esp' ''
-$code = Invoke-SystemEsp 'refs_from_notify_norules' '--worker refs event --from-notify --no-provision' 20
-Add-Case 'sys_refs_from_notify_norules' '1' $code 'esp' '--from-notify requires --rules'
+$code = Invoke-SystemEsp 'refs_from_notify_norules' "--worker refs event --from-notify --duration 6000 --max 1 --no-provision --dll `"$Dll`"" 30
+Add-Case 'sys_refs_from_notify_norules' '0' $code 'esp' '--from-notify synthesizes default ProcessCreate notify rule'
 $fromNotify = New-UniqueRules (Join-Path $RulesDir 'monitor_process_create_query_process.xml')
-$code = Invoke-SystemEsp 'refs_from_notify' "--worker refs event --from-notify --rules $fromNotify --duration 12000 --max 1 --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'refs_from_notify' "--worker refs event --from-notify --rules `"$fromNotify`" --duration 12000 --max 1 --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_refs_from_notify' '0' $code 'esp' 'ProcessCreate spawn then EspCreateEventObjectReferenceById'
 $fromNotifyFo = New-UniqueRules (Join-Path $RulesDir 'monitor_fo_create_query_fileobject.xml')
-$code = Invoke-SystemEsp 'refs_from_notify_fo' "--worker refs event --from-notify --rules $fromNotifyFo --duration 12000 --max 1 --no-provision --dll $Dll" 40
-Add-Case 'sys_refs_from_notify_fo' '0' $code 'esp' 'FoCreate temp file then ByPath or fallback'
-$code = Invoke-SystemEsp 'query_kind_proc' "--worker query --kind process --pid self --properties 6 --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'refs_from_notify_fo' "--worker refs event --from-notify --rules `"$fromNotifyFo`" --duration 12000 --max 1 --no-provision --dll `"$Dll`"" 40 -ExpectText 'ok\s+EspQueryFileObjectProperties'
+Add-Case 'sys_refs_from_notify_fo' '0' $code 'esp' 'FoCreate temp file then EspQueryFileObjectProperties'
+$volRaw = (mountvol.exe C:\ /L | Out-String).Trim()
+$cVolGuid = ''
+if ($volRaw -match '(\{[0-9A-Fa-f\-]{36}\})') { $cVolGuid = $Matches[1] }
+if (-not $cVolGuid) {
+    Add-Case 'admin_refs_volume' '0' 1 'esp' 'mountvol C:\ GUID missing'
+} else {
+    $code = [int]((Invoke-AdminEsp 'refs_volume_live' "refs volume --volume $cVolGuid --properties 1,2 --no-provision --dll `"$Dll`"") | Select-Object -Last 1)
+    $volTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_refs_volume_live.out') -Raw -ErrorAction SilentlyContinue
+    Add-Case 'admin_refs_volume' '0' ($(if ($code -eq 0 -and $volTxt -match 'ok\s+EspCreateVolumeReference') { 0 } else { 1 })) 'esp' ('live EspCreateVolumeReference ' + $cVolGuid)
+}
+$code = [int]((Invoke-AdminEsp 'refs_disk_live' "refs disk --path C: --properties 1,2 --no-provision --dll `"$Dll`"") | Select-Object -Last 1)
+$diskTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_refs_disk_live.out') -Raw -ErrorAction SilentlyContinue
+Add-Case 'admin_refs_disk' '0' ($(if ($code -eq 0 -and $diskTxt -match 'ok\s+EspCreateDiskReference') { 0 } else { 1 })) 'esp' 'live EspCreateDiskReference on C:'
+$code = [int]((Invoke-AdminEsp 'refs_disk_phys0' "refs disk --path \\.\PhysicalDrive0 --no-provision --dll `"$Dll`"") | Select-Object -Last 1)
+$phys0Txt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_refs_disk_phys0.out') -Raw -ErrorAction SilentlyContinue
+$phys0Ok = ($code -eq 0 -and $phys0Txt -match 'ok\s+EspCreateDiskReference') -or ($code -eq 1 -and $phys0Txt -match 'ID=2118')
+Add-Case 'admin_refs_disk_phys0' '0' ($(if ($phys0Ok) { 0 } else { 1 })) 'esp' 'PhysicalDrive0 succeeds or emits wesp.sys ID=2118 hint'
+$code = [int]((Invoke-AdminEsp 'refs_disk_phys_hint' "refs disk --path \\.\PhysicalDrive99 --no-provision --dll `"$Dll`"") | Select-Object -Last 1)
+$physTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_refs_disk_phys_hint.out') -Raw -ErrorAction SilentlyContinue
+Add-Case 'admin_refs_disk_phys_hint' '0' ($(if ($code -eq 1 -and $physTxt -match 'ID=2118') { 0 } else { 1 })) 'esp' 'PhysicalDrive99 fails closed with wesp.sys ID=2118 hint'
+$ipcHoldOut = Join-Path $OutDir 'refs_ipc_hold.out'
+Remove-Item -LiteralPath $ipcHoldOut -Force -ErrorAction SilentlyContinue
+$ipcHoldProc = Start-Process -FilePath 'powershell.exe' -ArgumentList @(
+    '-NoProfile', '-ExecutionPolicy', 'Bypass',
+    '-File', (Join-Path $script:Root 'Trigger-IpcObjects.ps1'),
+    '-ObjectName', 'esptool_ref_live', '-HoldSeconds', '8'
+) -WindowStyle Hidden -PassThru -RedirectStandardOutput $ipcHoldOut
+try {
+    $ipcReadyDl = (Get-Date).AddSeconds(6)
+    do {
+        Start-Sleep -Milliseconds 150
+        if ((Test-Path -LiteralPath $ipcHoldOut) -and ((Get-Content -LiteralPath $ipcHoldOut -Raw -ErrorAction SilentlyContinue) -match 'ipc-object holding')) { break }
+    } while ((Get-Date) -lt $ipcReadyDl)
+    $code = [int]((Invoke-AdminEsp 'refs_pipe_live' "refs pipe --path \\.\pipe\esptool_ref_live --properties 1,2 --no-provision --dll `"$Dll`"") | Select-Object -Last 1)
+    $pipeTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_refs_pipe_live.out') -Raw -ErrorAction SilentlyContinue
+    Add-Case 'admin_refs_pipe' '0' ($(if ($code -eq 0 -and $pipeTxt -match 'ok\s+EspCreatePipeReference') { 0 } else { 1 })) 'esp' 'live EspCreatePipeReference'
+    $code = [int]((Invoke-AdminEsp 'refs_mailslot_live' "refs mailslot --path \\.\mailslot\esptool_ref_live --properties 1,2 --no-provision --dll `"$Dll`"") | Select-Object -Last 1)
+    $msTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_refs_mailslot_live.out') -Raw -ErrorAction SilentlyContinue
+    Add-Case 'admin_refs_mailslot' '0' ($(if ($code -eq 0 -and $msTxt -match 'ok\s+EspCreateMailslotReference') { 0 } else { 1 })) 'esp' 'live EspCreateMailslotReference'
+} finally {
+    if ($null -ne $ipcHoldProc -and -not $ipcHoldProc.HasExited) {
+        $ipcHoldProc.WaitForExit(9000) | Out-Null
+        if (-not $ipcHoldProc.HasExited) { Stop-Process -Id $ipcHoldProc.Id -Force -ErrorAction SilentlyContinue }
+    }
+}
+$refScratch = Join-Path $OutDir 'esptool_ref_byid_scratch.txt'
+Set-Content -LiteralPath $refScratch -Value 'byid-seed' -Encoding ASCII
+Set-Content -LiteralPath $refScratch -Stream esptool_ads -Value '1' -Encoding ASCII
+$fsUtilOut = (& fsutil.exe file queryfileid $refScratch | Out-String).Trim()
+$scratchFileIdHex = ''
+if ($fsUtilOut -match '0x([0-9A-Fa-f]{32})') {
+    $be = $Matches[1]
+    $bytes = for ($bi = 30; $bi -ge 0; $bi -= 2) { $be.Substring($bi, 2) }
+    $scratchFileIdHex = ($bytes -join '')
+}
+if (-not $cVolGuid -or -not $scratchFileIdHex) {
+    Add-Case 'admin_refs_file_by_id' '0' 1 'esp' 'missing volume GUID or 128-bit file ID'
+    Add-Case 'admin_refs_filestream_by_id' '0' 1 'esp' 'missing volume GUID or 128-bit file ID'
+} else {
+    $code = [int]((Invoke-AdminEsp 'refs_file_by_id' "refs file --volume $cVolGuid --file-id $scratchFileIdHex --properties 1 --no-provision --dll `"$Dll`"") | Select-Object -Last 1)
+    $fIdTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_refs_file_by_id.out') -Raw -ErrorAction SilentlyContinue
+    Add-Case 'admin_refs_file_by_id' '0' ($(if ($code -eq 0 -and $fIdTxt -match 'ok\s+EspCreateFileReferenceById') { 0 } else { 1 })) 'esp' ('live EspCreateFileReferenceById ' + $scratchFileIdHex)
+    $code = [int]((Invoke-AdminEsp 'refs_filestream_by_id' "refs filestream --volume $cVolGuid --file-id $scratchFileIdHex --stream esptool_ads --properties 1,2 --no-provision --dll `"$Dll`"") | Select-Object -Last 1)
+    $fsIdTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_refs_filestream_by_id.out') -Raw -ErrorAction SilentlyContinue
+    Add-Case 'admin_refs_filestream_by_id' '0' ($(if ($code -eq 0 -and $fsIdTxt -match 'ok\s+EspCreateFileStreamReferenceById') { 0 } else { 1 })) 'esp' 'live EspCreateFileStreamReferenceById :esptool_ads'
+}
+$code = [int]((Invoke-AdminEsp 'refs_event_by_id_missing' "refs event --event-id 999999999 --no-provision --dll `"$Dll`"") | Select-Object -Last 1)
+$evIdTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_refs_event_by_id_missing.out') -Raw -ErrorAction SilentlyContinue
+Add-Case 'admin_refs_event_by_id_missing' '1' ($(if ($code -eq 1 -and $evIdTxt -match 'EspCreateEventObjectReferenceById') { 1 } else { 0 })) 'esp' 'unknown --event-id fails closed via EspCreateEventObjectReferenceById'
+$code = Invoke-SystemEsp 'query_kind_proc' "--worker query --kind process --pid self --properties 6 --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_query_kind_process' '0' $code 'esp' ''
-$code = Invoke-SystemEsp 'query_kind_tok' "--worker query --kind token --pid self --supported 6 --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'query_ctx_key' "--worker query --kind process --pid self --properties 6,context:1 --supported 6 --no-provision --dll `"$Dll`"" 40
+Add-Case 'sys_query_context_key' '0' $code 'esp' 'query --properties context:1 --supported 6'
+$code = Invoke-SystemEsp 'query_kind_tok' "--worker query --kind token --pid self --supported 6 --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_query_kind_token' '0' $code 'esp' ''
-$code = Invoke-SystemEsp 'query_kind_stream' "--worker query --kind stream --path C:\Windows\System32\ntdll.dll --supported 1 --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'query_kind_stream' "--worker query --kind stream --path C:\Windows\System32\ntdll.dll --supported 1 --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_query_kind_stream' '0' $code 'esp' ''
-$code = Invoke-SystemEsp 'query_kind_event' "--worker query --kind event --supported 1 --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'query_kind_event' "--worker query --kind event --supported 1 --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_query_kind_event' '0' $code 'esp' 'EspQueryEventProperties is not exported'
-$code = Invoke-SystemEsp 'query_kind_event_nosup' "--worker query --kind event --no-provision --dll $Dll" 40
-Add-Case 'sys_query_kind_event_nosup' '1' $code 'esp' 'event without --supported is exit 1'
-$code = Invoke-SystemEsp 'query_kind_ktm' "--worker query --kind ktm --supported 1 --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'query_kind_event_nosup' "--worker query --kind event --no-provision --dll `"$Dll`"" 40
+Add-Case 'sys_query_kind_event_nosup' '2' $code 'esp' 'event without --supported is usage exit 2'
+$code = Invoke-SystemEsp 'query_kind_ktm' "--worker query --kind ktm --supported 1 --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_query_kind_ktm' '0' $code 'esp' 'no create export'
-$code = Invoke-SystemEsp 'query_kind_client' "--worker query --kind client --supported 1 --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'query_kind_client' "--worker query --kind client --supported 1 --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_query_kind_client' '0' $code 'esp' ''
-$code = Invoke-SystemEsp 'query_kind_client_noprops' "--worker query --kind client --no-provision --dll $Dll" 40
-Add-Case 'sys_query_kind_client_noprops' '1' $code 'esp' 'client requires --properties or --supported'
-$code = Invoke-SystemEsp 'query_kind_rko' "--worker query --kind registry-key-object --supported 1 --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'query_kind_client_noprops' "--worker query --kind client --no-provision --dll `"$Dll`"" 40
+Add-Case 'sys_query_kind_client_noprops' '2' $code 'esp' 'client without --properties/--supported is usage exit 2'
+$code = Invoke-SystemEsp 'query_kind_rko' "--worker query --kind registry-key-object --supported 1 --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_query_kind_rko' '0' $code 'esp' 'no create export'
-$code = Invoke-SystemEsp 'coll_type1' "--worker collections --type 1 --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'coll_type1' "--worker collections --type 1 --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_collections_type1' '0' $code 'esp' 'integer create'
-$code = Invoke-SystemEsp 'coll_type2_enum' "--worker collections --type 2 --enum-ids --lifetime 1 --open --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'coll_type2_enum' "--worker collections --type 2 --enum-ids --lifetime 1 --open --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_collections_type2_enum_open' '0' $code 'esp' 'string create, enum-ids, open same session'
-$code = Invoke-SystemEsp 'coll_type3' "--worker collections --type 3 --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'coll_type3' "--worker collections --type 3 --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_collections_type3' '0' $code 'esp' 'binary create'
-$code = Invoke-SystemEsp 'context' "--worker context --no-provision --dll $Dll" 40
+$code = Invoke-SystemEsp 'context' "--worker context --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_context' '0' $code 'esp' ''
-$code = Invoke-SystemEsp 'hop_context' "context --no-provision --dll $Dll" 50
+$code = Invoke-SystemEsp 'hop_context' "context --no-provision --dll `"$Dll`"" 50
 Add-Case 'sys_hop_context' '0' $code 'esp' ''
-$code = Invoke-SystemEsp 'call_one_unknown' "--worker call-one NotAnEspExport --no-provision --dll $Dll" 30
-Add-Case 'sys_call_one_unknown' 'nz' $code 'esp' 'kModNotFound'
+$code = Invoke-SystemEsp 'capabilities_all' "--worker capabilities --no-provision --dll `"$Dll`"" 40 -ExpectText 'EspGetEventCapabilities'
+Add-Case 'sys_capabilities_all' '0' $code 'esp' '46 active events'
+$code = Invoke-SystemEsp 'capabilities_single' "--worker capabilities --event 2000 --no-provision --dll `"$Dll`"" 30 -ExpectText '2000'
+Add-Case 'sys_capabilities_single' '0' $code 'esp' '--event 2000'
+$code = Invoke-SystemEsp 'queues_enum' "--worker queues --no-provision --dll `"$Dll`"" 30 -ExpectText 'EspEnumerateEventQueueIds'
+Add-Case 'sys_queues' '0' $code 'session' 'enumerate event queue IDs'
+$code = Invoke-SystemEsp 'queues_clear' "--worker queues --clear-queue --no-provision --dll `"$Dll`"" 30 -ExpectText 'EspClearEventQueue'
+Add-Case 'sys_queues_clear' '0' $code 'session' '--clear-queue exercises EspClearEventQueue'
+$code = Invoke-SystemEsp 'call_one_ok' "--worker call-one EspIsEventPropertySupported --no-provision --dll `"$Dll`"" 30 -ExpectText '0x00000000'
+Add-Case 'sys_call_one_ok' '0' $code 'esp' 'call-one live invocation'
+$code = Invoke-SystemEsp 'call_one_unknown' "--worker call-one NotAnEspExport --no-provision --dll `"$Dll`"" 30
+Add-Case 'sys_call_one_unknown' '2' $code 'esp' 'unknown export rejected fail-closed'
 $eqIdle = New-UniqueRules (Join-Path $RulesDir 'filter_process_create_process_ntpath.xml') @{
     'C:\Windows\System32\cmd.exe' = 'C:\Windows\System32\esptool-idle-no-such.exe'
 }
 if (-not $eqIdle) {
     Add-Case 'sys_monitor_equals_flags' '0' 1 'monitor' $script:LastRulesError
 } else {
-    $code = Invoke-SystemEsp 'duration_eq' "--worker monitor --duration=1500 --max=2 --rules=$eqIdle --no-provision --dll $Dll" 25
+    $code = Invoke-SystemEsp 'duration_eq' "--worker monitor --duration=1500 --max=2 --rules=`"$eqIdle`" --no-provision --dll `"$Dll`"" 25
     Add-Case 'sys_monitor_equals_flags' '1' $code 'monitor' '--duration= and --max=; idle filter is exit 1'
 }
 
@@ -1117,42 +1229,112 @@ if (-not $eqIdle) {
 # rules: every XML
 # ---------------------------------------------------------------------------
 $code = Invoke-SystemEsp 'rules_missing' '--worker rules --no-provision' 20
-Add-Case 'sys_rules_missing' '1' $code 'rules' ''
+Add-Case 'sys_rules_missing' '2' $code 'rules' 'missing --rules rejected fail-closed'
 
 $badEvent = New-UniqueRules (Join-Path $RulesDir 'fixture_process_create_process_bad_eventtype.xml')
 if (-not $badEvent) {
     Add-Case 'sys_rules_fixture_process_create_process_bad_eventtype' '0' 1 'rules' $script:LastRulesError
 } else {
-    $code = Invoke-SystemEsp 'rules_bad_eventtype' "--worker rules --no-provision --rules $badEvent --dll $Dll" 40
-    Add-Case 'sys_rules_fixture_process_create_process_bad_eventtype' '1' $code 'rules' 'EspUpdateRules reject'
+    $code = Invoke-SystemEsp 'rules_bad_eventtype' "--worker rules --no-provision --rules `"$badEvent`" --dll `"$Dll`"" 40
+    Add-Case 'sys_rules_fixture_process_create_process_bad_eventtype' '2' $code 'rules' 'non-numeric eventType rejected at parse'
 }
 $badGuid = New-UniqueRules (Join-Path $RulesDir 'fixture_collection_open_missing_guid.xml')
 if (-not $badGuid) {
     Add-Case 'sys_rules_fixture_collection_open_missing_guid' '0' 1 'rules' $script:LastRulesError
 } else {
-    $code = Invoke-SystemEsp 'rules_bad_guid' "--worker rules --no-provision --rules $badGuid --dll $Dll" 40
-    Add-Case 'sys_rules_fixture_collection_open_missing_guid' '1' $code 'rules' 'open collection without guid'
+    $code = Invoke-SystemEsp 'rules_bad_guid' "--worker rules --no-provision --rules `"$badGuid`" --dll `"$Dll`"" 40
+    Add-Case 'sys_rules_fixture_collection_open_missing_guid' '2' $code 'rules' 'open collection without guid rejected at parse'
 }
 
 $hopRules = New-UniqueRules (Join-Path $RulesDir 'monitor_process_create.xml')
-$code = Invoke-SystemEsp 'hop_rules' "rules --no-provision --rules $hopRules --dll $Dll" 50 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
+$code = Invoke-SystemEsp 'hop_rules' "rules --no-provision --rules `"$hopRules`" --dll `"$Dll`"" 50 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
 Add-Case 'sys_hop_rules' '0' $code 'rules' 'LaunchWorker forwards --rules'
 $eqRules = New-UniqueRules (Join-Path $RulesDir 'monitor_process_create.xml')
-$code = Invoke-SystemEsp 'rules_eq' "--worker rules --no-provision --rules=$eqRules --dll $Dll" 40 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
+$code = Invoke-SystemEsp 'rules_eq' "--worker rules --no-provision --rules=`"$eqRules`" --dll `"$Dll`"" 40 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
 Add-Case 'sys_rules_equals' '0' $code 'rules' '--rules=value'
+$repRules = New-UniqueRules (Join-Path $RulesDir 'monitor_process_create.xml')
+$code = Invoke-SystemEsp 'rules_replace_all' "--worker rules --replace-all --no-provision --rules `"$repRules`" --dll `"$Dll`"" 40 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
+Add-Case 'sys_rules_replace_all' '0' $code 'rules' '--replace-all (REMOVE_ALL_EXISTING 0x1)'
+
+$spaceDir = Join-Path $OutDir 'space path test'
+New-Item -ItemType Directory -Force -Path $spaceDir | Out-Null
+$spaceRuleTmp = New-UniqueRules (Join-Path $RulesDir 'monitor_process_create.xml')
+$script:ActiveRuleLeaf = ''
+$spaceRules = Join-Path $spaceDir 'space rules test.xml'
+$spaceLog = Join-Path $spaceDir 'space log test.log'
+Remove-Item -LiteralPath $spaceLog -Force -ErrorAction SilentlyContinue
+Copy-Item -LiteralPath $spaceRuleTmp -Destination $spaceRules -Force
+$codeSpace = [int]((Invoke-SystemEsp 'rules_space_path' "rules --force-hop --no-provision --dll `"$Dll`" --rules `"$spaceRules`" --log `"$spaceLog`"" 40 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000') | Select-Object -Last 1)
+$spaceLogOk = (Test-Path -LiteralPath $spaceLog) -and ((Get-Item -LiteralPath $spaceLog).Length -gt 0)
+Add-Case 'sys_rules_space_path' '0' ($(if ($codeSpace -eq 0 -and $spaceLogOk) { 0 } else { 1 })) 'rules' 'spaces in --rules and --log forwarded across worker hop'
+
+$freshRules = New-UniqueRules (Join-Path $RulesDir 'monitor_process_create.xml')
+$script:ActiveRuleLeaf = ''
+$codeFresh = [int]((Invoke-AdminEsp 'rules_fresh' "rules --fresh --no-provision --dll `"$Dll`" --rules `"$freshRules`"") | Select-Object -Last 1)
+$freshTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_rules_fresh.out') -Raw -ErrorAction SilentlyContinue
+Add-Case 'sys_rules_fresh' '0' ($(if ($codeFresh -eq 0 -and $freshTxt -match 'ok\s+EspUpdateRules\s+0x00000000') { 0 } else { 1 })) 'rules' '--fresh orphan client cleanup before rule install'
+
+$compatRules = New-UniqueRules (Join-Path $RulesDir 'deny_file_create.xml') @{
+    '$nt:C:\tools\esptool-deny\file_target.txt' = ('$nt:' + (Join-Path $OutDir 'compat_never_exists.txt'))
+}
+$script:ActiveRuleLeaf = ''
+$compatLog = Join-Path $OutDir 'enforce_compat.log'
+Remove-Item -LiteralPath $compatLog -Force -ErrorAction SilentlyContinue
+$codeCompat = [int]((Invoke-AdminEsp 'rules_enforce_compat' "rules --enforce-compat --bypass-eventtype --no-provision --dll `"$Dll`" --rules `"$compatRules`" --log `"$compatLog`"") | Select-Object -Last 1)
+$compatLogTxt = Get-Content -LiteralPath $compatLog -Raw -ErrorAction SilentlyContinue
+Add-Case 'admin_rules_enforce_compat' '0' ($(if ($codeCompat -eq 0 -and $compatLogTxt -match 'deprecated no-op') { 0 } else { 1 })) 'rules' '--enforce-compat and --bypass-eventtype deprecated no-op'
+
+$code = Invoke-AdminEsp 'connect_no_auto_prov' "connect --no-auto-provision --dll `"$Dll`""
+Add-Case 'admin_connect_no_auto_prov' '1' $code 'esp' '--no-auto-provision disables test-signing bypass; admin lacks SYSTEM+TCB'
+$code = Invoke-SystemEsp 'connect_no_auto_prov' "connect --no-auto-provision --dll `"$Dll`"" 40 -ExpectText 'ok\s+EspConnectClient\s+0x00000000'
+Add-Case 'sys_connect_no_auto_prov' '0' $code 'esp' '--no-auto-provision hops and stamps WESP://Permission under SYSTEM'
+$code = Invoke-SystemEsp 'connect_force_prov' "connect --force-provision --dll `"$Dll`"" 40 -ExpectText 'ok\s+EspConnectClient\s+0x00000000'
+Add-Case 'sys_connect_force_prov' '0' $code 'esp' '--force-provision stamps WESP://Permission under SYSTEM'
+$code = [int]((Invoke-AdminEsp 'connect_force_hop' "connect --force-hop --no-provision --dll `"$Dll`"") | Select-Object -Last 1)
+$fhopTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_connect_force_hop.out') -Raw -ErrorAction SilentlyContinue
+Add-Case 'admin_connect_force_hop' '0' ($(if ($code -eq 0 -and $fhopTxt -match 'ok\s+EspConnectClient\s+0x00000000') { 0 } else { 1 })) 'esp' '--force-hop child worker hop'
+$code = [int]((Invoke-AdminEsp 'connect_no_hop' "connect --no-hop --no-provision --dll `"$Dll`"") | Select-Object -Last 1)
+$nhopTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_connect_no_hop.out') -Raw -ErrorAction SilentlyContinue
+Add-Case 'admin_connect_no_hop' '0' ($(if ($code -eq 0 -and $nhopTxt -match 'ok\s+EspConnectClient\s+0x00000000') { 0 } else { 1 })) 'esp' '--no-hop in-process connect'
+$code = [int]((Invoke-AdminEsp 'connect_no_elevate' "connect --no-elevate --no-provision --dll `"$Dll`"") | Select-Object -Last 1)
+$nelevTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_connect_no_elevate.out') -Raw -ErrorAction SilentlyContinue
+Add-Case 'admin_connect_no_elevate' '0' ($(if ($code -eq 0 -and $nelevTxt -match 'ok\s+EspConnectClient\s+0x00000000') { 0 } else { 1 })) 'esp' '--no-elevate in-process connect'
+$code = Invoke-AdminEsp 'connect_clear_attr_denied' "connect --clear-attribute --no-provision --dll `"$Dll`""
+Add-Case 'admin_connect_clear_attr_denied' '1' $code 'esp' '--clear-attribute requires SYSTEM+TCB'
+$code = [int]((Invoke-SystemEsp 'connect_clear_attr_absent' "--worker connect --clear-attribute --no-provision --dll `"$Dll`"" 25) | Select-Object -Last 1)
+$clrAttrTxt = Get-Content -LiteralPath (Join-Path $OutDir 'sys_connect_clear_attr_absent.out') -Raw -ErrorAction SilentlyContinue
+Add-Case 'sys_connect_clear_attr_absent' '1' ($(if ($code -eq 1 -and $clrAttrTxt -match '0xC0000225') { 1 } else { 0 })) 'esp' '--clear-attribute invokes DeleteWespPermission (0xC0000225 when absent)'
+$code = [int]((Invoke-AdminEsp 'connect_client_name_alt' "connect --client-name esptool-custom-smoke --altitude 461230 --no-provision --dll `"$Dll`"") | Select-Object -Last 1)
+$cnaTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_connect_client_name_alt.out') -Raw -ErrorAction SilentlyContinue
+Add-Case 'admin_connect_client_name_altitude' '0' ($(if ($code -eq 0 -and $cnaTxt -match 'ok\s+EspConnectClient\s+0x00000000') { 0 } else { 1 })) 'esp' '--client-name and --altitude overrides'
+$code = Invoke-AdminEsp 'call_one_raw_exit' "call-one EspIsEventPropertySupported --raw-exit --no-provision --dll `"$Dll`""
+Add-Case 'admin_call_one_raw_exit' '0' $code 'esp' '--raw-exit returns HRESULT S_OK (0)'
+$code = Invoke-AdminEsp 'worker_stage_status' "--worker-stage smoke-stage status --dll `"$Dll`""
+Add-Case 'admin_worker_stage_status' '0' $code 'cli' '--worker-stage custom stage marker'
+
+try {
+    $bootSessRules = New-UniqueRules (Join-Path $RulesDir 'persist_boot_session_notify.xml')
+    $codeBs = Invoke-SystemEsp 'boot_session_rules' "--worker rules --no-provision --rules `"$bootSessRules`" --dll `"$Dll`"" 30 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
+    Add-Case 'sys_rules_boot_session' '0' $codeBs 'rules' 'lifetime=boot-session (2) installed and cleaned'
+} finally {
+    [void](Invoke-SystemEsp 'boot_session_cleanup' "--worker unregister --all --no-provision --dll `"$Dll`"" 40)
+}
 
 # ---------------------------------------------------------------------------
 # monitor
 # ---------------------------------------------------------------------------
 $script:Trig = New-TriggerImage
+$script:NegTrig = New-TriggerImage
 $script:ProcReplace = @{
     '$nt:C:\Windows\System32\cmd.exe' = $script:Trig.NtFilter
     '*cmd.exe'                       = ('*' + $script:Trig.Leaf)
 }
 $script:TrigCmd = $script:Trig.CmdLine
+$script:NegTrigCmd = $script:NegTrig.CmdLine
 $regCreate = New-RegProbe
 $regQuery = New-RegProbe
 $regNt = New-RegProbe
+$regNtNeg = New-RegProbe
 $regQk = New-RegProbe
 $regEk = New-RegProbe
 $regDel = New-RegProbe
@@ -1166,161 +1348,275 @@ Invoke-MonitorTrigger -Title 'process_create' -RulesPath (Join-Path $RulesDir 'm
     $script:TrigCmd
 ) -Want '0' -BindProcessImage -BindValue $script:Trig.NtFilter -ExpectEvent '1000' -ExpectProps 'Process:6,Process:20,Process:1,Process:2'
 
-$code = Invoke-SystemEsp 'monitor_idle' "--worker monitor --duration 1500 --max 2 --rules $RulesDir\monitor_process_create.xml --no-provision --dll $Dll" 20
+$idleProcRule = New-UniqueRules (Join-Path $RulesDir 'filter_process_create_process_ntpath.xml') @{
+    'C:\Windows\System32\cmd.exe' = 'C:\Windows\System32\esptool-idle-none.exe'
+}
+$code = Invoke-SystemEsp 'monitor_idle' "--worker monitor --duration 1500 --max 2 --rules `"$idleProcRule`" --no-provision --dll `"$Dll`"" 20
 Add-Case 'sys_monitor_idle' '1' $code 'monitor' 'zero notifications is exit 1'
-$code = Invoke-SystemEsp 'hop_monitor_idle' "monitor --duration 1500 --max 2 --rules $RulesDir\monitor_process_create.xml --no-provision --dll $Dll" 25
+$code = Invoke-SystemEsp 'hop_monitor_idle' "monitor --duration 1500 --max 2 --rules `"$idleProcRule`" --no-provision --dll `"$Dll`"" 25
 Add-Case 'sys_hop_monitor_idle' '1' $code 'monitor' 'hop preserves duration/max/rules'
 
-Invoke-MonitorTrigger -Title 'proc_ntpath' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_ntpath.xml') -TriggerLines @(
+Invoke-MonitorTrigger -Title 'proc_ntpath' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_ntpath.xml') -NegativeTriggerLines @(
+    $script:NegTrigCmd
+) -TriggerLines @(
     $script:TrigCmd
 ) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000' -ExpectProps 'Process:6,Process:20'
+
 Invoke-MonitorTrigger -Title 'reg_create' -RulesPath (Join-Path $RulesDir 'monitor_reg_create.xml') -TriggerLines @(
     ("reg add " + $regCreate.Hklm + ' /f')
     ("reg delete " + $regCreate.Hklm + ' /f')
-) -Want '0' -BindRegistry -BindValue $regCreate.NtMachine -ExpectEvent '7000' -ExpectProps 'Registry:1'
+) -Want '0' -BindRegistry -BindValue $regCreate.NtMachine -ExpectEvent '7000' -ExpectProps 'RegistryKey:1'
+
 Invoke-MonitorTrigger -Title 'query_registry' -RulesPath (Join-Path $RulesDir 'monitor_reg_create_query_registry.xml') -TriggerLines @(
     ("reg add " + $regQuery.Hklm + ' /f')
     ("reg delete " + $regQuery.Hklm + ' /f')
-) -Want '0' -BindRegistry -BindValue $regQuery.NtMachine -ExpectEvent '7000' -ExpectProps 'Registry:1'
-Invoke-MonitorTrigger -Title 'reg_ntpath' -RulesPath (Join-Path $RulesDir 'filter_reg_create_registry_key_ntpath.xml') -TriggerLines @(
+) -Want '0' -BindRegistry -BindValue $regQuery.NtMachine -ExpectEvent '7000' -ExpectProps 'RegistryKey:1' -ExpectText 'ok\s+EspQueryRegistryKeyProperties'
+
+Invoke-MonitorTrigger -Title 'reg_ntpath' -RulesPath (Join-Path $RulesDir 'filter_reg_create_registry_key_ntpath.xml') -NegativeTriggerLines @(
+    ("reg add " + $regNtNeg.Hklm + ' /f')
+    ("reg delete " + $regNtNeg.Hklm + ' /f')
+) -TriggerLines @(
     ("reg add " + $regNt.Hklm + ' /f')
     ("reg delete " + $regNt.Hklm + ' /f')
-) -Want '0' -Replace @{ '\REGISTRY\MACHINE\SOFTWARE\esptool_gap_probe' = $regNt.NtMachine } -ExpectEvent '7000' -ExpectProps 'Registry:1'
+) -Want '0' -Replace @{ '\REGISTRY\MACHINE\SOFTWARE\esptool_gap_probe' = $regNt.NtMachine } -ExpectEvent '7000' -ExpectProps 'RegistryKey:1'
+
 Invoke-MonitorTrigger -Title 'reg_querykey' -RulesPath (Join-Path $RulesDir 'monitor_reg_querykey.xml') -TriggerLines @(
     ("reg add " + $regQk.Hklm + ' /f')
     ("reg query " + $regQk.Hklm)
     ("reg delete " + $regQk.Hklm + ' /f')
-) -Want '0' -TriggerDelaySec 1 -ExpectEvent '7009' -ExpectProps 'Registry:1'
+) -Want '0' -ExpectEvent '7009' -ExpectProps 'RegistryKey:1'
+
 Invoke-MonitorTrigger -Title 'reg_enumkey' -RulesPath (Join-Path $RulesDir 'monitor_reg_enumkey.xml') -TriggerLines @(
     ("reg add " + $regEk.Hklm + ' /f')
     ("reg query " + $regEk.Hklm + ' /k')
     ("reg delete " + $regEk.Hklm + ' /f')
-) -Want '0' -TriggerDelaySec 1 -ExpectEvent '7013' -ExpectProps 'Registry:1'
+) -Want '0' -ExpectEvent '7013' -ExpectProps 'RegistryKey:1'
+
 Invoke-MonitorTrigger -Title 'thread_start' -RulesPath (Join-Path $RulesDir 'monitor_thread_start.xml') -TriggerLines @(
-    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-ThreadHandle.ps1`""
+    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-ThreadHandle.ps1`" -SkipDesktop"
 ) -Want '0' -ExpectEvent '2' -ExpectProps 'Thread:1'
+
 Invoke-MonitorTrigger -Title 'ob_dup' -RulesPath (Join-Path $RulesDir 'monitor_ob_dup.xml') -TriggerLines @(
-    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-ThreadHandle.ps1`""
+    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-ThreadHandle.ps1`" -SkipDesktop"
 ) -Want '0' -ExpectEvent '8001'
+
 Invoke-MonitorTrigger -Title 'fs_dir' -RulesPath (Join-Path $RulesDir 'monitor_fs_dir.xml') -TriggerLines @(
     ('dir "' + $script:Trig.Path + '"')
 ) -Want '0' -ExpectEvent '3004'
+
 Invoke-MonitorTrigger -Title 'iocp_process' -RulesPath (Join-Path $RulesDir 'monitor_process_create.xml') -TriggerLines @(
     $script:TrigCmd
 ) -Want '0' -Iocp -BindProcessImage -BindValue $script:Trig.NtFilter -ExpectEvent '1000' -ExpectProps 'Process:6,Process:20,Process:1'
+
+Invoke-MonitorTrigger -Title 'state_callback_process' -RulesPath (Join-Path $RulesDir 'monitor_process_create.xml') -TriggerLines @(
+    $script:TrigCmd
+) -Want '0' -StateCallback '80:50' -BindProcessImage -BindValue $script:Trig.NtFilter -ExpectEvent '1000' -ExpectProps 'Process:6,Process:20'
+
 Invoke-MonitorTrigger -Title 'thread_term' -RulesPath (Join-Path $RulesDir 'monitor_thread_terminate.xml') -TriggerLines @(
     $script:TrigCmd
 ) -Want '0' -ExpectEvent '3'
+
 Invoke-MonitorTrigger -Title 'reg_delete' -RulesPath (Join-Path $RulesDir 'monitor_reg_delete.xml') -TriggerLines @(
     ("reg add " + $regDel.Hklm + ' /f')
     ("reg delete " + $regDel.Hklm + ' /f')
-) -Want '0' -TriggerDelaySec 1 -ExpectEvent '7002' -ExpectProps 'Registry:1'
+) -Want '0' -ExpectEvent '7002' -ExpectProps 'RegistryKey:1'
+
 Invoke-MonitorTrigger -Title 'reg_queryvalue' -RulesPath (Join-Path $RulesDir 'monitor_reg_queryvalue.xml') -TriggerLines @(
     ("reg add " + $regQv.Hklm + ' /v Smoke /t REG_SZ /d 1 /f')
     ("reg query " + $regQv.Hklm + ' /v Smoke')
     ("reg delete " + $regQv.Hklm + ' /f')
-) -Want '0' -TriggerDelaySec 1 -ExpectEvent '7010' -ExpectProps 'Registry:1'
-Invoke-MonitorTrigger -Title 'filter_process_create_process_collection' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_collection.xml') -TriggerLines @(
+) -Want '0' -ExpectEvent '7010' -ExpectProps 'RegistryKey:1'
+
+Invoke-MonitorTrigger -Title 'filter_process_create_process_collection' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_collection.xml') -NegativeTriggerLines @(
+    $script:NegTrigCmd
+) -TriggerLines @(
     $script:TrigCmd
 ) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
-Invoke-MonitorTrigger -Title 'filter_process_create_process_collection_named' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_collection_named.xml') -TriggerLines @(
+
+Invoke-MonitorTrigger -Title 'filter_process_create_process_collection_named' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_collection_named.xml') -NegativeTriggerLines @(
+    $script:NegTrigCmd
+) -TriggerLines @(
     $script:TrigCmd
 ) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
-Invoke-MonitorTrigger -Title 'filter_process_create_process_collection_integer' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_collection_integer.xml') -TriggerLines @(
+
+Invoke-MonitorTrigger -Title 'filter_process_create_process_collection_integer' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_collection_integer.xml') -NegativeTriggerLines @(
+    $script:NegTrigCmd
+) -TriggerLines @(
     $script:TrigCmd
 ) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
-Invoke-MonitorTrigger -Title 'filter_process_create_process_collection_binary' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_collection_binary.xml') -TriggerLines @(
+
+Invoke-MonitorTrigger -Title 'filter_process_create_process_collection_binary' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_collection_binary.xml') -NegativeTriggerLines @(
+    $script:NegTrigCmd
+) -TriggerLines @(
     $script:TrigCmd
 ) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
+
 Invoke-MonitorTrigger -Title 'query_process' -RulesPath (Join-Path $RulesDir 'monitor_process_create_query_process.xml') -TriggerLines @(
     $script:TrigCmd
-) -Want '0' -BindProcessImage -BindValue $script:Trig.NtFilter -ExpectEvent '1000' -ExpectProps 'Process:6,Process:20'
+) -Want '0' -BindProcessImage -BindValue $script:Trig.NtFilter -ExpectEvent '1000' -ExpectProps 'Process:6,Process:13' -ExpectText 'ok\s+EspQueryProcessProperties'
+
 Invoke-MonitorTrigger -Title 'query_event' -RulesPath (Join-Path $RulesDir 'monitor_process_create_query_event.xml') -TriggerLines @(
     $script:TrigCmd
-) -Want '0' -BindProcessImage -BindValue $script:Trig.NtFilter -ExpectEvent '1000' -ExpectProps 'Process:6'
+) -Want '0' -BindProcessImage -BindValue $script:Trig.NtFilter -ExpectEvent '1000' -ExpectProps 'Process:6' -ExpectText 'ok\s+EspIsEventPropertySupported'
+
 Invoke-MonitorTrigger -Title 'query_token' -RulesPath (Join-Path $RulesDir 'monitor_process_create_query_token.xml') -TriggerLines @(
     $script:TrigCmd
-) -Want '0' -BindProcessImage -BindValue $script:Trig.NtFilter -ExpectEvent '1000' -ExpectProps 'Process:6'
+) -Want '0' -BindProcessImage -BindValue $script:Trig.NtFilter -ExpectEvent '1000' -ExpectProps 'Process:6' -ExpectText 'ok\s+EspQueryTokenProperties'
+
 Invoke-MonitorTrigger -Title 'query_client' -RulesPath (Join-Path $RulesDir 'monitor_process_create_query_client.xml') -TriggerLines @(
     $script:TrigCmd
-) -Want '0' -BindProcessImage -BindValue $script:Trig.NtFilter -ExpectEvent '1000' -ExpectProps 'Process:6'
-Invoke-MonitorTrigger -Title 'and_process' -RulesPath (Join-Path $RulesDir 'filter_process_create_and_process.xml') -TriggerLines @(
-    $script:TrigCmd
-) -Want '1' -Replace $script:ProcReplace
-Invoke-MonitorTrigger -Title 'xor_process' -RulesPath (Join-Path $RulesDir 'filter_process_create_xor_process.xml') -TriggerLines @(
+) -Want '0' -BindProcessImage -BindValue $script:Trig.NtFilter -ExpectEvent '1000' -ExpectProps 'Process:6' -ExpectText 'ok\s+EspQueryClientProperties'
+
+Invoke-MonitorTrigger -Title 'and_process' -RulesPath (Join-Path $RulesDir 'filter_process_create_and_process.xml') -NegativeTriggerLines @(
+    $script:NegTrigCmd
+) -TriggerLines @(
     $script:TrigCmd
 ) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
-Invoke-MonitorTrigger -Title 'process_ntpath_ne' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_ntpath_ne.xml') -TriggerLines @(
+
+Invoke-MonitorTrigger -Title 'xor_process' -RulesPath (Join-Path $RulesDir 'filter_process_create_xor_process.xml') -NegativeTriggerLines @(
+    $script:NegTrigCmd
+) -TriggerLines @(
     $script:TrigCmd
+) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
+
+Invoke-MonitorTrigger -Title 'process_ntpath_ne' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_ntpath_ne.xml') -NegativeTriggerLines @(
+    ('"' + $script:Trig.Path + '" /c echo esptool-ne-neg')
+) -TriggerLines @(
+    ('"' + $script:Trig.Path + '" /c echo esptool-ne-scope')
 ) -Want '0' -ExpectEvent '1000'
-Invoke-MonitorTrigger -Title 'process_pattern' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_pattern.xml') -TriggerLines @(
+
+Invoke-MonitorTrigger -Title 'process_pattern' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_pattern.xml') -NegativeTriggerLines @(
+    $script:NegTrigCmd
+) -TriggerLines @(
     $script:TrigCmd
 ) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
-Invoke-MonitorTrigger -Title 'process_implicit_and' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_implicit_and.xml') -TriggerLines @(
+
+Invoke-MonitorTrigger -Title 'process_implicit_and' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_implicit_and.xml') -NegativeTriggerLines @(
+    $script:NegTrigCmd
+) -TriggerLines @(
     $script:TrigCmd
-) -Want '1' -Replace $script:ProcReplace
+) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
+
 $trioFo = Join-Path $OutDir ('esptool-sm-trio-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt')
 $trioReg = New-RegProbe
 Invoke-MonitorTrigger -Title 'create_trio_named' -RulesPath (Join-Path $RulesDir 'monitor_create_trio_named.xml') -TriggerLines @(
     $script:TrigCmd
     ('echo smoke> "' + $trioFo + '"')
     ('reg add ' + $trioReg.Hklm + ' /f')
-) -Want '0' -BindProcessImage -BindValue $script:Trig.NtFilter -BindFileObject -BindFileValue ('$nt:' + $trioFo) -BindRegistry -BindRegValue $trioReg.NtMachine -ExpectEvent '1000' -ExpectProps 'Process:6'
+    ('reg delete ' + $trioReg.Hklm + ' /f')
+) -Want '0' -MaxNotifications 15 -DurationMs 4500 -BindProcessImage -BindValue $script:Trig.NtFilter -BindFileObject -BindFileValue ('$nt:' + $trioFo) -BindRegistry -BindRegValue $trioReg.NtMachine -ExpectEvent '1000,2000,7000' -ExpectProps 'Process:6'
+
 Invoke-MonitorTrigger -Title 'query_process_token' -RulesPath (Join-Path $RulesDir 'monitor_process_create_query_process_token.xml') -TriggerLines @(
     $script:TrigCmd
-) -Want '0' -BindProcessImage -BindValue $script:Trig.NtFilter -ExpectEvent '1000' -ExpectProps 'Process:6'
+) -Want '0' -BindProcessImage -BindValue $script:Trig.NtFilter -ExpectEvent '1000' -ExpectProps 'Process:6' -ExpectText 'ok\s+EspQueryTokenProperties'
+
 Invoke-MonitorTrigger -Title 'process_type0' -RulesPath (Join-Path $RulesDir 'monitor_process_create_type0.xml') -TriggerLines @(
-    $script:TrigCmd
+    ('"' + $script:Trig.Path + '" /c echo esptool-type0-pos')
 ) -Want '0' -ExpectEvent '1000' -ExpectProps 'Process:6'
-Invoke-MonitorTrigger -Title 'fo_equals_win32' -RulesPath (Join-Path $RulesDir 'filter_fo_create_fileobject_equals.xml') -TriggerLines @(
+
+Invoke-MonitorTrigger -Title 'fo_equals_win32' -RulesPath (Join-Path $RulesDir 'filter_fo_create_fileobject_equals.xml') -NegativeTriggerLines @(
+    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-CreateNew.ps1`" -Path `"$foNegPath`""
+) -TriggerLines @(
     "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-CreateNew.ps1`" -Path `"$foEqPath`""
-) -Want '0' -Replace @{ 'REPLACE_FO_EQUALS' = ('$nt:' + $foEqPath) } -ExpectEvent '2000' -ExpectName $foEqLeaf
+) -Want '0' -Replace @{ '$nt:C:\tools\esptool-gap\fo_equals.txt' = ('$nt:' + $foEqPath) } -ExpectEvent '2000' -ExpectText ([regex]::Escape($foEqLeaf))
+
 Invoke-MonitorTrigger -Title 'fo_equals_neg' -RulesPath (Join-Path $RulesDir 'filter_fo_create_fileobject_equals.xml') -TriggerLines @(
     $script:TrigCmd
-) -Want '1' -Replace @{ 'REPLACE_FO_EQUALS' = ('$nt:' + $foNegPath) }
-$code = Invoke-SystemEsp 'trust' "--worker trust --no-provision --dll $Dll" 20
+) -Want '1' -DurationMs 2200 -Replace @{ '$nt:C:\tools\esptool-gap\fo_equals.txt' = ('$nt:' + $foNegPath) }
+
+$code = Invoke-SystemEsp 'trust' "--worker trust --no-provision --dll `"$Dll`"" 20
 Add-Case 'sys_trust' '0' $code 'session' 'connect-tier'
-$code = Invoke-SystemEsp 'open_queue' "--worker open-queue --no-provision --dll $Dll" 20 -ExpectText 'open-queue ok'
+$code = Invoke-SystemEsp 'trust_mvi' "--worker trust --mvi-guid --ifeo-tag esptool_smoke_probe.exe:1 --no-provision --dll `"$Dll`"" 25
+Add-Case 'sys_trust_mvi_guid' '0' $code 'session' '--mvi-guid + --ifeo-tag'
+& $Exe ifeo-tag esptool_smoke_probe.exe:clear | Out-Null
+$code = Invoke-SystemEsp 'connect_mvi' "--worker connect --mvi-guid=`{4D564900-0000-4000-8000-000000000001`} --no-provision --dll `"$Dll`"" 30 -ExpectText 'ok\s+EspConnectClient\s+0x00000000'
+Add-Case 'sys_connect_mvi_guid' '0' $code 'esp' 'explicit --mvi-guid=0x4D564900'
+$code = Invoke-SystemEsp 'open_queue' "--worker open-queue --no-provision --dll `"$Dll`"" 20 -ExpectText 'open-queue ok'
 Add-Case 'sys_open_queue' '0' $code 'session' ''
 $code = Invoke-SystemEsp 'unregister_nopath' '--worker unregister --no-provision' 20
 Add-Case 'sys_unregister_missing_guid' '2' $code 'session' 'unregister requires --guid'
 $code = Invoke-SystemEsp 'unregister_bad' '--worker unregister --no-provision --guid not-a-guid' 20
 Add-Case 'sys_unregister_bad_guid' '2' $code 'session' ''
-$code = Invoke-SystemEsp 'unregister_eq' "--worker unregister --no-provision --guid=00000000-0000-0000-0000-000000000000 --dll $Dll" 20
+$code = Invoke-SystemEsp 'unregister_eq' "--worker unregister --no-provision --guid=00000000-0000-0000-0000-000000000000 --dll `"$Dll`"" 20
 Add-Case 'sys_unregister_zero_guid_eq' 'nz' $code 'session' '--guid=value; unknown client'
-$code = Invoke-SystemEsp 'unregister_zero' "--worker unregister --no-provision --guid 00000000-0000-0000-0000-000000000000 --dll $Dll" 20
+$code = Invoke-SystemEsp 'unregister_zero' "--worker unregister --no-provision --guid 00000000-0000-0000-0000-000000000000 --dll `"$Dll`"" 20
 Add-Case 'sys_unregister_zero_guid' 'nz' $code 'session' ''
-$code = Invoke-SystemEsp 'hop_trust' "trust --no-provision --dll $Dll" 30
+$code = Invoke-SystemEsp 'hop_trust' "trust --no-provision --dll `"$Dll`"" 30
 Add-Case 'sys_hop_trust' '0' $code 'session' ''
-$code = Invoke-SystemEsp 'hop_enum_rules' "enum-rules --no-provision --dll $Dll" 30
+$code = Invoke-SystemEsp 'hop_enum_rules' "enum-rules --no-provision --dll `"$Dll`"" 30
 Add-Case 'sys_hop_enum_rules' '0' $code 'session' ''
-$code = Invoke-SystemEsp 'hop_open_queue' "open-queue --no-provision --dll $Dll" 30
+$code = Invoke-SystemEsp 'hop_open_queue' "open-queue --no-provision --dll `"$Dll`"" 30
 Add-Case 'sys_hop_open_queue' '0' $code 'session' ''
-$code = Invoke-SystemEsp 'collections_session' "--worker collections --no-provision --dll $Dll" 20
+$code = Invoke-SystemEsp 'collections_session' "--worker collections --no-provision --dll `"$Dll`"" 20
 Add-Case 'sys_collections_session' '0' $code 'session' 'string collection count 1'
-$code = Invoke-SystemEsp 'unregister_before_persist' "--worker unregister --all --no-provision --dll $Dll" 120
+$code = Invoke-SystemEsp 'unregister_before_persist' "--worker unregister --all --no-provision --dll `"$Dll`"" 120
 Add-Case 'sys_unregister_before_persist' '0' $code 'session' 'clear leftover clients before persist'
-$persistRules = New-UniqueRules (Join-Path $RulesDir 'persist_process_create_empty_deny.xml')
-$code = Invoke-SystemEsp 'persist_process_create_empty_deny' "--worker persist-rules --no-provision --rules $persistRules --dll $Dll" 40 -ExpectText 'persist-rules [1-9][0-9]*'
+$persistClientGuid = '{70200099-0000-4000-8000-000000000099}'
+$persistRules = New-UniqueRules (Join-Path $RulesDir 'persist_process_create_empty_deny.xml') @{
+    '<client ' = ('<client guid="' + $persistClientGuid + '" ')
+}
+$code = Invoke-SystemEsp 'persist_process_create_empty_deny' "--worker persist-rules --no-provision --rules `"$persistRules`" --dll `"$Dll`"" 40 -ExpectText 'persist-rules [1-9][0-9]*'
 Add-Case 'sys_persist_rules' '0' $code 'session' 'lifetime FFI 3'
 $code = Invoke-SystemEsp 'persist_missing' '--worker persist-rules --no-provision' 20
-Add-Case 'sys_persist_rules_missing' '1' $code 'session' 'persist-rules requires --rules'
-$code = Invoke-SystemEsp 'hop_persist' "persist-rules --no-provision --rules $persistRules --dll $Dll" 50 -ExpectText 'persist-rules [1-9][0-9]*'
+Add-Case 'sys_persist_rules_missing' '2' $code 'session' 'persist-rules requires --rules (exit 2)'
+$code = Invoke-SystemEsp 'hop_persist' "persist-rules --no-provision --add-or-replace --rules `"$persistRules`" --dll `"$Dll`"" 50 -ExpectText 'persist-rules [1-9][0-9]*'
 Add-Case 'sys_hop_persist_rules' '0' $code 'session' ''
-$code = Invoke-SystemEsp 'clients' "--worker clients --no-provision --dll $Dll" 20 -ExpectText 'registered-clients [1-9][0-9]*'
+$code = Invoke-SystemEsp 'rules_add_or_replace' "--worker rules --add-or-replace --no-provision --guid $persistClientGuid --rules `"$persistRules`" --dll `"$Dll`"" 30 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
+Add-Case 'sys_rules_add_or_replace' '0' $code 'rules' 'rules --add-or-replace UpdateType=2'
+$code = Invoke-SystemEsp 'rules_flag_disable' "--worker rules --no-provision --guid $persistClientGuid --disable-rule `{70200001-0000-4000-8000-000000000001`} --dll `"$Dll`"" 30 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
+Add-Case 'sys_rules_flag_disable_rule' '0' $code 'rules' 'rules --disable-rule UpdateType=5'
+$code = Invoke-SystemEsp 'rules_flag_enable' "--worker rules --no-provision --guid $persistClientGuid --enable-rule `{70200001-0000-4000-8000-000000000001`} --dll `"$Dll`"" 30 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
+Add-Case 'sys_rules_flag_enable_rule' '0' $code 'rules' 'rules --enable-rule UpdateType=4'
+$code = Invoke-SystemEsp 'disable_rule_ok' "--worker disable-rule --no-provision --guid $persistClientGuid --rule-id `{70200001-0000-4000-8000-000000000001`} --dll `"$Dll`"" 30 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
+Add-Case 'sys_disable_rule' '0' $code 'session' 'UpdateType=5 DISABLE'
+$code = Invoke-SystemEsp 'enable_rule_ok' "--worker enable-rule --no-provision --guid $persistClientGuid --rule-id `{70200001-0000-4000-8000-000000000001`} --dll `"$Dll`"" 30 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
+Add-Case 'sys_enable_rule' '0' $code 'session' 'UpdateType=4 ENABLE'
+$code = Invoke-SystemEsp 'delete_rule_ok' "--worker delete-rule --no-provision --guid $persistClientGuid --rule-id `{70200001-0000-4000-8000-000000000001`} --dll `"$Dll`"" 30 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
+Add-Case 'sys_delete_rule' '0' $code 'session' 'UpdateType=3 REMOVE'
+[void](Invoke-AdminEsp 'readd_persist_for_remove_flag' "persist-rules --no-provision --add-or-replace --rules `"$persistRules`" --dll `"$Dll`"")
+$script:ActiveRuleLeaf = ''
+$code = Invoke-SystemEsp 'rules_flag_remove' "--worker rules --no-provision --guid $persistClientGuid --remove-rule `{70200001-0000-4000-8000-000000000001`} --dll `"$Dll`"" 30 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
+Add-Case 'sys_rules_flag_remove_rule' '0' $code 'rules' 'rules --remove-rule UpdateType=3'
+$code = Invoke-SystemEsp 'clients' "--worker clients --no-provision --dll `"$Dll`"" 20 -ExpectText 'registered-clients [1-9][0-9]*'
 Add-Case 'sys_clients' '0' $code 'session' 'after persist-rules'
-$code = Invoke-SystemEsp 'hop_clients' "clients --no-provision --dll $Dll" 30 -ExpectText 'registered-clients [1-9][0-9]*'
+$code = Invoke-SystemEsp 'clients_conn_desc' "--worker clients --connected --descriptor --no-provision --dll `"$Dll`"" 25
+Add-Case 'sys_clients_connected_descriptor' '0' $code 'session' '--connected --descriptor'
+$code = Invoke-SystemEsp 'hop_clients' "clients --no-provision --dll `"$Dll`"" 30 -ExpectText 'registered-clients [1-9][0-9]*'
 Add-Case 'sys_hop_clients' '0' $code 'session' 'after persist-rules'
-$code = Invoke-SystemEsp 'unregister_after_persist' "--worker unregister --all --no-provision --dll $Dll" 120
+$code = Invoke-SystemEsp 'unregister_after_persist' "--worker unregister --all --no-provision --dll `"$Dll`"" 120
 Add-Case 'sys_unregister_after_persist' '0' $code 'session' ''
-$code = Invoke-SystemEsp 'clients_cleared' "--worker clients --no-provision --dll $Dll" 20 -ExpectText 'registered-clients 0'
+$code = Invoke-SystemEsp 'clients_cleared' "--worker clients --no-provision --dll `"$Dll`"" 20 -ExpectText 'registered-clients 0'
 Add-Case 'sys_clients_cleared' '0' $code 'session' 'after unregister --all'
-$code = Invoke-SystemEsp 'enum_rules' "--worker enum-rules --no-provision --dll $Dll" 20
+$code = Invoke-SystemEsp 'enum_rules' "--worker enum-rules --no-provision --dll `"$Dll`"" 20
 Add-Case 'sys_enum_rules' '0' $code 'session' ''
-$code = Invoke-SystemEsp 'remove_rules' "--worker remove-rules --no-provision --dll $Dll" 20
+$code = Invoke-SystemEsp 'remove_rules' "--worker remove-rules --no-provision --dll `"$Dll`"" 20
 Add-Case 'sys_remove_rules' '0' $code 'session' ''
-$code = Invoke-SystemEsp 'hop_remove_rules' "remove-rules --no-provision --dll $Dll" 30
+$code = Invoke-SystemEsp 'hop_remove_rules' "remove-rules --no-provision --dll `"$Dll`"" 30
 Add-Case 'sys_hop_remove_rules' '0' $code 'session' ''
+$code = [int]((Invoke-AdminEsp 'remove_rules_all_client' "remove-rules --all-client --lifetime 1 --no-provision --dll `"$Dll`"") | Select-Object -Last 1)
+$rrAllTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_remove_rules_all_client.out') -Raw -ErrorAction SilentlyContinue
+Add-Case 'sys_remove_rules_all_client' '0' ($(if ($code -eq 0 -and $rrAllTxt -match 'ok\s+EspRemoveAllRulesForClient\s+0x00000000') { 0 } else { 1 })) 'session' 'remove-rules --all-client removes across all lifetimes'
+$collClientGuid = '{70200097-0000-4000-8000-000000000097}'
+$collTargetGuid = '{70200077-0000-4000-8000-000000000077}'
+$collPersistRules = New-UniqueRules (Join-Path $RulesDir 'filter_process_create_process_collection_named.xml') @{
+    '<client ' = ('<client guid="' + $collClientGuid + '" ')
+    '<collection name="cmd-images" type="string">' = ('<collection name="cmd-images" guid="' + $collTargetGuid + '" lifetime="persisted" type="string">')
+    'action="1"' = 'action="3"'
+    'C:\Windows\System32\cmd.exe' = 'C:\Windows\System32\esptool_coll_never_exists.exe'
+}
+$script:ActiveRuleLeaf = ''
+try {
+    $codeSeedColl = [int]((Invoke-AdminEsp 'seed_persisted_coll' "persist-rules --no-provision --rules `"$collPersistRules`" --dll `"$Dll`"") | Select-Object -Last 1)
+    $script:ActiveRuleLeaf = ''
+    $codeCollId = [int]((Invoke-AdminEsp 'collections_by_id' "collections --guid $collClientGuid --collection-id $collTargetGuid --collection-lifetime 3 --no-provision --dll `"$Dll`"") | Select-Object -Last 1)
+    $collIdTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_collections_by_id.out') -Raw -ErrorAction SilentlyContinue
+    Add-Case 'sys_collections_by_id' '0' ($(if ($codeSeedColl -eq 0 -and $codeCollId -eq 0 -and $collIdTxt -match 'ok\s+EspOpenCollection\s+0x00000000') { 0 } else { 1 })) 'session' '--collection-id + --collection-lifetime 3 opens persisted collection'
+    $codeCollAll = [int]((Invoke-AdminEsp 'collections_all_client' "collections --guid $collClientGuid --all-client --collection-lifetime 1 --no-provision --dll `"$Dll`"") | Select-Object -Last 1)
+    $collAllTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_collections_all_client.out') -Raw -ErrorAction SilentlyContinue
+    Add-Case 'sys_collections_all_client' '0' ($(if ($codeCollAll -eq 0 -and $collAllTxt -match 'collection-ids lifetime=3 count=1') { 0 } else { 1 })) 'session' '--all-client enumerates collections across lifetimes 1..3'
+} finally {
+    [void](Invoke-AdminEsp 'cleanup_persisted_coll' "unregister --guid $collClientGuid --no-provision --dll `"$Dll`"")
+}
 
 # ---------------------------------------------------------------------------
 # gap cases
@@ -1345,12 +1641,12 @@ if (-not $DenyOnly) {
 # exercise
 # ---------------------------------------------------------------------------
 Get-Process -Name esptool -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-$code = Invoke-SystemEsp 'exercise' "--worker exercise --no-provision --dll $Dll --log $OutDir\exercise.log" 600
-Add-Case 'sys_exercise' '0' $code 'esp' ''
+$code = Invoke-SystemEsp 'exercise' "--worker exercise --no-provision --dll `"$Dll`" --log `"$OutDir\exercise.log`"" 600 -ExpectText 'resolved 120, invoked 120,.*faulted 0'
+Add-Case 'sys_exercise' '0' $code 'esp' '120 exports, 0 SEH faults'
 if (-not $SkipIsolated) {
     Get-Process -Name esptool -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    $code = Invoke-SystemEsp 'exercise_iso' "--worker exercise --isolated --no-provision --dll $Dll --log $OutDir\exercise_iso.log" 240
-    Add-Case 'sys_exercise_isolated' '0' $code 'esp' 'one child per export'
+    $code = Invoke-SystemEsp 'exercise_iso' "--worker exercise --isolated --no-provision --dll `"$Dll`" --log `"$OutDir\exercise_iso.log`"" 240 -ExpectText 'resolved 120, invoked 120,.*faulted 0'
+    Add-Case 'sys_exercise_isolated' '0' $code 'esp' 'one child per export, 0 SEH faults'
 }
 
 # ---------------------------------------------------------------------------
@@ -1407,38 +1703,99 @@ sc.exe delete $svcProv | Out-Null
 
 $fgOut = Join-Path $OutDir 'svc_foreground.out'
 $fgCmd = Join-Path $env:TEMP 'esptool_smoke_fg.cmd'
+$fgPipe = $svc + '-custom'
 Remove-Item -LiteralPath $fgOut -Force -ErrorAction SilentlyContinue
 @(
     '@echo off'
     "cd /d `"$script:Wd`""
-    "`"$Exe`" --service $svc --pipe $svc-ignored --no-provision service foreground > `"$fgOut`" 2>&1"
+    "`"$Exe`" --service $svc --pipe $fgPipe --no-provision service foreground > `"$fgOut`" 2>&1"
     "echo EXIT=%ERRORLEVEL% >> `"$fgOut`""
 ) -join "`r`n" | Set-Content -LiteralPath $fgCmd -Encoding ASCII
 Start-SystemCmd ($script:TaskPrefix + 'fg') $fgCmd
 Start-Sleep -Seconds 4
-$code = Invoke-AdminEsp 'ipc_ping' "--pipe $pipe ipc ping"
-Add-Case 'admin_ipc_ping' '0' $code 'ipc' 'foreground listens on --service name'
-$code = Invoke-AdminEsp 'ipc_ignored_pipe' "--pipe $svc-ignored ipc ping"
-Add-Case 'admin_ipc_foreground_ignores_pipe' '1' $code 'ipc' '--pipe is ignored by RunForeground'
-$code = Invoke-AdminEsp 'ipc_status' "--pipe $pipe ipc status"
+$code = Invoke-AdminEsp 'ipc_ping' "--pipe $fgPipe ipc ping"
+Add-Case 'admin_ipc_ping' '0' $code 'ipc' 'foreground honors --pipe override'
+$code = Invoke-AdminEsp 'ipc_default_svc_pipe' "--pipe $svc ipc ping"
+Add-Case 'admin_ipc_foreground_honors_pipe' '1' $code 'ipc' 'service name pipe absent when --pipe overridden'
+$code = Invoke-AdminEsp 'ipc_status' "--pipe $fgPipe ipc status"
 Add-Case 'admin_ipc_status' '0' $code 'ipc' ''
-$code = Invoke-AdminEsp 'ipc_exports' "--pipe $pipe ipc exports"
+$code = Invoke-AdminEsp 'ipc_exports' "--pipe $fgPipe ipc exports"
 Add-Case 'admin_ipc_exports' '0' $code 'ipc' ''
+$code = Invoke-AdminEsp 'ipc_exercise' "--pipe $fgPipe ipc exercise"
+Add-Case 'admin_ipc_exercise' '0' $code 'ipc' 'in-process export sweep over IPC'
 $ipcRules = New-UniqueRules (Join-Path $RulesDir 'monitor_process_create.xml')
-$code = Invoke-AdminEsp 'ipc_rules' "--pipe $pipe ipc rules --rules $ipcRules"
+$code = Invoke-AdminEsp 'ipc_rules' "--pipe $fgPipe ipc rules --rules `"$ipcRules`""
 Add-Case 'admin_ipc_rules' '0' $code 'ipc' ''
-$code = Invoke-AdminEsp 'ipc_rules_missing_file' "--pipe $pipe ipc rules --rules C:\this\does\not\exist.xml"
-Add-Case 'admin_ipc_rules_missing_file' '1' $code 'ipc' ''
-$code = Invoke-AdminEsp 'ipc_ping_eq' ("--pipe=" + $pipe + ' ipc ping')
+$code = Invoke-AdminEsp 'ipc_rules_pos' "--pipe $fgPipe ipc rules `"$ipcRules`""
+Add-Case 'admin_ipc_rules_positional' '0' $code 'ipc' 'positional ipc rules <path>'
+$script:ActiveRuleLeaf = ''
+$code = Invoke-AdminEsp 'ipc_connect' "--pipe $fgPipe ipc connect"
+Add-Case 'admin_ipc_connect' '0' $code 'ipc' ''
+$code = Invoke-AdminEsp 'ipc_trust' "--pipe $fgPipe ipc trust"
+Add-Case 'admin_ipc_trust' '0' $code 'ipc' ''
+$code = Invoke-AdminEsp 'ipc_capabilities' "--pipe $fgPipe ipc capabilities --event 2000"
+Add-Case 'admin_ipc_capabilities' '0' $code 'ipc' ''
+$code = Invoke-AdminEsp 'ipc_clients' "--pipe $fgPipe ipc clients --connected --descriptor"
+Add-Case 'admin_ipc_clients' '0' $code 'ipc' ''
+$code = Invoke-AdminEsp 'ipc_queues' "--pipe $fgPipe ipc queues --clear-queue"
+Add-Case 'admin_ipc_queues' '0' $code 'ipc' ''
+$code = Invoke-AdminEsp 'ipc_open_queue' "--pipe $fgPipe ipc open-queue"
+Add-Case 'admin_ipc_open_queue' '0' $code 'ipc' ''
+$code = Invoke-AdminEsp 'ipc_enum_rules' "--pipe $fgPipe ipc enum-rules"
+Add-Case 'admin_ipc_enum_rules' '0' $code 'ipc' ''
+$code = Invoke-AdminEsp 'ipc_remove_rules' "--pipe $fgPipe ipc remove-rules"
+Add-Case 'admin_ipc_remove_rules' '0' $code 'ipc' ''
+$code = Invoke-AdminEsp 'ipc_query' "--pipe $fgPipe ipc query --kind process --pid self --properties 6"
+Add-Case 'admin_ipc_query' '0' $code 'ipc' ''
+$code = Invoke-AdminEsp 'ipc_refs' "--pipe $fgPipe ipc refs process --pid self"
+Add-Case 'admin_ipc_refs' '0' $code 'ipc' ''
+$code = Invoke-AdminEsp 'ipc_collections' "--pipe $fgPipe ipc collections --type 1"
+Add-Case 'admin_ipc_collections' '0' $code 'ipc' ''
+$code = Invoke-AdminEsp 'ipc_context' "--pipe $fgPipe ipc context"
+Add-Case 'admin_ipc_context' '0' $code 'ipc' ''
+$code = Invoke-AdminEsp 'ipc_call_one' "--pipe $fgPipe ipc call-one EspIsEventPropertySupported"
+Add-Case 'admin_ipc_call_one' '0' $code 'ipc' ''
+$code = Invoke-AdminEsp 'ipc_match_pattern' "--pipe $fgPipe ipc match-pattern --pattern `"notepad.exe|*cmd.exe`" --input `"C:\Windows\System32\CMD.EXE`" --ignore-case"
+Add-Case 'admin_ipc_match_pattern' '0' $code 'ipc' ''
+$ipcPersistGuid = '{70200098-0000-4000-8000-000000000098}'
+$ipcPersistRules = New-UniqueRules (Join-Path $RulesDir 'persist_process_create_empty_deny.xml') @{
+    '<client ' = ('<client guid="' + $ipcPersistGuid + '" ')
+}
+$code = Invoke-AdminEsp 'ipc_persist_pos' "--pipe $fgPipe ipc persist-rules `"$ipcPersistRules`""
+Add-Case 'admin_ipc_persist_rules' '0' $code 'ipc' 'positional ipc persist-rules <path>'
+$script:ActiveRuleLeaf = ''
+$code = Invoke-AdminEsp 'ipc_disable_rule' "--pipe $fgPipe ipc disable-rule --guid $ipcPersistGuid --rule-id `{70200001-0000-4000-8000-000000000001`}"
+Add-Case 'admin_ipc_disable_rule' '0' $code 'ipc' ''
+$code = Invoke-AdminEsp 'ipc_enable_rule' "--pipe $fgPipe ipc enable-rule --guid $ipcPersistGuid --rule-id `{70200001-0000-4000-8000-000000000001`}"
+Add-Case 'admin_ipc_enable_rule' '0' $code 'ipc' ''
+$code = Invoke-AdminEsp 'ipc_delete_rule' "--pipe $fgPipe ipc delete-rule --guid $ipcPersistGuid --rule-id `{70200001-0000-4000-8000-000000000001`}"
+Add-Case 'admin_ipc_delete_rule' '0' $code 'ipc' ''
+$code = Invoke-AdminEsp 'ipc_unregister' "--pipe $fgPipe ipc unregister --guid $ipcPersistGuid"
+Add-Case 'admin_ipc_unregister' '0' $code 'ipc' ''
+$ipcMonTarget = Join-Path $OutDir 'esptool_ipc_mon_target.txt'
+$ipcMonRules = New-UniqueRules (Join-Path $RulesDir 'monitor_fo_create.xml')
+$script:ActiveRuleLeaf = ''
+Start-Process -FilePath 'cmd.exe' -ArgumentList ("/c ping -n 2 127.0.0.1 >nul & echo ipcmon1> `"$ipcMonTarget`" & ping -n 2 127.0.0.1 >nul & echo ipcmon2> `"$ipcMonTarget`"") -WindowStyle Hidden | Out-Null
+$code = Invoke-AdminEsp 'ipc_monitor' "--pipe $fgPipe ipc monitor `"$ipcMonRules`" --duration 6000 --max 1"
+Add-Case 'admin_ipc_monitor' '0' $code 'ipc' 'positional ipc monitor <path>'
+Remove-Item -LiteralPath $ipcMonTarget -Force -ErrorAction SilentlyContinue
+$code = Invoke-AdminEsp 'ipc_rules_missing_file' "--pipe $fgPipe ipc rules --rules C:\this\does\not\exist.xml"
+Add-Case 'admin_ipc_rules_missing_file' '2' $code 'ipc' 'missing rule file rejected before pipe exchange'
+$code = Invoke-AdminEsp 'ipc_ping_eq' ("--pipe=" + $fgPipe + ' ipc ping')
 Add-Case 'admin_ipc_ping_pipe_eq' '0' $code 'ipc' '--pipe=value'
-$code = Invoke-AdminEsp 'ipc_rules_bad' "--pipe $pipe ipc rules --rules $RulesDir\fixture_process_create_process_bad_eventtype.xml"
-Add-Case 'admin_ipc_rules_bad' '0' $code 'ipc' 'exchange succeeds; payload is parse error'
+$code = Invoke-AdminEsp 'ipc_rules_bad' "--pipe $fgPipe ipc rules --rules `"$RulesDir\fixture_process_create_process_bad_eventtype.xml`""
+Add-Case 'admin_ipc_rules_bad' '2' $code 'ipc' 'parse error rejected with exit 2'
+$script:ActiveRuleLeaf = ''
+$ipcBadDriver = New-UniqueRules (Join-Path $RulesDir 'fixture_combinator_invalid_eventtype.xml')
+$code = Invoke-AdminEsp 'ipc_rules_driver_reject' "--pipe $fgPipe ipc rules --rules `"$ipcBadDriver`""
+Add-Case 'admin_ipc_rules_driver_reject' '1' $code 'ipc' 'driver rule reject returns exit 1'
+$script:ActiveRuleLeaf = ''
 Stop-Process -Name esptool -Force -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName ($script:TaskPrefix + 'fg') -Confirm:$false -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $fgCmd -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 1
 
-# SCM start BEFORE protect. ImagePath is `esptool.exe service run --log ...`
-# so the dispatcher and pipe use the default name esptool, not --service.
+# SCM start BEFORE protect. ImagePath uses default --pipe esptool when --pipe was omitted at install.
 $code = Invoke-AdminEsp 'svc_start' "--service $svc service run"
 Add-Case 'admin_service_run_not_scm' '1' $code 'service' 'StartServiceCtrlDispatcher fails outside SCM'
 Get-Process -Name esptool -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -1470,154 +1827,368 @@ if ($scmRunning) {
 sc.exe stop $svc | Out-Null
 sc.exe delete $svc | Out-Null
 
-Stop-SmokeTasks
-Stop-Process -Name esptool -Force -ErrorAction SilentlyContinue
-
 }
+
+function Invoke-SmokeFinalCleanup {
+    Write-Output '===== final smoke cleanup ====='
+    Stop-SmokeTasks
+    Get-Process -Name esptool -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Service -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like 'esptool-sm*' -or $_.Name -eq 'esptool-smoke-svc' } |
+        ForEach-Object {
+            sc.exe stop $_.Name | Out-Null
+            sc.exe delete $_.Name | Out-Null
+        }
+    [void](Invoke-SystemEsp 'final_unregister_all' "--worker unregister --all --no-provision --dll `"$Dll`"" 60)
+    & $Exe ifeo-tag esptool_smoke_probe.exe:clear | Out-Null
+    Get-ChildItem -LiteralPath 'HKLM:\' -ErrorAction SilentlyContinue |
+        Where-Object { $_.PSChildName -match '^esptool_(pend|ctrl|deny_load)_' } |
+        ForEach-Object {
+            reg.exe unload ('HKLM\' + $_.PSChildName) | Out-Null
+        }
+    $pendDir = Join-Path $OutDir 'pending'
+    if (Test-Path -LiteralPath $pendDir) {
+        Get-ChildItem -LiteralPath $pendDir -Filter '*.vhdx' -ErrorAction SilentlyContinue | ForEach-Object {
+            $dpClean = Join-Path $pendDir ('cleanup-' + $_.BaseName + '.txt')
+            @("select vdisk file=`"$($_.FullName)`"", 'detach vdisk') -join "`r`n" |
+                Set-Content -LiteralPath $dpClean -Encoding ASCII
+            diskpart.exe /s $dpClean | Out-Null
+            Remove-Item -LiteralPath $dpClean, $_.FullName -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Stop-SmokeTasks
+}
+Invoke-SmokeFinalCleanup
 
 # ---------------------------------------------------------------------------
 # coverage map + summary
 # ---------------------------------------------------------------------------
+$passedNames = New-Object 'System.Collections.Generic.HashSet[string]'
+$passedLeaves = New-Object 'System.Collections.Generic.HashSet[string]'
+$failedLeaves = New-Object 'System.Collections.Generic.HashSet[string]'
+foreach ($row in $script:Cases) {
+    if ($row.verdict -eq 'PASS') {
+        [void]$passedNames.Add([string]$row.name)
+        if ($row.rule_leaf) { [void]$passedLeaves.Add([string]$row.rule_leaf) }
+    } else {
+        if ($row.rule_leaf) { [void]$failedLeaves.Add([string]$row.rule_leaf) }
+    }
+}
+foreach ($fl in $failedLeaves) { [void]$passedLeaves.Remove($fl) }
+
+function Test-MappedPass {
+    param([string[]]$Mapped)
+    foreach ($n in $Mapped) {
+        if ($passedNames.Contains($n)) { return $true }
+    }
+    return $false
+}
+
 if ($DenyOnly) {
     $coverage = [ordered]@{
-        flags  = [ordered]@{}
-        events = [ordered]@{}
+        deny_events = [ordered]@{
+            '1000' = @('deny_proc_1000_denied', 'enforce_proc_1000_denied')
+            '2000' = @('deny_fo_create_2000_denied', 'enforce_fo_create_2000_denied', 'action_block_with_queue_denied')
+            '2001' = @('deny_fo_open_2001_denied')
+            '2002' = @('deny_fo_read_2002_denied')
+            '2003' = @('deny_fo_write_2003_denied')
+            '3000' = @('deny_fs_3000_denied')
+            '3001' = @('deny_fs_3001_denied')
+            '3002' = @('deny_fs_3002_denied')
+            '3003' = @('deny_fs_3003_denied')
+            '3004' = @('deny_fs_3004_denied')
+            '3005' = @('deny_fs_3005_denied')
+            '3006' = @('deny_fs_3006_denied')
+            '3008' = @('deny_fs_3008_denied')
+            '4000' = @('deny_ipc_vol_regcreate_installs')
+            '4002' = @('deny_vol_fsctl_4002_denied')
+            '5000' = @('deny_ipc_vol_regcreate_installs')
+            '6000' = @('deny_ipc_vol_regcreate_installs')
+            '7000' = @('deny_ipc_vol_regcreate_installs')
+            '7001' = @('deny_ipc_vol_regcreate_installs')
+            '7002' = @('deny_reg_7002_denied')
+            '7003' = @('deny_reg_7003_denied')
+            '7004' = @('deny_reg_7004_denied')
+            '7005' = @('deny_reg_7005_denied')
+            '7006' = @('deny_reg_7006_denied')
+            '7007' = @('deny_reg_7007_denied')
+            '7008' = @('deny_reg_7008_denied')
+            '7009' = @('deny_reg_7009_denied')
+            '7010' = @('deny_reg_7010_denied')
+            '7011' = @('deny_reg_7011_denied')
+            '7012' = @('deny_reg_7012_denied')
+            '7013' = @('deny_reg_7013_denied')
+            '7014' = @('deny_reg_7014_denied')
+            '9000' = @('deny_boot_9000_installs')
+        }
+        modify_types = [ordered]@{
+            '1' = @('modify_ob_create_8000_access_stripped')
+            '2' = @('modify_ob_dup_8001_access_stripped')
+            '3' = @('modify_fo_create_2000_access_rewritten')
+            '4' = @('monitor_modify_fs_queryopen_3007')
+        }
     }
+    $missDeny = @($coverage.deny_events.Keys | Where-Object { -not (Test-MappedPass $coverage.deny_events[$_]) })
+    Add-Case 'deny_event_coverage' '0' ($(if ($missDeny.Count -eq 0) { 0 } else { 1 })) 'coverage' ($(if ($missDeny.Count -eq 0) { 'ids=' + $coverage.deny_events.Count } else { 'missing=' + ($missDeny -join ',') }))
+    $missMod = @($coverage.modify_types.Keys | Where-Object { -not (Test-MappedPass $coverage.modify_types[$_]) })
+    Add-Case 'event_modify_coverage' '0' ($(if ($missMod.Count -eq 0) { 0 } else { 1 })) 'coverage' ($(if ($missMod.Count -eq 0) { 'types=' + $coverage.modify_types.Count } else { 'missing=' + ($missMod -join ',') }))
 } else {
 $coverage = [ordered]@{
     commands = [ordered]@{
-        exports        = @('admin_exports', 'sys_exports')
-        status         = @('admin_status', 'sys_status')
-        connect        = @('admin_connect_hop', 'sys_connect_noprov', 'sys_connect_restricted', 'sys_connect_full', 'sys_hop_connect_noprov', 'sys_hop_connect_auto', 'sys_hop_connect_permission')
-        rules          = @('sys_rules_missing', 'sys_hop_rules', 'sys_rules_equals', 'admin_rules_missing_hop', 'sys_rules_fixture_process_create_process_bad_eventtype', 'sys_rules_fixture_collection_open_missing_guid')
-        monitor        = @('admin_monitor_hop', 'monitor_process_create', 'sys_monitor_idle', 'sys_hop_monitor_idle', 'sys_monitor_equals_flags', 'monitor_fo_open_name', 'monitor_fo_create_name', 'monitor_fo_equals_win32', 'monitor_fo_equals_neg', 'monitor_proc_ntpath', 'monitor_reg_create', 'monitor_query_registry', 'monitor_reg_ntpath', 'monitor_reg_querykey', 'monitor_reg_enumkey', 'monitor_thread_start', 'monitor_ob_dup', 'monitor_fs_dir', 'monitor_iocp_process', 'monitor_thread_term', 'monitor_reg_delete', 'monitor_reg_queryvalue', 'monitor_filter_process_create_process_collection', 'monitor_filter_process_create_process_collection_named', 'monitor_filter_process_create_process_collection_integer', 'monitor_filter_process_create_process_collection_binary', 'monitor_query_process', 'monitor_query_event', 'monitor_query_token', 'monitor_query_client', 'monitor_and_process', 'monitor_xor_process', 'monitor_process_ntpath_ne', 'monitor_process_pattern', 'monitor_process_implicit_and', 'monitor_create_trio_named', 'monitor_query_process_token', 'monitor_process_type0', 'monitor_reg_open', 'monitor_reg_setvalue', 'monitor_ktm_commit', 'monitor_query_ktm', 'monitor_ktm_rollback', 'monitor_reg_rename', 'monitor_reg_setsec', 'monitor_reg_load', 'monitor_reg_enumvalue', 'monitor_reg_deletevalue', 'monitor_filter_pipe_create_pipe', 'monitor_query_pipe', 'monitor_filter_mailslot_create_mailslot', 'monitor_query_mailslot', 'monitor_proc_not', 'monitor_proc_ntpath_neg', 'monitor_boot_9000')
-        query          = @('admin_query_hop', 'sys_query', 'sys_hop_query', 'sys_query_kind_process', 'sys_query_kind_token', 'sys_query_kind_stream', 'sys_query_kind_event', 'sys_query_kind_event_nosup', 'sys_query_kind_ktm', 'sys_query_kind_client', 'sys_query_kind_client_noprops', 'sys_query_kind_rko')
-        refs           = @('admin_refs_hop', 'sys_refs', 'sys_hop_refs', 'sys_refs_missing_kind', 'sys_refs_props', 'sys_refs_duplicate', 'sys_refs_file', 'sys_refs_registry', 'sys_refs_thread', 'sys_refs_desktop', 'sys_refs_process_token', 'sys_refs_thread_token', 'sys_refs_stream', 'sys_refs_from_notify_norules', 'sys_refs_from_notify', 'sys_refs_from_notify_fo')
-        collections    = @('admin_collections_hop', 'sys_collections', 'sys_hop_collections', 'sys_collections_type1', 'sys_collections_type2_enum_open', 'sys_collections_type3', 'sys_collections_session')
-        context        = @('admin_context_hop', 'sys_context', 'sys_hop_context')
-        clients        = @('admin_clients_hop', 'sys_clients', 'sys_hop_clients', 'sys_clients_cleared')
-        unregister     = @('admin_unregister_hop', 'sys_unregister_all', 'sys_unregister_before_persist', 'sys_unregister_after_persist', 'sys_unregister_missing_guid', 'sys_unregister_bad_guid', 'sys_unregister_zero_guid', 'sys_unregister_zero_guid_eq')
-        'enum-rules'   = @('admin_enum_rules_hop', 'sys_enum_rules', 'sys_hop_enum_rules')
-        'remove-rules' = @('admin_remove_rules_hop', 'sys_remove_rules', 'sys_hop_remove_rules')
-        'persist-rules'= @('admin_persist_rules_hop', 'sys_persist_rules', 'sys_persist_rules_missing', 'sys_hop_persist_rules')
-        'open-queue'   = @('admin_open_queue_hop', 'sys_open_queue', 'sys_hop_open_queue')
-        trust          = @('admin_trust_hop', 'sys_trust', 'sys_hop_trust', 'sys_trust_abcd')
-        exercise       = @('admin_exercise_hop', 'sys_exercise', 'sys_exercise_isolated')
-        'call-one'     = @('sys_call_one_missing', 'sys_call_one_unknown')
-        'ppl status'   = @('admin_ppl_status')
-        'token status' = @('admin_token_status')
-        'token set'    = @('admin_token_set_denied', 'sys_token_set_restricted', 'sys_token_set_full', 'sys_token_set_default', 'sys_token_set_permission_eq', 'sys_token_set_permission_space', 'sys_token_set_permission_full_eq', 'sys_token_bad_perm')
-        'token clear'  = @('admin_token_clear_denied', 'sys_token_clear_fresh')
-        provision      = @('admin_provision_hop', 'sys_provision_noprov_fresh', 'sys_provision_after_set', 'sys_hop_provision')
-        'service install' = @('admin_service_install', 'admin_service_imagepath_noprov', 'admin_service_reinstall', 'admin_service_install_dup', 'admin_service_equals_name', 'admin_service_install_provision', 'admin_service_imagepath_provision')
-        'service uninstall' = @('sys_service_uninstall_clean')
-        'service run'  = @('admin_service_run_not_scm', 'admin_ipc_scm_ping')
-        'service foreground' = @('admin_ipc_ping', 'admin_ipc_foreground_ignores_pipe')
-        'ipc ping'     = @('admin_ipc_ping_noserver', 'admin_ipc_ping', 'admin_ipc_ping_pipe_eq', 'admin_ipc_scm_ping')
-        'ipc status'   = @('admin_ipc_status_noserver', 'admin_ipc_status', 'admin_ipc_scm_status')
-        'ipc exports'  = @('admin_ipc_exports_noserver', 'admin_ipc_exports', 'admin_ipc_scm_exports')
-        'ipc exercise' = @('admin_ipc_exercise_noserver')
-        'ipc rules'    = @('admin_ipc_rules_nopath', 'admin_ipc_rules', 'admin_ipc_rules_missing_file', 'admin_ipc_rules_bad')
+        exports              = @('admin_exports', 'sys_exports')
+        status               = @('admin_status', 'sys_status', 'admin_worker_stage_status')
+        connect              = @('admin_connect_hop', 'sys_connect_noprov', 'sys_connect_restricted', 'sys_connect_full', 'sys_connect_mvi_guid', 'sys_hop_connect_noprov', 'sys_hop_connect_auto', 'sys_hop_connect_permission', 'admin_connect_no_auto_prov', 'sys_connect_no_auto_prov', 'sys_connect_force_prov', 'admin_connect_force_hop', 'admin_connect_no_hop', 'admin_connect_no_elevate', 'admin_connect_clear_attr_denied', 'sys_connect_clear_attr_absent', 'admin_connect_client_name_altitude')
+        rules                = @('sys_rules_missing', 'sys_hop_rules', 'sys_rules_equals', 'sys_rules_replace_all', 'sys_rules_space_path', 'sys_rules_fresh', 'admin_rules_enforce_compat', 'sys_rules_add_or_replace', 'sys_rules_flag_disable_rule', 'sys_rules_flag_enable_rule', 'sys_rules_flag_remove_rule', 'sys_rules_boot_session', 'admin_rules_missing_hop', 'sys_rules_fixture_process_create_process_bad_eventtype', 'sys_rules_fixture_collection_open_missing_guid', 'sys_rules_fixture_combinator_invalid_eventtype')
+        monitor              = @('admin_monitor_hop', 'monitor_process_create', 'sys_monitor_idle', 'sys_hop_monitor_idle', 'sys_monitor_equals_flags', 'monitor_fo_open_name', 'monitor_fo_create_name', 'monitor_fo_equals_win32', 'monitor_fo_equals_neg', 'monitor_proc_ntpath', 'monitor_reg_create', 'monitor_query_registry', 'monitor_reg_ntpath', 'monitor_reg_querykey', 'monitor_reg_enumkey', 'monitor_thread_start', 'monitor_ob_dup', 'monitor_fs_dir', 'monitor_iocp_process', 'monitor_state_callback_process', 'monitor_thread_term', 'monitor_reg_delete', 'monitor_reg_queryvalue', 'monitor_filter_process_create_process_collection', 'monitor_filter_process_create_process_collection_named', 'monitor_filter_process_create_process_collection_integer', 'monitor_filter_process_create_process_collection_binary', 'monitor_query_process', 'monitor_query_event', 'monitor_query_token', 'monitor_query_client', 'monitor_and_process', 'monitor_xor_process', 'monitor_process_ntpath_ne', 'monitor_process_pattern', 'monitor_process_implicit_and', 'monitor_create_trio_named', 'monitor_query_process_token', 'monitor_process_type0', 'monitor_reg_open', 'monitor_reg_setvalue', 'monitor_ktm_commit', 'monitor_query_ktm', 'monitor_ktm_rollback', 'monitor_reg_rename', 'monitor_reg_setsec', 'monitor_reg_load', 'monitor_reg_enumvalue', 'monitor_reg_deletevalue', 'monitor_filter_pipe_create_pipe', 'monitor_query_pipe', 'monitor_filter_mailslot_create_mailslot', 'monitor_query_mailslot', 'monitor_proc_not', 'monitor_proc_ntpath_neg', 'monitor_boot_9000', 'monitor_context_ops_1_to_5')
+        query                = @('admin_query_hop', 'sys_query', 'sys_hop_query', 'sys_query_kind_process', 'sys_query_context_key', 'sys_query_kind_token', 'sys_query_kind_stream', 'sys_query_kind_event', 'sys_query_kind_event_nosup', 'sys_query_kind_ktm', 'sys_query_kind_client', 'sys_query_kind_client_noprops', 'sys_query_kind_rko')
+        refs                 = @('admin_refs_hop', 'sys_refs', 'sys_hop_refs', 'sys_refs_missing_kind', 'sys_refs_props', 'sys_refs_context_set_and_query', 'sys_refs_duplicate', 'sys_refs_file', 'sys_refs_registry', 'sys_refs_thread', 'sys_refs_desktop', 'sys_refs_process_token', 'sys_refs_thread_token', 'sys_refs_stream', 'sys_refs_from_notify_norules', 'sys_refs_from_notify', 'sys_refs_from_notify_fo', 'admin_refs_volume', 'admin_refs_disk', 'admin_refs_disk_phys0', 'admin_refs_disk_phys_hint', 'admin_refs_pipe', 'admin_refs_mailslot', 'admin_refs_file_by_id', 'admin_refs_filestream_by_id', 'admin_refs_event_by_id_missing')
+        collections          = @('admin_collections_hop', 'sys_collections', 'sys_hop_collections', 'sys_collections_type1', 'sys_collections_type2_enum_open', 'sys_collections_type3', 'sys_collections_session', 'sys_collections_by_id', 'sys_collections_all_client')
+        context              = @('admin_context_hop', 'sys_context', 'sys_hop_context', 'monitor_context_ops_1_to_5')
+        clients              = @('admin_clients_hop', 'sys_clients', 'sys_clients_connected_descriptor', 'sys_hop_clients', 'sys_clients_cleared')
+        queues               = @('sys_queues', 'sys_queues_clear')
+        capabilities         = @('sys_capabilities_all', 'sys_capabilities_single', 'cli_missing_event_opt')
+        'match-pattern'      = @('admin_match_pattern', 'admin_match_pattern_alternator', 'admin_match_pattern_nomatch')
+        'ifeo-tag'           = @('admin_ifeo_tag_set', 'admin_ifeo_tag_clear')
+        unregister           = @('admin_unregister_hop', 'sys_unregister_all', 'sys_unregister_before_persist', 'sys_unregister_after_persist', 'sys_unregister_missing_guid', 'sys_unregister_bad_guid', 'sys_unregister_zero_guid', 'sys_unregister_zero_guid_eq')
+        'enum-rules'         = @('admin_enum_rules_hop', 'sys_enum_rules', 'sys_hop_enum_rules')
+        'remove-rules'       = @('admin_remove_rules_hop', 'sys_remove_rules', 'sys_hop_remove_rules', 'sys_remove_rules_all_client')
+        'enable-rule'        = @('sys_enable_rule')
+        'disable-rule'       = @('sys_disable_rule')
+        'delete-rule'        = @('sys_delete_rule')
+        'persist-rules'      = @('admin_persist_rules_hop', 'sys_persist_rules', 'sys_persist_rules_missing', 'sys_hop_persist_rules')
+        'open-queue'         = @('admin_open_queue_hop', 'sys_open_queue', 'sys_hop_open_queue')
+        trust                = @('admin_trust_hop', 'sys_trust', 'sys_trust_mvi_guid', 'sys_hop_trust', 'sys_trust_abcd')
+        exercise             = @('admin_exercise_hop', 'sys_exercise', 'sys_exercise_isolated')
+        'call-one'           = @('sys_call_one_ok', 'admin_call_one_raw_exit', 'admin_call_one_missing', 'admin_call_one_missing_worker', 'sys_call_one_missing', 'sys_call_one_unknown')
+        'ppl status'         = @('admin_ppl_status')
+        'token status'       = @('admin_token_status')
+        'token set'          = @('admin_token_set_denied', 'sys_token_set_restricted', 'sys_token_set_full', 'sys_token_set_default', 'sys_token_set_permission_eq', 'sys_token_set_permission_space', 'sys_token_set_permission_full_eq', 'sys_token_bad_perm')
+        'token clear'        = @('admin_token_clear_denied', 'sys_token_clear_fresh')
+        provision            = @('admin_provision_hop', 'sys_provision_noprov_fresh', 'sys_provision_after_set', 'sys_hop_provision')
+        'service install'    = @('admin_service_install', 'admin_service_imagepath_noprov', 'admin_service_reinstall', 'admin_service_install_dup', 'admin_service_equals_name', 'admin_service_install_provision', 'admin_service_imagepath_provision')
+        'service uninstall'  = @('sys_service_uninstall_clean')
+        'service run'        = @('admin_service_run_not_scm', 'admin_ipc_scm_ping')
+        'service foreground' = @('admin_ipc_ping', 'admin_ipc_foreground_honors_pipe')
+        'ipc ping'           = @('admin_ipc_ping_noserver', 'admin_ipc_ping', 'admin_ipc_ping_pipe_eq', 'admin_ipc_scm_ping')
+        'ipc status'         = @('admin_ipc_status_noserver', 'admin_ipc_status', 'admin_ipc_scm_status')
+        'ipc exports'        = @('admin_ipc_exports_noserver', 'admin_ipc_exports', 'admin_ipc_scm_exports')
+        'ipc exercise'       = @('admin_ipc_exercise_noserver', 'admin_ipc_exercise')
+        'ipc rules'          = @('admin_ipc_rules_nopath', 'admin_ipc_rules', 'admin_ipc_rules_positional', 'admin_ipc_rules_missing_file', 'admin_ipc_rules_bad', 'admin_ipc_rules_driver_reject')
+        'ipc connect'        = @('admin_ipc_connect')
+        'ipc persist-rules'  = @('admin_ipc_persist_rules')
+        'ipc enum-rules'     = @('admin_ipc_enum_rules')
+        'ipc remove-rules'   = @('admin_ipc_remove_rules')
+        'ipc enable-rule'    = @('admin_ipc_enable_rule')
+        'ipc disable-rule'   = @('admin_ipc_disable_rule')
+        'ipc delete-rule'    = @('admin_ipc_delete_rule')
+        'ipc monitor'        = @('admin_ipc_monitor')
+        'ipc clients'        = @('admin_ipc_clients')
+        'ipc queues'         = @('admin_ipc_queues')
+        'ipc open-queue'     = @('admin_ipc_open_queue')
+        'ipc unregister'     = @('admin_ipc_unregister')
+        'ipc refs'           = @('admin_ipc_refs')
+        'ipc query'          = @('admin_ipc_query')
+        'ipc collections'    = @('admin_ipc_collections')
+        'ipc context'        = @('admin_ipc_context')
+        'ipc capabilities'   = @('admin_ipc_capabilities')
+        'ipc trust'          = @('admin_ipc_trust')
+        'ipc call-one'       = @('admin_ipc_call_one')
+        'ipc match-pattern'  = @('admin_ipc_match_pattern')
     }
     options = [ordered]@{
-        '--help'         = @('cli_help')
-        '-h'             = @('cli_help_h')
-        '--dll'          = @('admin_exports', 'cli_missing_dll', 'cli_dll_missing_file')
-        '--dll=value'    = @('cli_exports_equals_dll')
-        '--rules'        = @('sys_rules_missing', 'cli_missing_rules')
-        '--rules=value'  = @('sys_rules_equals')
-        '--log'          = @('cli_status_level_TRACE', 'cli_missing_log', 'cli_status_log_eq')
-        '--log=value'    = @('cli_status_log_eq')
-        '--pipe'         = @('admin_ipc_ping', 'cli_missing_pipe', 'admin_ipc_foreground_ignores_pipe')
-        '--pipe=value'   = @('admin_ipc_ping_pipe_eq')
-        '--service'      = @('admin_service_install', 'cli_missing_service')
-        '--service=value' = @('admin_service_equals_name')
-        '--level'        = @('cli_status_level_TRACE', 'cli_status_level_unknown', 'cli_missing_level', 'cli_status_level_eq')
-        '--level=value'  = @('cli_status_level_eq')
-        '--target'       = @('cli_status_level_TRACE', 'cli_missing_target', 'cli_status_target_eq')
-        '--target=value' = @('cli_status_target_eq')
-        '--duration'     = @('cli_missing_duration', 'cli_invalid_duration')
-        '--duration=ms'  = @('sys_monitor_equals_flags')
-        '--max'          = @('cli_missing_max', 'cli_invalid_max')
-        '--max=count'    = @('sys_monitor_equals_flags')
-        '--isolated'     = @('sys_exercise_isolated')
-        '--json'         = @('cli_status_level_TRACE')
-        '--permission'   = @('sys_connect_restricted', 'sys_connect_full', 'cli_missing_permission', 'sys_token_set_permission_eq', 'sys_token_set_permission_space')
-        '--no-provision' = @('sys_connect_noprov', 'admin_service_imagepath_provision', 'cli_conflict_prov_force', 'cli_conflict_prov_perm')
-        '--no-auto-provision' = @('cli_help')
-        '--force-provision' = @('cli_conflict_prov_force')
-        '--force-hop'    = @('cli_conflict_hop')
-        '--no-hop'       = @('cli_conflict_hop')
-        '--worker'       = @('sys_connect_noprov')
-        '--verbose'      = @('cli_status_level_TRACE')
-        '-v'             = @('cli_status_level_TRACE')
-        '--helpfulness'  = @('cli_helpfulness')
-        '--iocp'         = @('monitor_iocp_process')
-        '--guid'         = @('cli_missing_guid', 'sys_unregister_missing_guid', 'sys_unregister_bad_guid', 'sys_unregister_zero_guid')
-        '--guid=value'   = @('sys_unregister_zero_guid_eq')
-        '--all'          = @('sys_unregister_all', 'sys_unregister_before_persist', 'sys_unregister_after_persist')
-        '--kind'         = @('cli_missing_kind', 'sys_query_kind_process', 'sys_query_kind_event')
-        '--pid'          = @('cli_missing_pid', 'sys_refs', 'sys_refs_props')
-        '--tid'          = @('cli_missing_tid', 'sys_refs_thread', 'sys_refs_thread_token')
-        '--path'         = @('cli_missing_path', 'sys_refs_file', 'sys_refs_registry')
-        '--file-id'      = @('cli_missing_file_id')
-        '--volume'       = @('cli_missing_volume')
-        '--stream'       = @('cli_missing_stream', 'sys_refs_stream')
-        '--name'         = @('cli_missing_name', 'sys_refs_desktop')
-        '--event-id'     = @('cli_missing_event_id')
-        '--properties'   = @('cli_missing_properties', 'sys_refs_props', 'sys_query_kind_process')
-        '--supported'    = @('cli_missing_supported', 'sys_refs_props', 'sys_query_kind_event')
-        '--from-notify'  = @('sys_refs_from_notify', 'sys_refs_from_notify_fo', 'sys_refs_from_notify_norules')
-        '--duplicate'    = @('sys_refs_duplicate')
-        '--context-enum' = @('sys_refs_duplicate')
-        '--type'         = @('cli_missing_type', 'cli_invalid_type', 'sys_collections_type1', 'sys_collections_type2_enum_open', 'sys_collections_type3')
-        '--lifetime'     = @('cli_missing_lifetime', 'cli_invalid_lifetime', 'sys_collections_type2_enum_open')
-        '--enum-ids'     = @('sys_collections_type2_enum_open')
-        '--open'         = @('sys_collections_type2_enum_open')
-        '--'             = @('cli_dashdash')
+        '--help'                = @('cli_help')
+        '-h'                    = @('cli_help_h')
+        '--dll'                 = @('admin_exports', 'sys_exports', 'cli_missing_dll', 'cli_dll_missing_file')
+        '--dll=value'           = @('cli_exports_equals_dll')
+        '--rules'               = @('sys_hop_rules', 'sys_rules_space_path', 'sys_rules_missing', 'cli_missing_rules')
+        '--rules=value'         = @('sys_rules_equals')
+        '--log'                 = @('cli_status_level_TRACE', 'sys_rules_space_path', 'cli_missing_log', 'cli_status_log_eq')
+        '--log=value'           = @('cli_status_log_eq')
+        '--pipe'                = @('admin_ipc_ping', 'cli_missing_pipe', 'admin_ipc_foreground_honors_pipe')
+        '--pipe=value'          = @('admin_ipc_ping_pipe_eq')
+        '--service'             = @('admin_service_install', 'cli_missing_service')
+        '--service=value'       = @('admin_service_equals_name')
+        '--level'               = @('cli_status_level_TRACE', 'cli_status_level_unknown', 'cli_missing_level', 'cli_status_level_eq')
+        '--level=value'         = @('cli_status_level_eq')
+        '--event'               = @('sys_capabilities_single', 'cli_missing_event_opt')
+        '--pattern'             = @('admin_match_pattern')
+        '--input'               = @('admin_match_pattern')
+        '--ignore-case'         = @('admin_match_pattern')
+        '--add-or-replace'      = @('sys_rules_add_or_replace', 'sys_hop_persist_rules')
+        '--rule-id'             = @('sys_disable_rule', 'sys_enable_rule', 'sys_delete_rule')
+        '--remove-rule'         = @('sys_rules_flag_remove_rule')
+        '--enable-rule'         = @('sys_rules_flag_enable_rule')
+        '--disable-rule'        = @('sys_rules_flag_disable_rule')
+        '--duration'            = @('monitor_process_create', 'cli_missing_duration', 'cli_invalid_duration')
+        '--duration=ms'         = @('sys_monitor_equals_flags')
+        '--max'                 = @('monitor_process_create', 'cli_missing_max', 'cli_invalid_max')
+        '--max=count'           = @('sys_monitor_equals_flags')
+        '--isolated'            = @('sys_exercise_isolated')
+        '--json'                = @('cli_status_level_TRACE', 'cli_json_rfc8259_parse')
+        '--permission'          = @('sys_connect_restricted', 'sys_connect_full', 'cli_missing_permission', 'sys_token_set_permission_eq', 'sys_token_set_permission_space')
+        '--no-provision'        = @('sys_connect_noprov', 'admin_service_imagepath_provision', 'cli_conflict_prov_force', 'cli_conflict_prov_perm')
+        '--no-auto-provision'   = @('admin_connect_no_auto_prov', 'sys_connect_no_auto_prov')
+        '--force-provision'     = @('sys_connect_force_prov', 'admin_connect_hop', 'cli_conflict_prov_force')
+        '--force-hop'           = @('admin_connect_force_hop', 'sys_rules_space_path', 'cli_conflict_hop')
+        '--no-hop'              = @('admin_connect_no_hop', 'cli_conflict_hop')
+        '--no-elevate'          = @('admin_connect_no_elevate')
+        '--clear-attribute'     = @('admin_connect_clear_attr_denied', 'sys_connect_clear_attr_absent')
+        '--worker'              = @('sys_connect_noprov')
+        '--worker-stage'        = @('admin_worker_stage_status')
+        '--verbose'             = @('cli_status_level_TRACE', 'admin_exports')
+        '-v'                    = @('cli_status_level_TRACE', 'admin_exports')
+        '--helpfulness'         = @('cli_helpfulness')
+        '--iocp'                = @('monitor_iocp_process')
+        '--state-callback'      = @('monitor_state_callback_process', 'cli_invalid_state_callback')
+        '--mvi-guid'            = @('sys_trust_mvi_guid', 'sys_connect_mvi_guid', 'cli_invalid_mvi_guid')
+        '--ifeo-tag'            = @('sys_trust_mvi_guid')
+        '--enforce-compat'      = @('admin_rules_enforce_compat')
+        '--bypass-eventtype'    = @('admin_rules_enforce_compat')
+        '--replace-all'         = @('sys_rules_replace_all')
+        '--fresh'               = @('sys_rules_fresh')
+        '--raw-exit'            = @('admin_call_one_raw_exit')
+        '--connected'           = @('sys_clients_connected_descriptor', 'admin_ipc_clients')
+        '--descriptor'          = @('sys_clients_connected_descriptor', 'admin_ipc_clients')
+        '--clear-queue'         = @('sys_queues_clear', 'admin_ipc_queues')
+        '--context-set'         = @('sys_refs_context_set_and_query')
+        '--guid'                = @('sys_disable_rule', 'sys_enable_rule', 'sys_delete_rule', 'cli_missing_guid', 'sys_unregister_missing_guid', 'sys_unregister_bad_guid', 'sys_unregister_zero_guid')
+        '--guid=value'          = @('sys_unregister_zero_guid_eq')
+        '--collection-id'       = @('sys_collections_by_id')
+        '--client-name'         = @('admin_connect_client_name_altitude')
+        '--altitude'            = @('admin_connect_client_name_altitude')
+        '--all'                 = @('sys_unregister_all', 'sys_unregister_before_persist', 'sys_unregister_after_persist')
+        '--all-client'          = @('sys_collections_all_client', 'sys_remove_rules_all_client')
+        '--kind'                = @('sys_query_kind_process', 'sys_query_kind_event', 'cli_missing_kind')
+        '--pid'                 = @('sys_refs', 'sys_refs_props', 'cli_missing_pid')
+        '--tid'                 = @('sys_refs_thread', 'sys_refs_thread_token', 'cli_missing_tid')
+        '--path'                = @('sys_refs_file', 'sys_refs_registry', 'admin_refs_disk', 'admin_refs_pipe', 'admin_refs_mailslot', 'cli_missing_path')
+        '--file-id'             = @('admin_refs_file_by_id', 'admin_refs_filestream_by_id', 'cli_missing_file_id')
+        '--volume'              = @('admin_refs_volume', 'admin_refs_file_by_id', 'admin_refs_filestream_by_id', 'cli_missing_volume')
+        '--stream'              = @('admin_refs_filestream_by_id', 'sys_refs_stream', 'cli_missing_stream')
+        '--name'                = @('sys_refs_desktop', 'cli_missing_name')
+        '--event-id'            = @('admin_refs_event_by_id_missing', 'cli_missing_event_id')
+        '--properties'          = @('sys_refs_props', 'sys_query_kind_process', 'cli_missing_properties')
+        '--supported'           = @('sys_refs_props', 'sys_query_kind_event', 'cli_missing_supported')
+        '--from-notify'         = @('sys_refs_from_notify', 'sys_refs_from_notify_fo', 'sys_refs_from_notify_norules')
+        '--duplicate'           = @('sys_refs_duplicate')
+        '--context-enum'        = @('sys_refs_duplicate', 'sys_refs_context_set_and_query')
+        '--type'                = @('sys_collections_type1', 'sys_collections_type2_enum_open', 'sys_collections_type3', 'cli_missing_type', 'cli_invalid_type')
+        '--lifetime'            = @('sys_collections_type2_enum_open', 'cli_missing_lifetime', 'cli_invalid_lifetime')
+        '--collection-lifetime' = @('sys_collections_by_id', 'sys_collections_all_client')
+        '--enum-ids'            = @('sys_collections_type2_enum_open')
+        '--open'                = @('sys_collections_type2_enum_open')
+        '--'                    = @('cli_dashdash')
+    }
+    ctors = [ordered]@{
+        '0'  = @('monitor_process_type0')
+        '1'  = @('monitor_filter_process_create_client_bool')
+        '2'  = @('monitor_filter_ob_create_desktop', 'monitor_modify_ob_create_8000')
+        '3'  = @('monitor_filter_vol_fsctl_disk')
+        '4'  = @('monitor_filter_process_create_event', 'monitor_filter_process_create_event_bool', 'monitor_filter_process_event_time')
+        '5'  = @('monitor_filter_fo_create_file', 'monitor_filter_fo_create_file_prop17')
+        '6'  = @('monitor_fo_equals_win32', 'deny_fo_create_2000_denied')
+        '7'  = @('monitor_filter_fo_create_filestream')
+        '8'  = @('monitor_reg_ntpath', 'monitor_filter_reg_create_or')
+        '9'  = @('monitor_filter_reg_delete_rko')
+        '10' = @('monitor_proc_ntpath', 'monitor_filter_process_cmdline')
+        '11' = @('monitor_filter_thread_create_thread')
+        '12' = @('monitor_filter_process_create_token', 'monitor_comparand_sid')
+        '13' = @('monitor_filter_vol_fsctl_volume')
+        '14' = @('monitor_filter_pipe_create_pipe')
+        '15' = @('monitor_filter_mailslot_create_mailslot')
+        '16' = @('monitor_filter_ktm_commit_ktm')
+    }
+    ref_exports = [ordered]@{
+        EspCreateProcessReference          = @('sys_refs', 'sys_refs_props')
+        EspCreateProcessTokenReference     = @('sys_refs_process_token')
+        EspCreateThreadReference           = @('sys_refs_thread')
+        EspCreateThreadTokenReference      = @('sys_refs_thread_token')
+        EspCreateDesktopReference          = @('sys_refs_desktop')
+        EspCreateVolumeReference           = @('admin_refs_volume')
+        EspCreateDiskReference             = @('admin_refs_disk', 'admin_refs_disk_phys0', 'admin_refs_disk_phys_hint')
+        EspCreatePipeReference             = @('admin_refs_pipe')
+        EspCreateMailslotReference         = @('admin_refs_mailslot')
+        EspCreateRegistryKeyReference      = @('sys_refs_registry')
+        EspCreateFileReferenceByPath       = @('sys_refs_file')
+        EspCreateFileStreamReferenceByPath = @('sys_refs_stream')
+        EspCreateFileReferenceById         = @('admin_refs_file_by_id')
+        EspCreateFileStreamReferenceById   = @('admin_refs_filestream_by_id')
+        EspCreateEventObjectReference      = @('monitor_query_process', 'sys_refs_from_notify')
+        EspCreateEventObjectReferenceById  = @('sys_refs_from_notify', 'admin_refs_event_by_id_missing')
+        EspDuplicateEventObjectReference   = @('sys_refs_duplicate')
+        EspCloseEventObjectReference       = @('sys_refs', 'sys_refs_duplicate', 'admin_refs_volume')
+        EspGetEventObjectFromReference     = @('sys_refs_duplicate', 'sys_refs_props', 'admin_refs_volume')
+        EspGetEventObjectId                = @('sys_refs_from_notify', 'sys_refs_duplicate', 'admin_refs_volume')
+        EspGetEventObjectType              = @('sys_refs_from_notify', 'sys_refs_duplicate', 'admin_refs_volume')
     }
     events = [ordered]@{
-        '2'    = @('monitor_thread_start')
-        '3'    = @('monitor_thread_term')
-        '1000' = @('monitor_process_create', 'monitor_proc_ntpath', 'monitor_iocp_process', 'monitor_query_process', 'monitor_query_event', 'monitor_query_token', 'monitor_query_client', 'monitor_and_process', 'monitor_xor_process', 'monitor_process_ntpath_ne', 'monitor_process_pattern', 'monitor_process_implicit_and', 'monitor_create_trio_named', 'monitor_query_process_token', 'monitor_process_type0')
-        '2000' = @('monitor_fo_create_name', 'monitor_fo_equals_win32', 'monitor_create_trio_named')
-        '2001' = @('monitor_fo_open_name')
-        '3004' = @('monitor_fs_dir')
-        '3010' = @('monitor_ktm_commit', 'monitor_query_ktm')
-        '3011' = @('monitor_ktm_rollback')
-        '5000' = @('monitor_filter_pipe_create_pipe', 'monitor_query_pipe')
-        '6000' = @('monitor_filter_mailslot_create_mailslot', 'monitor_query_mailslot')
+        '1'    = @('monitor_filter_thread_create_thread', 'monitor_thread_handle')
+        '2'    = @('monitor_thread_start', 'monitor_thread_query')
+        '3'    = @('monitor_thread_term', 'monitor_thread_handle')
+        '1000' = @('monitor_process_create', 'monitor_proc_ntpath', 'monitor_iocp_process', 'monitor_query_process', 'monitor_query_event', 'monitor_query_token', 'monitor_query_client', 'monitor_and_process', 'monitor_xor_process', 'monitor_process_ntpath_ne', 'monitor_process_pattern', 'monitor_process_implicit_and', 'monitor_create_trio_named', 'monitor_query_process_token', 'monitor_process_type0', 'deny_proc_1000_denied')
+        '1001' = @('monitor_process_terminate', 'monitor_process_fo_reg_mixed')
+        '1002' = @('monitor_process_loadimage', 'monitor_comparand_path_1002', 'monitor_comparand_memory_basic')
+        '2000' = @('monitor_fo_create_name', 'monitor_fo_equals_win32', 'monitor_create_trio_named', 'deny_fo_create_2000_denied')
+        '2001' = @('monitor_fo_open_name', 'deny_fo_open_2001_denied')
+        '2002' = @('monitor_fo_read', 'deny_fo_read_2002_denied')
+        '2003' = @('monitor_fo_write', 'monitor_comparand_binary_writebuf', 'deny_fo_write_2003_denied')
+        '2004' = @('monitor_fo_cleanup', 'monitor_process_fo_reg_mixed')
+        '3000' = @('monitor_fs_section', 'deny_fs_3000_denied')
+        '3001' = @('monitor_fs_queryinfo', 'deny_fs_3001_denied')
+        '3002' = @('monitor_fs_setinfo', 'deny_fs_3002_denied')
+        '3003' = @('monitor_fs_security', 'deny_fs_3003_denied')
+        '3004' = @('monitor_fs_dir', 'deny_fs_3004_denied')
+        '3005' = @('monitor_fs_fsctl', 'deny_fs_3005_denied')
+        '3006' = @('monitor_fs_setea', 'monitor_comparand_ea_list', 'deny_fs_3006_denied')
+        '3007' = @('monitor_fs_queryopen', 'monitor_modify_fs_queryopen_3007')
+        '3008' = @('monitor_fs_lock', 'deny_fs_3008_denied')
+        '3009' = @('monitor_fs_unlock', 'monitor_fs_ktm')
+        '3010' = @('monitor_ktm_commit', 'monitor_query_ktm', 'monitor_filter_ktm_commit_ktm')
+        '3011' = @('monitor_ktm_rollback', 'monitor_fs_ktm')
+        '4002' = @('monitor_filter_vol_fsctl_disk', 'monitor_filter_vol_fsctl_volume', 'monitor_vol_fsctl_query_disk', 'monitor_vol_fsctl_query_volume', 'deny_vol_fsctl_4002_denied')
+        '5000' = @('monitor_filter_pipe_create_pipe', 'monitor_query_pipe', 'monitor_recipe_mprtp')
+        '6000' = @('monitor_filter_mailslot_create_mailslot', 'monitor_query_mailslot', 'monitor_pipe_mailslot')
         '7000' = @('monitor_reg_create', 'monitor_query_registry', 'monitor_reg_ntpath')
-        '7001' = @('monitor_reg_open')
-        '7002' = @('monitor_reg_delete')
-        '7003' = @('monitor_reg_setvalue')
-        '7004' = @('monitor_reg_deletevalue')
-        '7005' = @('monitor_reg_rename')
-        '7008' = @('monitor_reg_setsec')
-        '7009' = @('monitor_reg_querykey')
-        '7010' = @('monitor_reg_queryvalue')
-        '7012' = @('monitor_reg_load')
-        '7013' = @('monitor_reg_enumkey')
-        '7014' = @('monitor_reg_enumvalue')
-        '8001' = @('monitor_ob_dup')
-        '9000' = @('monitor_boot_9000')
+        '7001' = @('monitor_reg_open', 'monitor_process_fo_reg_mixed')
+        '7002' = @('monitor_reg_delete', 'monitor_filter_reg_delete_rko', 'deny_reg_7002_denied')
+        '7003' = @('monitor_reg_setvalue', 'monitor_comparand_reg_data', 'deny_reg_7003_denied')
+        '7004' = @('monitor_reg_deletevalue', 'deny_reg_7004_denied')
+        '7005' = @('monitor_reg_rename', 'deny_reg_7005_denied')
+        '7006' = @('monitor_reg_replace', 'deny_reg_7006_denied')
+        '7007' = @('monitor_reg_restore', 'deny_reg_7007_denied')
+        '7008' = @('monitor_reg_setsec', 'deny_reg_7008_denied')
+        '7009' = @('monitor_reg_querykey', 'deny_reg_7009_denied')
+        '7010' = @('monitor_reg_queryvalue', 'deny_reg_7010_denied')
+        '7011' = @('monitor_reg_save', 'deny_reg_7011_denied')
+        '7012' = @('monitor_reg_load', 'deny_reg_7012_denied')
+        '7013' = @('monitor_reg_enumkey', 'deny_reg_7013_denied')
+        '7014' = @('monitor_reg_enumvalue', 'deny_reg_7014_denied')
+        '8000' = @('monitor_filter_ob_create_desktop', 'monitor_ob_query_desktop', 'monitor_modify_ob_create_8000')
+        '8001' = @('monitor_ob_dup', 'monitor_modify_ob_dup_8001')
+        '9000' = @('monitor_boot_9000', 'deny_boot_9000_installs')
     }
 }
 if (-not $SkipHeavy) {
-    $coverage.events['4000'] = @('monitor_vol_mount')
-    $coverage.events['4001'] = @('monitor_vol_dismount')
+    $coverage.events['4000'] = @('monitor_vol_mount', 'monitor_volume_set')
+    $coverage.events['4001'] = @('monitor_vol_dismount', 'monitor_volume_set')
+}
+if ($SkipIsolated) {
+    [void]$coverage.options.Remove('--isolated')
 }
 
-$caseNames = @($script:Cases | ForEach-Object { $_.name })
-$missingEvents = @()
-foreach ($eventId in $coverage.events.Keys) {
-    $mapped = @($coverage.events[$eventId])
-    $hit = $false
-    foreach ($name in $mapped) {
-        if ($caseNames -contains $name) { $hit = $true; break }
-    }
-    if (-not $hit) { $missingEvents += [string]$eventId }
-}
+$missingCmds = @($coverage.commands.Keys | Where-Object { -not (Test-MappedPass $coverage.commands[$_]) })
+Add-Case 'command_coverage' '0' ($(if ($missingCmds.Count -eq 0) { 0 } else { 1 })) 'coverage' ($(if ($missingCmds.Count -eq 0) { 'cmds=' + $coverage.commands.Count } else { 'missing=' + ($missingCmds -join ',') }))
+
+$missingOpts = @($coverage.options.Keys | Where-Object { -not (Test-MappedPass $coverage.options[$_]) })
+Add-Case 'option_coverage' '0' ($(if ($missingOpts.Count -eq 0) { 0 } else { 1 })) 'coverage' ($(if ($missingOpts.Count -eq 0) { 'opts=' + $coverage.options.Count } else { 'missing=' + ($missingOpts -join ',') }))
+
+$missingCtors = @($coverage.ctors.Keys | Where-Object { -not (Test-MappedPass $coverage.ctors[$_]) })
+Add-Case 'ctor_coverage' '0' ($(if ($missingCtors.Count -eq 0) { 0 } else { 1 })) 'coverage' ($(if ($missingCtors.Count -eq 0) { 'ctors=' + $coverage.ctors.Count } else { 'missing=' + ($missingCtors -join ',') }))
+
+$missingRefs = @($coverage.ref_exports.Keys | Where-Object { -not (Test-MappedPass $coverage.ref_exports[$_]) })
+Add-Case 'ref_export_coverage' '0' ($(if ($missingRefs.Count -eq 0) { 0 } else { 1 })) 'coverage' ($(if ($missingRefs.Count -eq 0) { 'exports=' + $coverage.ref_exports.Count } else { 'missing=' + ($missingRefs -join ',') }))
+
+$missingEvents = @($coverage.events.Keys | Where-Object { -not (Test-MappedPass $coverage.events[$_]) })
 if ($missingEvents.Count -gt 0) {
     Add-Case 'event_id_coverage' '0' 1 'coverage' ('missing=' + ($missingEvents -join ','))
 } else {
@@ -1636,12 +2207,12 @@ $heavyLeaves = @(
 $missingLeaves = @()
 Get-ChildItem -LiteralPath $RulesDir -Filter '*.xml' | ForEach-Object {
     if ($script:SkipHeavy -and ($heavyLeaves -contains $_.Name)) { return }
-    if (-not $script:RulesUsed.Contains($_.Name)) { $missingLeaves += $_.Name }
+    if (-not $passedLeaves.Contains($_.Name)) { $missingLeaves += $_.Name }
 }
 if ($missingLeaves.Count -gt 0) {
     Add-Case 'xml_leaf_coverage' '0' 1 'coverage' ('missing=' + ($missingLeaves -join ','))
 } else {
-    Add-Case 'xml_leaf_coverage' '0' 0 'coverage' ('leaves=' + $script:RulesUsed.Count)
+    Add-Case 'xml_leaf_coverage' '0' 0 'coverage' ('leaves=' + $passedLeaves.Count)
 }
 }
 

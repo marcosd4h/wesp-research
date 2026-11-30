@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-act-cont89" altitude="412180"/>
+  <rules>
+    <rule name="sub-step1" id="{70400001-0000-4000-8000-000000000001}"
+          event="ProcessCreate" eventType="1000"
+          subrule="true" lifetime="transient" action="continue-subrule">
+      <context-write target="process" key="9" lifetime="client-session"
+                     op="create-or-replace" valueType="integer" value="10"/>
+    </rule>
+    <rule name="sub-step2" id="{70400002-0000-4000-8000-000000000002}"
+          event="ProcessCreate" eventType="1000"
+          subrule="true" lifetime="transient" action="notify">
+      <filter type="10" comparisonType="1" property="context:9"
+              contextOp="integer" comparand="1" value="10"/>
+    </rule>
+    <rule name="top-cont" id="{70400003-0000-4000-8000-000000000003}"
+          orderGroup="1" event="ProcessCreate" eventType="1000"
+          lifetime="transient" action="continue-rule">
+      <filter type="10" comparand="1" property="20"
+              value="$nt:C:\Windows\System32\cmd.exe"/>
+      <filter type="10" comparand="3" property="1"
+              op="contains" value="esptool-cont89-pos"/>
+      <context-write target="process" key="8" lifetime="client-session"
+                     op="create-or-replace" valueType="integer" value="1"/>
+    </rule>
+    <rule name="top-match-sub" id="{70400004-0000-4000-8000-000000000004}"
+          orderGroup="2" event="ProcessCreate" eventType="1000"
+          lifetime="transient" action="match-subrules">
+      <subrule ref="sub-step1"/>
+      <subrule ref="sub-step2"/>
+      <filter type="10" comparisonType="1" property="context:8"
+              contextOp="integer" comparand="1" value="1"/>
+    </rule>
+  </rules>
+</esptool>

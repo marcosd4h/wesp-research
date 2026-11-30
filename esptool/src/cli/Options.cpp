@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -13,6 +14,7 @@
 
 #include "ppl/Protection.h"
 #include "ppl/TokenAttribute.h"
+#include "util/Log.h"
 #include "util/StrHelpers.h"
 
 namespace esptool::cli {
@@ -58,9 +60,9 @@ constexpr std::array kStringFlags = std::to_array<StringFlag>({
     {"--pipe", &Options::pipe_name},
     {"--service", &Options::service_name},
     {"--level", &Options::level},
-    {"--target", &Options::target},
     {"--permission", &Options::permission},
     {"--guid", &Options::guid},
+    {"--collection-id", &Options::collection_id},
     {"--kind", &Options::kind},
     {"--pid", &Options::pid},
     {"--tid", &Options::tid},
@@ -72,6 +74,18 @@ constexpr std::array kStringFlags = std::to_array<StringFlag>({
     {"--event-id", &Options::event_id},
     {"--properties", &Options::properties},
     {"--supported", &Options::supported},
+    {"--client-name", &Options::client_name},
+    {"--altitude", &Options::altitude},
+    {"--ifeo-tag", &Options::ifeo_tag},
+    {"--worker-stage", &Options::worker_stage},
+    {"--state-callback", &Options::state_callback},
+    {"--event", &Options::event_filter},
+    {"--pattern", &Options::pattern},
+    {"--input", &Options::pattern_input},
+    {"--rule-id", &Options::rule_id},
+    {"--remove-rule", &Options::remove_rule},
+    {"--enable-rule", &Options::enable_rule},
+    {"--disable-rule", &Options::disable_rule},
 });
 
 struct BoolFlag {
@@ -89,14 +103,23 @@ constexpr std::array kBoolFlags = std::to_array<BoolFlag>({
     {"--force-provision", &Options::force_provision},
     {"--force-hop", &Options::force_hop},
     {"--no-hop", &Options::no_hop},
+    {"--no-elevate", &Options::no_elevate},
     {"--clear-attribute", &Options::clear_attribute},
     {"--isolated", &Options::isolated},
     {"--json", &Options::json},
     {"--iocp", &Options::iocp},
     {"--enforce-compat", &Options::enforce_compat},
     {"--bypass-eventtype", &Options::bypass_eventtype},
+    {"--add-or-replace", &Options::add_or_replace},
+    {"--replace-all", &Options::replace_all},
     {"--fresh", &Options::fresh},
+    {"--raw-exit", &Options::raw_exit},
     {"--all", &Options::all},
+    {"--all-client", &Options::all_client},
+    {"--connected", &Options::connected},
+    {"--descriptor", &Options::descriptor},
+    {"--clear-queue", &Options::clear_queue},
+    {"--ignore-case", &Options::ignore_case},
     {"--from-notify", &Options::from_notify},
     {"--duplicate", &Options::duplicate},
     {"--context-set", &Options::context_set},
@@ -115,6 +138,7 @@ constexpr std::array kCountFlags = std::to_array<CountFlag>({
     {"--max", &Options::max_notifications},
     {"--type", &Options::collection_type},
     {"--lifetime", &Options::collection_lifetime},
+    {"--collection-lifetime", &Options::collection_lifetime},
 });
 
 template <typename Flag, std::size_t N>
@@ -132,6 +156,39 @@ template <typename Flag, std::size_t N>
     return false;
   }
   out = static_cast<unsigned>(parsed);
+  return true;
+}
+
+[[nodiscard]] bool ParseMviGuidValue(std::string_view raw,
+                                     bool& out_requested,
+                                     std::string& out_guid,
+                                     std::string& error) {
+  const std::string_view trimmed = text::Trim(raw);
+  if (trimmed.empty() || text::EqualsIgnoreCase(trimmed, "true") ||
+      trimmed == "1") {
+    out_requested = true;
+    out_guid.clear();
+    return true;
+  }
+  if (text::EqualsIgnoreCase(trimmed, "false") || trimmed == "0") {
+    out_requested = false;
+    out_guid.clear();
+    return true;
+  }
+  std::array<std::uint8_t, text::kGuidOctets> bytes{};
+  if (!text::ParseGuid(trimmed, bytes)) {
+    error = std::format("invalid value for --mvi-guid: {}", raw);
+    return false;
+  }
+  const esp::Guid parsed = std::bit_cast<esp::Guid>(bytes);
+  if (parsed.data1 != ppl::kMviClientGuidData1) {
+    error = std::format(
+        "--mvi-guid requires ClientGuid.Data1 == 0x4D564900 (got 0x{:08X})",
+        parsed.data1);
+    return false;
+  }
+  out_requested = true;
+  out_guid.assign(trimmed);
   return true;
 }
 
@@ -168,12 +225,51 @@ bool ParseOptions(int argc, wchar_t** argv, Options& out, std::string& error) {
       continue;
     }
 
+    if (IsFlag(token, "--mvi-guid")) {
+      const std::size_t equals = token.find('=');
+      if (equals != std::string_view::npos) {
+        if (!ParseMviGuidValue(std::string_view(token).substr(equals + 1),
+                               out.mvi_guid_requested, out.mvi_guid, error)) {
+          return false;
+        }
+      } else {
+        out.mvi_guid_requested = true;
+        if (index + 1 < argc) {
+          const std::string next = text::ToUtf8(argv[index + 1]);
+          std::array<std::uint8_t, text::kGuidOctets> bytes{};
+          if (!next.empty() && next[0] != '-' && text::ParseGuid(next, bytes)) {
+            ++index;
+            if (!ParseMviGuidValue(next, out.mvi_guid_requested, out.mvi_guid,
+                                   error)) {
+              return false;
+            }
+          }
+        }
+      }
+      continue;
+    }
+
     std::string value;
     if (const StringFlag* entry = FindFlag(kStringFlags, token)) {
       if (!TakeValue(argc, argv, index, token, entry->flag, value, error)) {
         return false;
       }
       out.*(entry->field) = value;
+      if (std::string_view(entry->flag) == "--log") {
+        out.log_set = true;
+      } else if (std::string_view(entry->flag) == "--client-name") {
+        out.client_name_set = true;
+      } else if (std::string_view(entry->flag) == "--pattern") {
+        out.pattern_set = true;
+      } else if (std::string_view(entry->flag) == "--input") {
+        out.input_set = true;
+      } else if (std::string_view(entry->flag) == "--worker-stage") {
+        if (text::Trim(value).empty()) {
+          error = "invalid value for --worker-stage: ";
+          return false;
+        }
+        out.worker = true;
+      }
       continue;
     }
     if (const BoolFlag* entry = FindFlag(kBoolFlags, token)) {
@@ -182,6 +278,9 @@ bool ParseOptions(int argc, wchar_t** argv, Options& out, std::string& error) {
     }
     if (token == "--worker") {
       out.worker = true;
+      if (out.worker_stage.empty()) {
+        out.worker_stage = "worker";
+      }
       continue;
     }
     if (const CountFlag* entry = FindFlag(kCountFlags, token)) {
@@ -194,18 +293,27 @@ bool ParseOptions(int argc, wchar_t** argv, Options& out, std::string& error) {
       }
       if (std::string_view(entry->flag) == "--duration") {
         out.duration_set = true;
-      }
-      if (std::string_view(entry->flag) == "--max") {
+      } else if (std::string_view(entry->flag) == "--max") {
         out.max_notifications_set = true;
-      }
-      if (std::string_view(entry->flag) == "--type") {
+      } else if (std::string_view(entry->flag) == "--type") {
         out.collection_type_set = true;
+      } else if (std::string_view(entry->flag) == "--lifetime") {
+        out.lifetime_set = true;
+        out.collection_lifetime_set = true;
+      } else if (std::string_view(entry->flag) == "--collection-lifetime") {
+        out.collection_lifetime_set = true;
+        out.lifetime_set = true;
       }
       continue;
     }
     error = std::format("unknown option: {}", token);
     return false;
   }
+
+  if (out.command.empty() && !out.ifeo_tag.empty()) {
+    out.command = "ifeo-tag";
+  }
+
   if (out.no_provision && out.force_provision) {
     error = "cannot specify both --no-provision and --force-provision";
     return false;
@@ -218,17 +326,26 @@ bool ParseOptions(int argc, wchar_t** argv, Options& out, std::string& error) {
     error = "cannot specify both --no-hop and --force-hop";
     return false;
   }
+  if (!out.level.empty()) {
+    LogLevel parsed_level = LogLevel::Info;
+    if (!ParseLevel(out.level, parsed_level)) {
+      error = std::format("invalid value for --level: {}", out.level);
+      return false;
+    }
+  }
   if (!out.permission.empty()) {
-    if (!text::EqualsIgnoreCase(out.permission, "full") &&
-        !text::EqualsIgnoreCase(out.permission, "restricted") &&
-        !text::EqualsIgnoreCase(out.permission, "abcd")) {
-      std::uint64_t num = 0;
-      if (!text::ParseUnsigned(out.permission, num) ||
-          num > std::numeric_limits<unsigned>::max()) {
-        error =
-            std::format("invalid value for --permission: {}", out.permission);
-        return false;
-      }
+    if (text::EqualsIgnoreCase(out.permission, "none")) {
+      out.permission_none = true;
+    } else if (!ParsePermission(out.permission).has_value()) {
+      error =
+          std::format("invalid value for --permission: {}", out.permission);
+      return false;
+    }
+  }
+  if (!out.ifeo_tag.empty()) {
+    ppl::ParsedIfeoTagSpec parsed_ifeo;
+    if (!ppl::ParseIfeoTagSpec(out.ifeo_tag, parsed_ifeo, error)) {
+      return false;
     }
   }
   return true;
@@ -236,130 +353,127 @@ bool ParseOptions(int argc, wchar_t** argv, Options& out, std::string& error) {
 
 std::string Usage() {
   return std::format(
-      "esptool - runtime linker and exerciser for espclient.dll\n"
+      "esptool - runtime linker, rule compiler, and exerciser for espclient.dll\n"
       "\n"
       "usage: esptool <command> [options] [arguments]\n"
       "\n"
       "commands:\n"
-      "  exports                    list the exports and their resolution "
-      "state\n"
-      "  status                     show the loaded library and the "
-      "protection state\n"
-      "  connect                    connect a client, create a queue, arm a "
-      "notification\n"
-      "  rules                      parse --rules and install the rule "
-      "batch\n"
-      "  monitor                    install --rules and wait for "
-      "notifications\n"
-      "  clients                    enumerate registered WESP clients\n"
+      "  exports                    list PE exports and resolution state\n"
+      "  status                     show library, protection, claims, and IFEO state\n"
+      "  connect                    connect a client, create a queue, arm notification\n"
+      "  rules                      parse --rules and install rule batch\n"
+      "  persist-rules              install --rules with persisted lifetime (3)\n"
+      "  enum-rules                 enumerate rule IDs (--guid to reattach)\n"
+      "  remove-rules               remove rules (--guid, --lifetime 1..4, --rule-id)\n"
+      "  enable-rule                enable rule(s) via UpdateType=4 (--guid --rule-id)\n"
+      "  disable-rule               disable rule(s) via UpdateType=5 (--guid --rule-id)\n"
+      "  delete-rule                delete rule(s) via UpdateType=3 (--guid --rule-id)\n"
+      "  monitor                    install --rules and pump notifications\n"
+      "  clients                    enumerate registered or --connected WESP clients\n"
+      "  queues                     enumerate WESP event queue IDs (--guid, --clear-queue)\n"
+      "  open-queue                 open an event queue by ID (--guid to reattach)\n"
+      "  capabilities               query EspGetEventCapabilities across 46 events\n"
+      "  match-pattern              evaluate EspStringMatchesPattern offline\n"
       "  unregister                 EspUnregisterClient (--guid or --all)\n"
-      "  enum-rules                 enumerate rule IDs for this client\n"
-      "  remove-rules               remove all rules for this client\n"
-      "  persist-rules              install --rules with lifetime FFI 3\n"
-      "  open-queue                 EspGetEventQueueId then EspOpenEventQueue\n"
-      "  trust                      print the connect-tier and open a session\n"
-      "  query                      count-0 client smoke, or --kind query\n"
-      "  refs <kind>                create an object reference and optional "
-      "query\n"
-      "  collections                create and exercise a collection\n"
-      "  context                    exercise the client context keys\n"
-      "  exercise                   sweep every export (--isolated for "
-      "child processes)\n"
-      "  call-one <name>            invoke one export with a classified "
-      "argument vector\n"
-      "  ppl status                 show the current process protection "
-      "state\n"
-      "  token status               show WESP://Permission on the current "
-      "token\n"
-      "  token set [full|restricted]  stamp WESP://Permission (requires "
-      "SYSTEM + SeTcbPrivilege)\n"
-      "  token clear                remove WESP://Permission (requires "
-      "SYSTEM + SeTcbPrivilege)\n"
-      "  provision                  stamp WESP://Permission and print trust "
-      "state (requires SYSTEM)\n"
-      "  service install            install a demand-start SYSTEM service\n"
-      "  service uninstall          stop and delete the service\n"
-      "  service run                run the service dispatcher\n"
-      "  service foreground         run the serve loop without the service "
-      "manager\n"
-      "  ipc ping                   send a ping request to the service\n"
-      "  ipc status                 ask the service for its protection "
-      "state\n"
-      "  ipc exports                ask the service for its export counts\n"
-      "  ipc exercise               ask the service to run the export "
-      "sweep\n"
-      "  ipc rules <path>           send and install a rule document over "
-      "the pipe\n"
+      "  trust                      inspect trust/IFEO state and verify client session\n"
+      "  query                      property query (--kind, --properties, --supported)\n"
+      "  refs <kind>                create object reference and optional query/context\n"
+      "  collections                create/enumerate/open collections (--guid to reattach)\n"
+      "  context                    exercise/enumerate client context keys (--guid)\n"
+      "  exercise                   sweep all 120 PE exports (--isolated per-process)\n"
+      "  call-one <name>            invoke one PE export with classified arguments\n"
+      "  ppl status                 show current process PS_PROTECTION state\n"
+      "  token status|set|clear     inspect/stamp/clear WESP://Permission (1|2)\n"
+      "  provision                  stamp WESP://Permission and verify SYSTEM state\n"
+      "  ifeo-tag <exe>:<1|2|clear> configure .9818+ IFEO WespPermissions debug tag\n"
+      "  service install|uninstall|run|foreground\n"
+      "                             manage or run the ProtectedService IPC host\n"
+      "  ipc <subcmd> [path]        execute ping|status|exports|connect|rules|\n"
+      "                             persist-rules|enum-rules|remove-rules|monitor|\n"
+      "                             clients|queues|open-queue|unregister|refs|query|\n"
+      "                             collections|context|capabilities|trust|exercise|\n"
+      "                             call-one|match-pattern over the named pipe\n"
       "\n"
       "options:\n"
-      "  --dll <path>      espclient.dll to load (default: search order)\n"
-      "  --rules <path>    XML rule document for the rules and monitor "
-      "commands\n"
-      "  --log <path>      append diagnostics to a UTF-8 log file\n"
-      "  --pipe <name>     named pipe for the ipc and service commands "
-      "(default esptool)\n"
-      "  --service <name>  Windows service name (default esptool)\n"
-      "  --level <level>   trace|debug|info|warn|error (default info)\n"
-      "  --target <value>  reserved target selector\n"
-      "  --duration <ms>   notification pump duration (default {})\n"
-      "  --max <count>     maximum notifications to pump (default {})\n"
-      "  --isolated        run the export sweep in one child process per "
-      "export\n"
-      "  --json            reserved for machine-readable output\n"
-      "  --permission <p>  full|restricted (default: full when PPL-AM, else "
-      "restricted)\n"
-      "  --no-provision    do not stamp WESP://Permission\n"
-      "  --no-auto-provision  disable automatic test-signing and "
-      "token-attribute detection\n"
-      "  --force-provision force stamping WESP://Permission even if "
-      "test-signing is active\n"
-      "  --force-hop       force spawning a child worker process\n"
-      "  --no-hop          execute in current process without child hopping\n"
-      "  --iocp            monitor via EspConnectEventQueueWithIocp flags "
-      "0\n"
-      "  --enforce-compat  patch espclient.dll EventModify::from_ffi in memory "
-      "so a deny rule installs for the driver-ready event types the unpatched "
-      "client refuses; a compat install is logged, not proven to deny\n"
-      "  --guid <id>       client or collection GUID\n"
-      "  --kind <name>     query/refs object kind\n"
-      "  --pid/--tid       process or thread id (self = current)\n"
-      "  --path <path>     file, registry, disk, pipe, or mailslot path\n"
-      "  --file-id <hex>   FILE_ID_128 for ById creates\n"
-      "  --volume <guid>   volume GUID for ById or volume refs\n"
-      "  --stream <name>   optional NTFS stream name\n"
-      "  --name <desktop>  desktop name for refs desktop\n"
-      "  --event-id <id>   event-object id for refs event\n"
-      "  --properties <id,id>  query property identifiers (count >= 1)\n"
-      "  --supported <id>  EspIs*PropertySupported probe\n"
-      "  --from-notify     refs event via one notify hop\n"
-      "  --duplicate       duplicate the created reference\n"
-      "  --context-set/--context-enum  event-object context keys\n"
-      "  --type <1|2|3>    collection create value type\n"
-      "  --lifetime <1|2|3>  EspEnumerateCollectionIds lifetime\n"
-      "  --enum-ids        enumerate collection identifiers\n"
-      "  --open            EspOpenCollection in the same session\n"
-      "  --all             unregister every enumerated client\n"
-      "  --worker          this process is the worker child (do not "
-      "relaunch)\n"
-      "  --verbose, -v     enable debug diagnostics\n"
-      "  --help, -h        show this text\n",
+      "  --dll <path>               espclient.dll path (default: search order)\n"
+      "  --rules <path>             XML rule document for rules/monitor/persist-rules\n"
+      "  --log <path>               append diagnostics to a UTF-8 log file\n"
+      "  --pipe <name>              named pipe for ipc and service (default esptool)\n"
+      "  --service <name>           Windows SCM service name (default esptool)\n"
+      "  --level <level>            trace|debug|info|warn|error (default info)\n"
+      "  --duration <ms>            notification pump/hold duration (default {})\n"
+      "  --max <count>              maximum notifications to pump (default {})\n"
+      "  --isolated                 run export sweep in one child process per export\n"
+      "  --json                     emit RFC 8259 structured JSON envelope to stdout\n"
+      "  --permission <p>           full|restricted|monitoring|1|2|none\n"
+      "  --mvi-guid [=<guid>]       use MVI ClientGuid (Data1 == 0x4D564900)\n"
+      "  --ifeo-tag <exe>:<1|2|clear> inspect/set/clear IFEO WespPermissions\n"
+      "  --no-provision             do not stamp WESP://Permission\n"
+      "  --no-auto-provision        disable automatic test-signing detection\n"
+      "  --force-provision          force stamping WESP://Permission\n"
+      "  --no-elevate               run in current process without elevation/worker hop\n"
+      "  --no-hop                   execute in current process without child hopping\n"
+      "  --force-hop                force spawning a child worker process\n"
+      "  --worker-stage <stage>     internal worker stage marker\n"
+      "  --clear-attribute          remove pre-existing WESP://Permission attribute\n"
+      "  --iocp                     pump via EspConnectEventQueueWithIocp\n"
+      "  --enforce-compat           deprecated no-op (native Action=5 BLOCK active)\n"
+      "  --add-or-replace           submit rules with UpdateType=2 (ADD_OR_REPLACE)\n"
+      "  --replace-all              pass ESP_RULE_UPDATE_FLAGS_REMOVE_ALL_EXISTING (0x1)\n"
+      "  --rule-id <guid>           target rule GUID(s) for remove/enable/disable\n"
+      "  --remove-rule <guid>       remove rule ID via UpdateType=3 (REMOVE)\n"
+      "  --enable-rule <guid>       enable rule ID via UpdateType=4 (ENABLE)\n"
+      "  --disable-rule <guid>      disable rule ID via UpdateType=5 (DISABLE)\n"
+      "  --state-callback <m[:r]>   queue state-change memory/recovery %% thresholds\n"
+      "  --clear-queue              clear queued events via EspClearEventQueue\n"
+      "  --client-name <name>       override client name (1..256 chars)\n"
+      "  --altitude <altitude>      override client decimal altitude\n"
+      "  --guid <guid>              client GUID (reattaches via ConnectExisting)\n"
+      "  --collection-id <guid>     explicit collection GUID for --open\n"
+      "  --kind <name>              query/refs object family\n"
+      "  --pid <pid|self>           target process ID\n"
+      "  --tid <tid|self>           target thread ID\n"
+      "  --path <path>              DOS or NT object path\n"
+      "  --file-id <hex32>          128-bit FILE_ID_128 for ById references\n"
+      "  --volume <guid>            volume GUID for ById or volume references\n"
+      "  --stream <name>            NTFS alternate data stream name\n"
+      "  --name <desktop>           desktop name for refs desktop\n"
+      "  --event-id <id>            event-object ID for refs event\n"
+      "  --event <id|name>          filter capabilities to a single event\n"
+      "  --properties <list>        comma-separated property IDs/names/context:<k>\n"
+      "  --supported <all|list>     probe EspIs*PropertySupported\n"
+      "  --pattern <glob>           WESP wildcard pattern for match-pattern\n"
+      "  --input <text>             input string for match-pattern\n"
+      "  --ignore-case              case-insensitive match-pattern evaluation\n"
+      "  --from-notify              execute query/refs from live notification\n"
+      "  --duplicate                duplicate created object reference\n"
+      "  --context-set/--context-enum exercise/enumerate context keys\n"
+      "  --type <1|2|3>             collection value type (1=int, 2=string, 3=binary)\n"
+      "  --collection-lifetime <1..3> collection lifetime (1=client, 2=boot, 3=persisted)\n"
+      "  --lifetime <1..4>          rule/queue/collection lifetime selector\n"
+      "  --enum-ids                 enumerate collection IDs\n"
+      "  --open                     open collection in session\n"
+      "  --connected                enumerate connected clients only\n"
+      "  --descriptor               query EspQueryClientDescriptor details\n"
+      "  --all                      unregister every disconnected client\n"
+      "  --all-client               target all lifetimes for client\n"
+      "  --fresh                    clean up leftover disconnected clients first\n"
+      "  --verbose, -v              enable debug diagnostics\n"
+      "  --help, -h                 show this usage text\n",
       kDefaultDurationMs, kDefaultMaxNotifications);
 }
 
 std::optional<unsigned> ParsePermission(std::string_view value) {
-  if (text::EqualsIgnoreCase(value, "full")) {
+  const std::string_view trimmed = text::Trim(value);
+  if (trimmed.empty()) {
+    return std::nullopt;
+  }
+  if (text::EqualsIgnoreCase(trimmed, "full") || trimmed == "2") {
     return ppl::kWespPermissionFull;
   }
-  if (text::EqualsIgnoreCase(value, "restricted")) {
+  if (text::EqualsIgnoreCase(trimmed, "restricted") ||
+      text::EqualsIgnoreCase(trimmed, "monitoring") || trimmed == "1") {
     return ppl::kWespPermissionRestricted;
-  }
-  if (text::EqualsIgnoreCase(value, "abcd")) {
-    return ppl::kWespPermissionAbcdDeny;
-  }
-  std::uint64_t parsed = 0;
-  if (text::ParseUnsigned(value, parsed) &&
-      parsed <= std::numeric_limits<unsigned>::max()) {
-    return static_cast<unsigned>(parsed);
   }
   return std::nullopt;
 }
@@ -382,14 +496,27 @@ unsigned ResolvePermission(const Options& options) {
 
 bool CommandNeedsWorker(const Options& options) {
   constexpr std::string_view kWorkerCommands[] = {
-      "connect",    "rules",        "monitor",       "query",
-      "refs",       "collections",  "context",       "exercise",
-      "call-one",   "provision",    "clients",       "unregister",
-      "enum-rules", "remove-rules", "persist-rules", "open-queue",
-      "trust",
+      "connect",       "rules",        "monitor",      "query",
+      "refs",          "collections",  "context",      "exercise",
+      "call-one",      "provision",    "clients",      "queues",
+      "capabilities",  "unregister",   "enum-rules",   "remove-rules",
+      "persist-rules", "open-queue",   "enable-rule",  "disable-rule",
+      "delete-rule",   "trust",
   };
   return std::ranges::find(kWorkerCommands, options.command) !=
          std::end(kWorkerCommands);
+}
+
+bool CommandConnectsClient(const Options& options) noexcept {
+  constexpr std::string_view kClientCommands[] = {
+      "connect",      "rules",         "monitor",      "query",
+      "refs",         "collections",   "context",      "exercise",
+      "call-one",     "queues",        "capabilities", "enum-rules",
+      "remove-rules", "persist-rules", "open-queue",   "enable-rule",
+      "disable-rule", "delete-rule",   "trust",
+  };
+  return std::ranges::find(kClientCommands, options.command) !=
+         std::end(kClientCommands);
 }
 
 bool EvaluateTrustPlan(const Options& options, const ProvisioningContext& ctx,
@@ -397,10 +524,17 @@ bool EvaluateTrustPlan(const Options& options, const ProvisioningContext& ctx,
   error.clear();
   plan = TrustPlan{};
 
+  const bool explicit_none =
+      options.permission_none ||
+      text::EqualsIgnoreCase(text::Trim(options.permission), "none");
+
   // 1. Determine effective no_provision
   if (options.no_provision) {
     plan.effective_no_provision = true;
     plan.reason = "explicit --no-provision";
+  } else if (explicit_none) {
+    plan.effective_no_provision = true;
+    plan.reason = "explicit --permission none";
   } else if (options.force_provision || !options.permission.empty()) {
     plan.effective_no_provision = false;
     plan.target_permission = ResolvePermission(options, &ctx);
@@ -410,8 +544,6 @@ bool EvaluateTrustPlan(const Options& options, const ProvisioningContext& ctx,
     plan.target_permission = ResolvePermission(options, &ctx);
     plan.reason = "auto-provision disabled via --no-auto-provision";
   } else {
-    // Default: automatic detection based on system code integrity and PPL
-    // status
     if (ctx.test_signing && !ctx.is_ppl && options.command != "provision") {
       plan.effective_no_provision = true;
       plan.auto_no_provision_applied = true;
@@ -427,40 +559,113 @@ bool EvaluateTrustPlan(const Options& options, const ProvisioningContext& ctx,
   // 2. Evaluate token state and whether stamping or cleanup is needed
   if (plan.effective_no_provision) {
     plan.stamp_needed = false;
-    // If the token currently has an inherited WESP://Permission attribute on a
-    // test-signed non-PPL system, Gate D will fail unless it is removed!
-    if (ctx.attribute_present && ctx.test_signing && !ctx.is_ppl) {
+    if (ctx.attribute_present && ctx.test_signing && !ctx.is_ppl &&
+        !options.no_elevate) {
       plan.clean_needed = true;
     }
   } else if (CommandNeedsWorker(options)) {
     const bool already_has_exact_perm =
         ctx.attribute_present &&
         (ctx.attribute_permission == plan.target_permission);
-    if (already_has_exact_perm) {
-      plan.stamp_needed = false;
-    } else {
-      plan.stamp_needed = true;
-    }
+    plan.stamp_needed = !already_has_exact_perm;
   }
 
-  // 3. Complete Precedence Table for Child Worker Requirement:
+  // 3. Precedence table for child worker hop
   if (options.worker) {
     plan.child_required = false;
   } else if (options.no_hop) {
     plan.child_required = false;
   } else if (options.force_hop) {
     plan.child_required = CommandNeedsWorker(options);
+  } else if (options.no_elevate) {
+    plan.child_required = false;
   } else if (!CommandNeedsWorker(options)) {
     plan.child_required = false;
-  } else if (plan.stamp_needed) {
-    plan.child_required = true;
-  } else if (plan.clean_needed) {
+  } else if (plan.stamp_needed || plan.clean_needed) {
     plan.child_required = true;
   } else {
     plan.child_required = false;
   }
 
   return true;
+}
+
+bool ValidateRetailMviGate(const Options& options,
+                           const ProvisioningContext& ctx,
+                           const TrustPlan& plan, std::string& error,
+                           const esp::Guid* xml_client_guid) {
+  error.clear();
+  if (ctx.test_signing || !CommandConnectsClient(options)) {
+    return true;
+  }
+
+  // Determine whether the effective ClientId has Data1 == 0x4D564900 across
+  // `--guid`, `--mvi-guid`, `<client guid="..."/>` in `--rules`, and default
+  // random client GUID generation.
+  bool effective_guid_is_mvi = false;
+  if (!options.guid.empty()) {
+    std::array<std::uint8_t, text::kGuidOctets> bytes{};
+    if (text::ParseGuid(options.guid, bytes)) {
+      const esp::Guid parsed = std::bit_cast<esp::Guid>(bytes);
+      effective_guid_is_mvi = (parsed.data1 == ppl::kMviClientGuidData1);
+    }
+  } else if (options.mvi_guid_requested || !options.mvi_guid.empty()) {
+    effective_guid_is_mvi = true;
+  } else if (xml_client_guid != nullptr) {
+    effective_guid_is_mvi =
+        (xml_client_guid->data1 == ppl::kMviClientGuidData1);
+  }
+
+  unsigned effective_perm = 0;
+  if (!options.permission.empty() && !options.permission_none) {
+    if (const auto p = ParsePermission(options.permission)) {
+      effective_perm = *p;
+    }
+  } else if (options.permission_none) {
+    effective_perm = 0;
+  } else if (plan.effective_no_provision) {
+    effective_perm = ctx.attribute_present ? ctx.attribute_permission : 0u;
+  } else {
+    effective_perm = plan.target_permission;
+  }
+
+  if (effective_guid_is_mvi && effective_perm != ppl::kWespPermissionFull) {
+    error =
+        "retail (!testsigning) WESP gate (wesp.sys ID=3012) requires "
+        "Permissions == 2 (full) when MVI ClientGuid (Data1 == 0x4D564900) "
+        "is used; pairing MVI ClientGuid with restricted/monitoring or "
+        "unattributed permission is rejected";
+    return false;
+  }
+  if (!effective_guid_is_mvi && effective_perm == ppl::kWespPermissionFull) {
+    error =
+        "retail (!testsigning) WESP gate (wesp.sys ID=3012) requires "
+        "--mvi-guid or <client guid=\"{4D564900-...}\"/> (ClientId.Data1 == "
+        "0x4D564900) whenever effective Permissions == 2 (full / AM-PPL)";
+    return false;
+  }
+  return true;
+}
+
+bool HasEffectiveTier0Capability(const Options& options,
+                                 const ProvisioningContext& ctx,
+                                 const TrustPlan& plan) noexcept {
+  if (!options.permission.empty()) {
+    if (options.permission_none ||
+        text::EqualsIgnoreCase(text::Trim(options.permission), "none")) {
+      return ctx.test_signing && (!ctx.attribute_present || plan.clean_needed);
+    }
+    const std::optional<unsigned> perm = ParsePermission(options.permission);
+    return perm.has_value() && *perm == ppl::kWespPermissionFull;
+  }
+  if (plan.effective_no_provision) {
+    if (ctx.test_signing && (!ctx.attribute_present || plan.clean_needed)) {
+      return true;
+    }
+    return ctx.attribute_present &&
+           ctx.attribute_permission == ppl::kWespPermissionFull;
+  }
+  return plan.target_permission == ppl::kWespPermissionFull;
 }
 
 }  // namespace esptool::cli

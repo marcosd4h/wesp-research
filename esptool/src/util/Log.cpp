@@ -2,11 +2,18 @@
 
 #include <share.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <ranges>
+#include <string>
 #include <string_view>
+#include <utility>
+
+#include "util/StrHelpers.h"
 
 namespace esptool {
 namespace {
@@ -43,6 +50,25 @@ void WritePieces(std::FILE* file, LogLevel level,
 
 }  // namespace
 
+bool ParseLevel(std::string_view text, LogLevel& out) noexcept {
+  constexpr std::array kLevels =
+      std::to_array<std::pair<std::string_view, LogLevel>>({
+          {"trace", LogLevel::Trace},
+          {"debug", LogLevel::Debug},
+          {"info", LogLevel::Info},
+          {"warn", LogLevel::Warn},
+          {"error", LogLevel::Error},
+      });
+  const auto found = std::ranges::find_if(kLevels, [&](const auto& entry) {
+    return text::EqualsIgnoreCase(text, entry.first);
+  });
+  if (found == kLevels.end()) {
+    return false;
+  }
+  out = found->second;
+  return true;
+}
+
 void Log::SetLevel(LogLevel level) noexcept {
   g_level.store(level, std::memory_order_relaxed);
 }
@@ -59,7 +85,14 @@ bool Log::WouldLog(LogLevel level) noexcept {
 bool Log::AttachFile(const std::string& utf8_path) {
   std::lock_guard<std::mutex> guard(g_mutex);
   g_file.reset();
-  std::FILE* file = _fsopen(utf8_path.c_str(), "ab", _SH_DENYNO);
+  if (utf8_path.empty() || utf8_path.find('\0') != std::string::npos) {
+    return false;
+  }
+  const std::wstring wide_path = text::ToUtf16(utf8_path);
+  if (wide_path.empty()) {
+    return false;
+  }
+  std::FILE* file = _wfsopen(wide_path.c_str(), L"ab", _SH_DENYNO);
   if (file == nullptr) {
     return false;
   }

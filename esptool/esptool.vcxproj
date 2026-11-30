@@ -18,13 +18,13 @@
     <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
-  <PropertyGroup Condition="'$(Configuration)'=='Debug'" Label="Configuration">
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
     <ConfigurationType>Application</ConfigurationType>
     <UseDebugLibraries>true</UseDebugLibraries>
     <PlatformToolset>v143</PlatformToolset>
     <CharacterSet>Unicode</CharacterSet>
   </PropertyGroup>
-  <PropertyGroup Condition="'$(Configuration)'=='Release'" Label="Configuration">
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
     <ConfigurationType>Application</ConfigurationType>
     <UseDebugLibraries>false</UseDebugLibraries>
     <PlatformToolset>v143</PlatformToolset>
@@ -33,10 +33,10 @@
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <PropertyGroup>
-    <!-- Unified build layout: binaries under build\bin\<Config>, intermediate
-         files under build\obj\<Project>\<Config>. -->
-    <OutDir>$(SolutionDir)build\bin\$(Configuration)\</OutDir>
-    <IntDir>$(SolutionDir)build\obj\$(ProjectName)\$(Configuration)\</IntDir>
+    <!-- Unified build layout anchored to $(ProjectDir) so standalone MSBuild and
+         esptool.sln builds emit to identical build\bin and build\obj directories. -->
+    <OutDir>$(ProjectDir)build\bin\$(Configuration)\</OutDir>
+    <IntDir>$(ProjectDir)build\obj\$(ProjectName)\$(Configuration)\</IntDir>
   </PropertyGroup>
   <PropertyGroup Label="UserMacros" />
   <ItemDefinitionGroup>
@@ -59,13 +59,13 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
     </Link>
   </ItemDefinitionGroup>
-  <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
       <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
     </ClCompile>
   </ItemDefinitionGroup>
-  <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
     <ClCompile>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <FunctionLevelLinking>true</FunctionLevelLinking>
@@ -82,11 +82,12 @@
     <ClCompile Include="src\cli\Commands.cpp" />
     <ClCompile Include="src\cli\Options.cpp" />
     <ClCompile Include="src\esp\EspApi.cpp" />
-    <ClCompile Include="src\esp\EspEnforceCompat.cpp" />
+    <ClCompile Include="src\esp\EspComparandEncode.cpp" />
     <ClCompile Include="src\esp\EspExercise.cpp" />
     <ClCompile Include="src\esp\EspFilterBuild.cpp" />
     <ClCompile Include="src\esp\EspNotifyFormat.cpp" />
     <ClCompile Include="src\esp\EspNtPath.cpp" />
+    <ClCompile Include="src\esp\EspPropertyDecode.cpp" />
     <ClCompile Include="src\esp\EspRefs.cpp" />
     <ClCompile Include="src\esp\EspRuleInstall.cpp" />
     <ClCompile Include="src\esp\EspSession.cpp" />
@@ -106,25 +107,29 @@
     <ClInclude Include="src\esp\EspApi.h" />
     <ClInclude Include="src\esp\EspCall.h" />
     <ClInclude Include="src\esp\EspCatalog.h" />
+    <ClInclude Include="src\esp\EspComparandEncode.h" />
     <ClInclude Include="src\esp\EspCore.h" />
-    <ClInclude Include="src\esp\EspEnforceCompat.h" />
+    <ClInclude Include="src\esp\EspEventConfigAbi.h" />
     <ClInclude Include="src\esp\EspEventIds.h" />
+    <ClInclude Include="src\esp\EspEventSchema.h" />
+    <ClInclude Include="src\esp\EspExercise.h" />
+    <ClInclude Include="src\esp\EspExports.inc" />
     <ClInclude Include="src\esp\EspFilterAbi.h" />
     <ClInclude Include="src\esp\EspFilterAttach.h" />
+    <ClInclude Include="src\esp\EspFilterSchema.h" />
     <ClInclude Include="src\esp\EspIoConfigAbi.h" />
     <ClInclude Include="src\esp\EspMemoryView.h" />
     <ClInclude Include="src\esp\EspNotifyAbi.h" />
     <ClInclude Include="src\esp\EspNotifyDecode.h" />
     <ClInclude Include="src\esp\EspNotifyFormat.h" />
     <ClInclude Include="src\esp\EspNtPath.h" />
+    <ClInclude Include="src\esp\EspPropertyDecode.h" />
     <ClInclude Include="src\esp\EspRefAbi.h" />
-    <ClInclude Include="src\esp\EspExercise.h" />
     <ClInclude Include="src\esp\EspRuleAbi.h" />
     <ClInclude Include="src\esp\EspSession.h" />
     <ClInclude Include="src\esp\EspStatus.h" />
     <ClInclude Include="src\esp\EspTypes.h" />
     <ClInclude Include="src\esp\PhntUser.h" />
-    <ClInclude Include="src\esp\EspExports.inc" />
     <ClInclude Include="src\ipc\PipeChannel.h" />
     <ClInclude Include="src\model\RuleDocument.h" />
     <ClInclude Include="src\model\RuleParser.h" />
@@ -132,10 +137,11 @@
     <ClInclude Include="src\ppl\Protection.h" />
     <ClInclude Include="src\ppl\TokenAttribute.h" />
     <ClInclude Include="src\process\SameImage.h" />
+    <ClInclude Include="src\util\JsonWriter.h" />
     <ClInclude Include="src\util\Log.h" />
+    <ClInclude Include="src\util\StrHelpers.h" />
     <ClInclude Include="src\util\UniqueHandle.h" />
     <ClInclude Include="src\util\UniqueWin.h" />
-    <ClInclude Include="src\util\StrHelpers.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

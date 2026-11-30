@@ -1,9 +1,10 @@
-// Token privilege and WESP://Permission stamp. PhntUser.h stays in this
-// .cpp. TokenAttribute.h is this-tool constants only, no PHNT.
+// Token privilege and WESP://Permission (`WESP_CLAIMS_V1`) stamp & struct walker.
+// PhntUser.h stays in this .cpp. TokenAttribute.h has no PHNT dependency.
 
 #include "ppl/TokenAttribute.h"
 
 #include <array>
+#include <cstdint>
 #include <cstring>
 #include <format>
 #include <ranges>
@@ -19,14 +20,14 @@
 namespace esptool::ppl {
 namespace {
 
-constexpr std::size_t kOctetStringBytes = 16;
-constexpr unsigned kOctetTagDword = 1;
-constexpr std::size_t kOctetTagBytes = 4;
-constexpr std::size_t kOctetPermissionOffset = 4;
 constexpr std::size_t kQueryBufferSlop = 64;
-static_assert(kOctetStringBytes == 16);
-static_assert(kOctetPermissionOffset == kOctetTagBytes);
-static_assert(kOctetTagDword == 1);
+constexpr NTSTATUS kStatusNotFound = static_cast<NTSTATUS>(0xC0000225L);
+
+static_assert(sizeof(TOKEN_SECURITY_ATTRIBUTES_INFORMATION) == 16);
+static_assert(sizeof(TOKEN_SECURITY_ATTRIBUTE_V1) == 40);
+static_assert(sizeof(TOKEN_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE) == 16);
+static_assert((TOKEN_SECURITY_ATTRIBUTE_NON_INHERITABLE |
+               TOKEN_SECURITY_ATTRIBUTE_SYSTEM) == kWespClaimFlagsDefault);
 
 // Handwritten GetProcAddress aliases. Do not decltype(&NtSetInformationToken)
 // (static import).
@@ -71,10 +72,9 @@ using text::Win32Message;
     std::array<wchar_t, std::size(kWespPermissionAttributeName)>& storage) {
   std::ranges::copy(kWespPermissionAttributeName, storage.begin());
   UNICODE_STRING name{};
-  // 17 wchar characters, not including the NUL. The driver keeps the claim
-  // only when (Length & 0xFFFE) == 0x22 and then compares those 0x22 bytes.
-  static_assert((std::size(kWespPermissionAttributeName) - 1) * sizeof(wchar_t) ==
-                0x22);
+  // 17 wchar characters, not including the NUL (0x22 bytes).
+  static_assert(
+      (std::size(kWespPermissionAttributeName) - 1) * sizeof(wchar_t) == 0x22);
   name.Length = static_cast<USHORT>((storage.size() - 1) * sizeof(wchar_t));
   name.MaximumLength = name.Length;
   name.Buffer = storage.data();
@@ -89,25 +89,21 @@ using text::Win32Message;
     return STATUS_ENTRYPOINT_NOT_FOUND;
   }
 
-  // 16-byte OCTET_STRING: little-endian tag dword 1, then the permission
-  // dword. The tag bytes stay a literal so the on-wire layout cannot depend
-  // on the host integer width of `unsigned`.
-  constexpr std::array<std::byte, kOctetTagBytes> kOctetTag{
-      std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}};
-  std::array<std::byte, kOctetStringBytes> payload{};
-  std::memcpy(payload.data(), kOctetTag.data(), kOctetTag.size());
-  std::memcpy(payload.data() + kOctetPermissionOffset, &permission,
-              sizeof(permission));
+  WespClaimsV1 claims{};
+  claims.version = kWespClaimsVersion1;
+  claims.permissions = permission;
+  claims.debug_attributes = 0;
+  claims.reserved = 0;
 
   TOKEN_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE value{};
-  value.Value = payload.data();
-  value.ValueLength = static_cast<ULONG>(payload.size());
+  value.Value = &claims;
+  value.ValueLength = static_cast<ULONG>(sizeof(claims));
 
   std::array<wchar_t, std::size(kWespPermissionAttributeName)> name_storage{};
   TOKEN_SECURITY_ATTRIBUTE_V1 attr{};
   attr.Name = MakeName(name_storage);
   attr.ValueType = TOKEN_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING;
-  attr.Flags = TOKEN_SECURITY_ATTRIBUTE_MANDATORY;
+  attr.Flags = kWespClaimFlagsDefault;
   attr.ValueCount = 1;
   attr.Values.OctetString = &value;
 
@@ -141,12 +137,15 @@ std::string TokenAttributeState::Describe() const {
     return std::format("absent (query {})", StatusHex(query_status));
   }
   if (permission == kWespPermissionFull) {
-    return std::format("present full ({})", permission);
+    return std::format("present full ({}, flags=0x{:02X}, debug={})",
+                       permission, flags, debug_attributes);
   }
   if (permission == kWespPermissionRestricted) {
-    return std::format("present restricted ({})", permission);
+    return std::format("present restricted ({}, flags=0x{:02X}, debug={})",
+                       permission, flags, debug_attributes);
   }
-  return std::format("present value={}", permission);
+  return std::format("present value={} (flags=0x{:02X}, debug={})", permission,
+                     flags, debug_attributes);
 }
 
 bool EnablePrivilege(std::wstring_view name, std::string& error) {
@@ -245,6 +244,12 @@ bool IsSystemAccount() {
 
 bool SetWespPermission(unsigned permission, std::string& error) {
   error.clear();
+  if (!IsValidWespPermissionValue(permission)) {
+    error = std::format(
+        "invalid {} value {} (only 1=restricted or 2=full is valid)",
+        kWespPermissionClaim, permission);
+    return false;
+  }
   std::string privilege_error;
   const bool have_tcb = EnablePrivilege(SE_TCB_NAME, privilege_error);
 
@@ -254,8 +259,6 @@ bool SetWespPermission(unsigned permission, std::string& error) {
     return false;
   }
 
-  // EnablePrivilege is best-effort. ADD first; REPLACE only if ADD fails.
-  // A TCB failure is appended to the NtSet error, not returned alone.
   NTSTATUS status = ApplyOperation(token.get(), permission,
                                    TOKEN_SECURITY_ATTRIBUTE_OPERATION_ADD);
   if (!NT_SUCCESS(status)) {
@@ -293,8 +296,6 @@ bool DeleteWespPermission(std::string& error) {
     error = Win32Message("OpenProcessToken failed", GetLastError());
     return false;
   }
-  // DELETE still writes the 16-byte payload. The permission dword is
-  // kWespPermissionFull; this is not a "delete only if Full" check.
   const NTSTATUS status =
       ApplyOperation(token.get(), kWespPermissionFull,
                      TOKEN_SECURITY_ATTRIBUTE_OPERATION_DELETE);
@@ -345,6 +346,9 @@ bool QueryWespPermission(TokenAttributeState& out, std::string& error) {
   out.query_status = status;
   if (needed == 0) {
     out.queried = true;
+    if (status == kStatusNotFound || NT_SUCCESS(status)) {
+      return true;
+    }
     error = std::format("NtQueryInformationToken size probe failed {}",
                         StatusHex(status));
     return false;
@@ -357,59 +361,142 @@ bool QueryWespPermission(TokenAttributeState& out, std::string& error) {
                  static_cast<ULONG>(buffer.size()), &got);
   out.query_status = status;
   out.queried = true;
+  if (status == kStatusNotFound) {
+    return true;
+  }
   if (!NT_SUCCESS(status)) {
     error = std::format("NtQueryInformationToken failed {}", StatusHex(status));
     return false;
   }
 
-  return DecodeWespPermissionBlob(
-      std::as_bytes(std::span(buffer.data(), static_cast<std::size_t>(got))),
-      out);
+  if (!DecodeWespPermissionBlob(
+          std::as_bytes(std::span(buffer.data(), static_cast<std::size_t>(got))),
+          out)) {
+    error = "malformed TOKEN_SECURITY_ATTRIBUTES_INFORMATION blob";
+    return false;
+  }
+  return true;
 }
 
 bool DecodeWespPermissionBlob(std::span<const std::byte> data,
                               TokenAttributeState& out) {
   out.present = false;
   out.permission = 0;
+  out.version = 0;
+  out.debug_attributes = 0;
+  out.reserved = 0;
+  out.flags = 0;
+
   if (data.empty()) {
+    out.queried = true;
+    return true;
+  }
+  if (data.size() < sizeof(TOKEN_SECURITY_ATTRIBUTES_INFORMATION)) {
+    return false;
+  }
+
+  const auto base_addr = reinterpret_cast<std::uintptr_t>(data.data());
+  const std::size_t total_bytes = data.size();
+  const auto range_within_blob = [&](const void* ptr,
+                                     std::size_t byte_len) noexcept -> bool {
+    if (ptr == nullptr) {
+      return byte_len == 0;
+    }
+    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+    if (addr < base_addr) {
+      return false;
+    }
+    const std::size_t offset = static_cast<std::size_t>(addr - base_addr);
+    return offset <= total_bytes && byte_len <= (total_bytes - offset);
+  };
+
+  TOKEN_SECURITY_ATTRIBUTES_INFORMATION header{};
+  std::memcpy(&header, data.data(), sizeof(header));
+  if (header.Version != TOKEN_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1) {
+    return false;
+  }
+  out.queried = true;
+  if (header.AttributeCount == 0) {
+    return true;
+  }
+  if (header.AttributeV1 == nullptr ||
+      header.AttributeCount >
+          (total_bytes / sizeof(TOKEN_SECURITY_ATTRIBUTE_V1))) {
+    return false;
+  }
+  const std::size_t attr_array_bytes =
+      static_cast<std::size_t>(header.AttributeCount) *
+      sizeof(TOKEN_SECURITY_ATTRIBUTE_V1);
+  if (!range_within_blob(header.AttributeV1, attr_array_bytes)) {
+    return false;
+  }
+
+  constexpr int kClaimNameChars =
+      static_cast<int>(std::size(kWespPermissionAttributeName) - 1);
+  const auto* attr_base =
+      reinterpret_cast<const std::byte*>(header.AttributeV1);
+
+  for (ULONG i = 0; i < header.AttributeCount; ++i) {
+    TOKEN_SECURITY_ATTRIBUTE_V1 attr{};
+    std::memcpy(&attr, attr_base + i * sizeof(TOKEN_SECURITY_ATTRIBUTE_V1),
+                sizeof(attr));
+
+    if ((attr.Name.Length % sizeof(wchar_t)) != 0) {
+      return false;
+    }
+    if (attr.Name.Length == 0) {
+      continue;
+    }
+    if (attr.Name.Buffer == nullptr ||
+        !range_within_blob(attr.Name.Buffer, attr.Name.Length) ||
+        (reinterpret_cast<std::uintptr_t>(attr.Name.Buffer) %
+         alignof(wchar_t)) != 0) {
+      return false;
+    }
+
+    const int name_chars =
+        static_cast<int>(attr.Name.Length / sizeof(wchar_t));
+    if (CompareStringOrdinal(attr.Name.Buffer, name_chars,
+                             kWespPermissionAttributeName, kClaimNameChars,
+                             TRUE) != CSTR_EQUAL) {
+      continue;
+    }
+
+    if (attr.ValueType != TOKEN_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING ||
+        attr.ValueCount < 1 || attr.Values.OctetString == nullptr ||
+        attr.ValueCount >
+            (total_bytes / sizeof(TOKEN_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE))) {
+      return false;
+    }
+    const std::size_t octets_bytes =
+        static_cast<std::size_t>(attr.ValueCount) *
+        sizeof(TOKEN_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE);
+    if (!range_within_blob(attr.Values.OctetString, octets_bytes)) {
+      return false;
+    }
+
+    TOKEN_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE octet{};
+    std::memcpy(&octet, attr.Values.OctetString, sizeof(octet));
+    if (octet.ValueLength != sizeof(WespClaimsV1) || octet.Value == nullptr ||
+        !range_within_blob(octet.Value, sizeof(WespClaimsV1))) {
+      return false;
+    }
+
+    WespClaimsV1 claims{};
+    std::memcpy(&claims, octet.Value, sizeof(claims));
+    if (claims.version != kWespClaimsVersion1) {
+      return false;
+    }
+
+    out.present = true;
+    out.flags = attr.Flags;
+    out.version = claims.version;
+    out.permission = claims.permissions;
+    out.debug_attributes = claims.debug_attributes;
+    out.reserved = claims.reserved;
     return true;
   }
 
-  const std::size_t name_bytes =
-      wcslen(kWespPermissionAttributeName) * sizeof(wchar_t);
-  if (data.size() < name_bytes) {
-    return true;
-  }
-  std::size_t name_offset = 0;
-  bool name_found = false;
-  for (std::size_t offset = 0; offset + name_bytes <= data.size(); ++offset) {
-    if (std::memcmp(data.data() + offset, kWespPermissionAttributeName,
-                    name_bytes) == 0) {
-      name_found = true;
-      name_offset = offset;
-      break;
-    }
-  }
-  if (!name_found) {
-    return true;
-  }
-  out.present = true;
-
-  // Inclusive last window: offset + 16 <= size. Walk starts at the claim
-  // name. `offset < size - 16` drops a payload that begins at size-16
-  // (live got=216, OCTET at 200).
-  for (std::size_t offset = name_offset;
-       offset + kOctetStringBytes <= data.size(); ++offset) {
-    unsigned tag = 0;
-    unsigned permission = 0;
-    std::memcpy(&tag, data.data() + offset, sizeof(tag));
-    std::memcpy(&permission, data.data() + offset + kOctetPermissionOffset,
-                sizeof(permission));
-    if (tag == kOctetTagDword) {
-      out.permission = permission;
-      return true;
-    }
-  }
   return true;
 }
 

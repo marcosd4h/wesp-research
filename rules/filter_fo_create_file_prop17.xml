@@ -2,10 +2,12 @@
 <esptool>
   <client name="esptool-fo-17" altitude="410000"/>
   <rules>
-    <rule name="fo-17" event="FoCreate" eventType="2000"
+    <rule name="fo-17" event="FoOpen" eventType="2001"
           lifetime="transient" action="1">
-      <filter type="5" comparand="3" property="17"
-              value="*esptool_prop17.txt"/>
+      <filter type="5" comparisonType="5" listOp="contains" comparand="1"
+              property="17" value="esptool_prop17_ads"/>
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_prop17.txt"/>
     </rule>
   </rules>
 </esptool>

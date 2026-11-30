@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-cmp-ecp" altitude="412250"/>
+  <rules>
+    <rule name="focreate-ecp-absent" event="FoCreate" eventType="2000"
+          lifetime="transient" action="1">
+      <filter type="0" field="EcpList" comparisonType="8"
+              listOp="does_not_contain"
+              ecpGuid="{e3b8d9a1-4c2f-4a11-9b00-112233445566}"/>
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_ecp_target.txt"/>
+    </rule>
+  </rules>
+</esptool>

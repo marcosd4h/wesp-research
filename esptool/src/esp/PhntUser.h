@@ -76,7 +76,13 @@ typedef struct _TOKEN_SECURITY_ATTRIBUTES_AND_OPERATION_INFORMATION {
     *PTOKEN_SECURITY_ATTRIBUTES_AND_OPERATION_INFORMATION;
 
 #define TOKEN_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING 0x10
+#define TOKEN_SECURITY_ATTRIBUTE_NON_INHERITABLE 0x0001
+#define TOKEN_SECURITY_ATTRIBUTE_VALUE_CASE_SENSITIVE 0x0002
+#define TOKEN_SECURITY_ATTRIBUTE_USE_FOR_DENY_ONLY 0x0004
+#define TOKEN_SECURITY_ATTRIBUTE_DISABLED_BY_DEFAULT 0x0008
+#define TOKEN_SECURITY_ATTRIBUTE_DISABLED 0x0010
 #define TOKEN_SECURITY_ATTRIBUTE_MANDATORY 0x0020
+#define TOKEN_SECURITY_ATTRIBUTE_SYSTEM 0x0040
 
 // Process protection structures (NtQueryInformationProcess)
 typedef enum _PS_PROTECTED_TYPE {
@@ -99,14 +105,13 @@ typedef enum _PS_PROTECTED_SIGNER {
   PsProtectedSignerMax = 9
 } PS_PROTECTED_SIGNER;
 
-#define PS_PROTECTED_SIGNER_MASK 0xFF
+#define PS_PROTECTED_SIGNER_MASK 0x0F
 #define PS_PROTECTED_AUDIT_MASK 0x08
 #define PS_PROTECTED_TYPE_MASK 0x07
 
-#define PsProtectedValue(PsSigner, PsAudit, PsType) \
-  ((((PsSigner) & PS_PROTECTED_SIGNER_MASK) << 4) |  \
-   (((PsAudit) & PS_PROTECTED_AUDIT_MASK) << 3) |   \
-   (((PsType) & PS_PROTECTED_TYPE_MASK)))
+#define PsProtectedValue(PsProtectedSigner, PsAudit, PsProtectedType)          \
+  ((((PsProtectedSigner) & 0x0F) << 4) | (((PsAudit) & 0x01) << 3) |           \
+   ((PsProtectedType) & 0x07))
 
 typedef struct _PS_PROTECTION {
   union {

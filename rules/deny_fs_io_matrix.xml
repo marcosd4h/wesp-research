@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-deny-fs-io" altitude="820350"/>
+  <rules>
+    <rule name="deny-fs-section" event="FsCreateFileSection" eventType="3000"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool-deny\fs_io_target.txt"/>
+    </rule>
+    <rule name="deny-fs-queryinfo" event="FsQueryFileInformation" eventType="3001"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool-deny\fs_io_target.txt"/>
+    </rule>
+    <rule name="deny-fs-setinfo" event="FsSetFileInformation" eventType="3002"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool-deny\fs_io_target.txt"/>
+    </rule>
+    <rule name="deny-fs-security" event="FsSetFileSecurity" eventType="3003"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool-deny\fs_io_target.txt"/>
+    </rule>
+    <rule name="deny-fs-querydir" event="FsQueryDirectoryInformation" eventType="3004"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool-deny\fs_dir_target"/>
+    </rule>
+    <rule name="deny-fs-fsctl" event="FsFsctl" eventType="3005"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool-deny\fs_io_target.txt"/>
+    </rule>
+    <rule name="deny-fs-setea" event="FsSetEa" eventType="3006"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool-deny\fs_io_target.txt"/>
+    </rule>
+    <rule name="deny-fs-lock" event="FsLockFile" eventType="3008"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool-deny\fs_io_target.txt"/>
+    </rule>
+  </rules>
+</esptool>

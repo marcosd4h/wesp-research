@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-cmp-sd" altitude="412350"/>
+  <rules>
+    <rule name="file-sd-owner-admins" event="FoOpen" eventType="2001"
+          lifetime="transient" action="1">
+      <filter type="5" comparisonType="18" property="12"
+              sdOwner="S-1-5-32-544"/>
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_sd_target.txt"/>
+    </rule>
+  </rules>
+</esptool>

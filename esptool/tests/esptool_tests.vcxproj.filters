@@ -1,14 +1,305 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
-    <Filter Include="Source Files">
+    <Filter Include="Test Suites">
       <UniqueIdentifier>{4FC737F1-C7A5-4376-A066-2A32D752A2FF}</UniqueIdentifier>
       <Extensions>cpp;c;cc;cxx</Extensions>
+    </Filter>
+    <Filter Include="Core Sources">
+      <UniqueIdentifier>{22B2C3D4-0001-4000-9000-000000000001}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Header Files">
+      <UniqueIdentifier>{93995380-89BD-4b04-88EB-625FBE52EBFB}</UniqueIdentifier>
+      <Extensions>h;hpp;hxx;inc</Extensions>
     </Filter>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="main.cpp">
-      <Filter>Source Files</Filter>
+      <Filter>Test Suites</Filter>
     </ClCompile>
+    <ClCompile Include="CatalogTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="CommandsDispatchTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="ComparandEncodeTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="EspApiCatalogTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="EspExerciseHostTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="EspNtPathTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="EspSessionFailClosedTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="EspStatusTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="EventConfigSchemaTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="EventIdsCoverageTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="FilterAbiCoverageTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="FilterAttachTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="IoEventConfigAbiTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="LogTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="MemoryViewTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="NativeBlockAndModifyAbiTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="NotifyDecodeTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="NotifyFormatTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="OptionsTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="PipeEncodeTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="PropertyDecodeTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="ProtectedServiceConcurrencyTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="ProtectedServiceFailClosedTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="ProtectionStateTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="RefAbiTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="RuleAbiTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="RuleParserTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="SameImageTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="StrHelpersTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="TokenBlobTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="UniqueCloserTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="UniqueWinScmTest.cpp">
+      <Filter>Test Suites</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\cli\Commands.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\cli\Options.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\esp\EspApi.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\esp\EspComparandEncode.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\esp\EspExercise.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\esp\EspFilterBuild.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\esp\EspNotifyFormat.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\esp\EspNtPath.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\esp\EspPropertyDecode.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\esp\EspRefs.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\esp\EspRuleInstall.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\esp\EspSession.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\esp\EspStatus.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\ipc\PipeChannel.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\model\RuleParser.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\ppl\ProtectedService.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\ppl\Protection.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\ppl\TokenAttribute.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\process\SameImage.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\util\Log.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\util\StrHelpers.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="TestSupport.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\cli\Commands.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\cli\Options.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspApi.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspCall.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspCatalog.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspComparandEncode.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspCore.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspEventConfigAbi.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspEventIds.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspEventSchema.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspExercise.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspExports.inc">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspFilterAbi.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspFilterAttach.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspFilterSchema.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspIoConfigAbi.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspMemoryView.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspNotifyAbi.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspNotifyDecode.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspNotifyFormat.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspNtPath.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspPropertyDecode.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspRefAbi.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspRuleAbi.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspSession.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspStatus.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspTypes.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\PhntUser.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\ipc\PipeChannel.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\model\RuleDocument.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\model\RuleParser.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\ppl\ProtectedService.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\ppl\Protection.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\ppl\TokenAttribute.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\process\SameImage.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\util\JsonWriter.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\util\Log.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\util\StrHelpers.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\util\UniqueHandle.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\util\UniqueWin.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
   </ItemGroup>
 </Project>

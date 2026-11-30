@@ -1,414 +1,162 @@
-esptool guest smoke suite
+Esptool Automated Guest Smoke Suite Reference
 
-Portable live checks for every `esptool` command and option, plus the
-gap recipes used to prove or refute WESP event delivery. The suite runs
-on a Windows guest that already has `wesp.sys` loaded and
-`espclient.dll` in the default search path.
+Automated Windows PowerShell 5.1+ end-to-end verification suite for `esptool.exe`. The harness executes against a live Windows 11 guest with `wesp.sys` attached and `C:\Windows\System32\espclient.dll` loaded, verifying all `59` CLI and `ipc` commands, `82` CLI option forms, `120` PE exports, `46` active `ESP_EVENT_TYPE` events, `33` native unpatched `Action = 5` (`BLOCK`) events, `4` `ESP_EVENT_MODIFY` types, `17` filter constructors, `21` object-reference and view exports, and `151` declarative XML rule documents indexed in [rules.manifest.json](rules.manifest.json).
 
-# Layout
+# Suite Layout
 
-- `Run-EsptoolSmoke.ps1` is the guest entry point. It defines
-  `New-PendingTrigger` and `Invoke-SerializeRules` before any dotted
-  script so `-DenyOnly` (which skips gap cases) still has those helpers.
-- `Start-EsptoolSmokeDetached.ps1` starts the suite from this folder via
-  WMI `Win32_Process` Create. `Read-EsptoolSmokeStatus.ps1` reads
-  `summary.tsv` in the same folder.
-- `Invoke-EsptoolGapCases.ps1` is dotted in after the baseline monitors
-  on a full run.
-- `Trigger-Pending.ps1` produces KTM, volume, registry rename/load,
-  named-pipe, and mailslot events. Mode `pipemail` compiles both IPC
-  creates in one process.
-- `Trigger-ThreadHandle.ps1` produces thread-start and handle-duplicate
-  events.
-- `Trigger-CreateNew.ps1` opens a path with `CreateFileW` `CREATE_NEW`
-  for FoCreate equals filters.
-- Rule XML is `tools/esptool/rules` (118 documents). Leaf names follow
-  `tools/esptool/rules/README.md`. On the guest the pusher places those
-  leaves in `rules\` next to these scripts.
-- `esptool.exe` is the Release binary placed next to these scripts by
-  the host pusher (or passed with `-Exe`).
-- `results\` is created on the first run. Each case writes an `.out`
-  file plus `EXIT=`. `summary.tsv`, `summary.json`, and `coverage.json`
-  list verdicts and the command/option map.
+| File | Role and Key Parameters |
+|---|---|
+| `Run-EsptoolSmoke.ps1` | Primary guest runner (`#Requires -RunAsAdministrator`). Accepts `-Exe <path>`, `-Dll <path>` (default `C:\Windows\System32\espclient.dll`), `-RulesDir <path>`, `-OutDir <path>` (default `smoke\results`), `-SkipIsolated`, `-SkipHeavy`, and `-DenyOnly`. Defines `Add-Case`, `New-UniqueRules`, `Add-UniqueEqualsFilter`, `Split-CommandLineArgs`, `Invoke-AdminEsp`, `Invoke-SystemEsp`, `Invoke-MonitorTrigger`, `New-PendingTrigger`, `Invoke-SerializeRules`, and `Invoke-SmokeFinalCleanup` before dot-sourcing sub-suites. |
+| `Invoke-EsptoolDenyMatrix.ps1` | Dot-sourced enforcement and event-modification suite (`Invoke-HeldDeny` and `Invoke-DenyCoverageSuite`). Verifies native unpatched `Action = 5` (`BLOCK`, `EventModify.Type = 0`) across all `33` block-capable events, `Action = 5` with `+1120` notification queue, `Action = 6` (`ALLOW`) overriding lower-priority `BLOCK`, fail-closed `8000` `BLOCK` refusal (`deny_registry_object.xml`), `Action = 4` (`SUPPRESS_NOTIFY`) installation (`deny_registry_create.xml`), and all `4` `ESP_EVENT_MODIFY` types (`1..4`). |
+| `Invoke-EsptoolGapCases.ps1` | Dot-sourced kernel event and query suite. Exercises `enforce_fo_create_empty_rewrite.xml` serialization (`EspUpdateRules == 0x00000000`), bound `FoOpen` and `FoCreate` property queries, KTM commit and rollback (`3010`, `3011`) with `EspQueryKtmTransactionProperties`, registry operations (`7001`, `7003`, `7004`, `7005`, `7008`, `7012`, `7014`), filtered `PipeCreate` and `MailslotCreate` (`5000`, `6000`) with `EspQueryPipeProperties` and `EspQueryMailslotProperties`, `<not>` and unmatched NT-path negative controls, VHDX volume mount and dismount (`4000`, `4001`), and `9000` `BootLoadDriver` (`lifetime="persisted-early-boot"`). |
+| `Invoke-EsptoolXmlCoverage.ps1` | Dot-sourced corpus runner pumping the remaining combinator (`<and>`, `<or>`, `<xor>`, `<not>`, 3-child N-ary trees, multi-slot `<filter>` siblings), action (`1..9`, two-rule `NOTIFY_ON_COMPLETION`, parent-only `subrule="true"`), comparand (`1..18`, numeric transforms `1..9`, loopback SMB `ECP_LIST`, `NETWORK_IP`, and `NETWORK_PORT`), context-write (`op 1..5`), and multi-event telemetry rules, followed by `Invoke-DenyCoverageSuite`. |
+| `Start-EsptoolSmokeDetached.ps1` | Detached WMI `Win32_Process.Create` launcher (`-OutName`, `-DenyOnly`, `-SkipIsolated`, `-SkipHeavy`) invoking `WindowsPowerShell\v1.0\powershell.exe` on `Run-EsptoolSmoke.ps1` and redirecting console output to `<OutDir>\smoke_run.log`. |
+| `Read-EsptoolSmokeStatus.ps1` | Non-intrusive progress reader (`-OutName`) reporting active `Run-EsptoolSmoke.ps1` instances (`smoke_alive`), `rules.manifest.json` count (`manifest_count=151`), `summary.tsv` pass and fail totals, failing rows, and the tail of `smoke_run.log`. |
+| `rules.manifest.json` | Deterministic SHA-256 inventory (`"count": 151`) recording `file`, `sha256`, `event_types`, `ctors`, `comparands`, `actions`, `tier` (`tier0` or `tier1`), and `negative_control` across every XML document in `rules/`. |
+| `Trigger-CreateNew.ps1` | Calls Win32 `CreateFileW` (`CREATE_NEW`) with `-Path` and `-DesiredAccess`, queries post-create `GrantedAccess` via `NtQueryObject(ObjectBasicInformation)`, and prints `create=<code> exists=<bool> granted=0x<hex>` plus `operation=OK` or `operation=DENIED 0x<hresult>`. |
+| `Trigger-OpenExisting.ps1` | Calls Win32 `CreateFileW` (`OPEN_EXISTING`) with `-Path` and `-DesiredAccess` without pre-probing via `Test-Path`, preserving `FoOpen` (`2001`) `Block.Reason = 3` (`NOT_FOUND`, `0x80070002` or `0x80070490`) semantics. |
+| `Trigger-Spawn.ps1` | Calls Win32 `CreateProcessW` (`CREATE_NO_WINDOW`) on a unique `cmd.exe` copy (`-Path`, `-Arguments`) and emits `operation=OK pid=<id>` or `operation=DENIED 0x<hresult>`. |
+| `Trigger-IpcObjects.ps1` | Creates `\\.\pipe\<ObjectName>` and `\\.\mailslot\<ObjectName>` (`5000`, `6000`). When `-HoldSeconds` is greater than `0`, prints `ipc-object holding` and keeps both handles open for live `esptool refs pipe` and `esptool refs mailslot` probes before `finally` disposal. |
+| `Trigger-Pending.ps1` | Unified P/Invoke stimulus driver (`EspPendingNative`, `-Mode`, `-WorkDir`, `-ObjectName`, `-FilePath`, `-WriteOffset`, `-WriteAscii`, `-EaName`, `-EaValue`) generating KTM (`ktm`, `ktmrollback`, `ktmreg`), filesystem (`foread`, `fowrite`, `setea`, `fsop`), volume (`volfsctl`, `volmount`, `voldismount`), registry (`regreplace`, `regrestore`, `regload`, `regrename`, `regsetsec`, `regsave`, `regop`), and IPC (`pipe`, `mailslot`, `pipemail`) kernel operations. |
+| `Trigger-FileLock.ps1` | Locks and unlocks a 1-byte range on `%TEMP%\esptool-smoke-lock.bin` to fire `FsLock` (`3008`) and `FsUnlock` (`3009`). |
+| `Trigger-Section.ps1` | Maps and disposes a `MemoryMappedFile` section over the target file to fire `FsCreateSection` (`3000`). |
+| `Trigger-ThreadHandle.ps1` | Starts and joins a managed thread (`1`, `2`, `3`), duplicates a self-process handle (`8001`), and opens plus duplicates a scratch desktop (`-DesktopName`, `-SkipDesktop`, `reqAccess = 0x0103`), reporting `create_granted=0x<hex>` and `dup_granted=0x<hex>` via `NtQueryObject`. |
 
-# Guest prerequisites
+# Guest Prerequisites
 
-- Elevated administrator PowerShell. Scheduled tasks launch
-  `NT AUTHORITY\SYSTEM`.
-- `esptool.exe` (Release `/WX` build).
-- `C:\Windows\System32\espclient.dll` unless `-Dll` overrides it.
-- `wesp` minifilter present (`fltmc filters`).
-- Test signing or an Antimalware Protected Light process. A present
-  `WESP://Permission` claim without AM-PPL is rejected by
-  `EspRegisterClient` with `0x80070057`. The default connect path
-  therefore uses `--no-provision`.
+- Windows 11 Insider Preview (Build `10.0.29712.1013`, test-signing enabled) or Windows 11 25H2/26H2 (`26200.9818` or `26300.9818` and later) configured for WESP client registration (see [../README.md](../README.md)).
+- Elevated Administrator Windows PowerShell `5.1` or PowerShell `7` session (`#Requires -RunAsAdministrator`). `SYSTEM` worker invocations register transient scheduled tasks running as `NT AUTHORITY\SYSTEM`.
+- `wesp` minifilter loaded and attached (`fltmc.exe filters` listing `wesp` at altitude `329500`).
+- `C:\Windows\System32\espclient.dll` present in the system directory (or supplied explicitly with `-Dll`).
+- Release `esptool.exe` (`esptool\build\bin\Release\esptool.exe`) and the `151` XML rule documents in `rules\` matching [rules.manifest.json](rules.manifest.json).
 
-# How to copy
+On a test-signed Windows 11 Insider Preview guest without Antimalware Protected Process Light (`AM-PPL`) signing on `esptool.exe`, stamping `WESP://Permission` without `AM-PPL` is accepted by `wesp.sys` only while `CODEINTEGRITY_OPTION_TESTSIGN` is active; unattributed registration (`--no-provision`) also connects at Tier 0 under test-signing. The harness exercises both `--no-provision` and explicit token-provisioning paths across `admin` and `SYSTEM` contexts.
 
-The guest folder is self-contained after a push: every `smoke/*.ps1`,
-`README.md`, `rules.manifest.json`, the XML leaves from
-`tools/esptool/rules`, and the Release `esptool.exe`.
-It does not include `work/` probe scripts or other workspace paths.
+# Execution
 
-The host helper `work/push_esptool_smoke.ps1` enumerates those leaves
-as per-file WinRM pairs (no directory `Copy-Item`). XML is read from
-`tools/esptool/rules`, not from a second tree under `smoke/`. Default
-dest is `C:\tools\esptool-smoke-live`.
+## Foreground Execution from Repository Root
 
-# How to run
+Run the fast native `Action = 5` (`BLOCK`) and `ESP_EVENT_MODIFY` (`1..4`) gate (`-DenyOnly`):
 
 ```powershell
-cd C:\tools\esptool-smoke-live
-powershell -NoProfile -ExecutionPolicy Bypass -File .\Start-EsptoolSmokeDetached.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\Read-EsptoolSmokeStatus.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File smoke\Run-EsptoolSmoke.ps1 `
+    -Exe esptool\build\bin\Release\esptool.exe `
+    -RulesDir rules `
+    -OutDir smoke\results_deny `
+    -DenyOnly
 ```
 
-Foreground equivalent:
+Run the full end-to-end verification suite (including `exercise --isolated` and VHDX volume mount and dismount cases):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\Run-EsptoolSmoke.ps1 -Exe .\esptool.exe -RulesDir .\rules -OutDir .\results
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File smoke\Run-EsptoolSmoke.ps1 `
+    -Exe esptool\build\bin\Release\esptool.exe `
+    -RulesDir rules `
+    -OutDir smoke\results
 ```
 
-Optional switches:
+## Detached Execution and Status Inspection
 
-- `-Exe <path>`, `-Dll <path>`, and `-RulesDir <path>` override defaults.
-- `-OutDir <path>` changes the result directory.
-- `-SkipIsolated` skips `exercise --isolated` (one child per export).
-- `-SkipHeavy` skips diskpart VHD volume mount and dismount.
+When running over remote management sessions, launch the detached runner from `smoke\` and poll status separately:
 
-The process exit code is `1` when any case is `FAIL`, otherwise `0`.
-
-# What is covered
-
-Commands: `exports`, `status`, `connect`, `rules`, `monitor`, `clients`,
-`unregister`, `enum-rules`, `remove-rules`, `persist-rules`,
-`open-queue`, `trust`, `query`, `refs`, `collections`, `context`, `exercise`,
-`call-one`, `ppl status`,
-`token status`, `token set`, `token clear`, `provision`,
-`service install`, `service uninstall`,
-`service run`, `service foreground`, `ipc ping`,
-`ipc status`, `ipc exports`, `ipc exercise`, `ipc rules`.
-
-Options: `--help`, `-h`, `--dll`, `--dll=value`, `--rules`, `--log`,
-`--pipe`, `--service`, `--level` (TRACE, DEBUG, warn, error,
-info, unknown), `--target`, `--duration`, `--duration=ms`, `--max`,
-`--max=count`, `--isolated`, `--json`, `--permission` (restricted and
-full), `--no-provision`, `--worker`, `--verbose`, `-v`, `--iocp`,
-`--enforce-compat`,
-`--guid`, `--guid=value`, `--kind`, `--pid`, `--tid`, `--path`,
-`--file-id`, `--volume`, `--stream`, `--name`, `--event-id`,
-`--properties`, `--supported`, `--from-notify`, `--duplicate`,
-`--context-enum`, `--type`, `--lifetime`, `--enum-ids`, `--open`, `--`,
-and the non-prefix `--helpfulness` reject. Missing values for the new
-string and count flags are exit `2`. `collections --type xyz` and
-`collections --lifetime xyz` are exit `2`.
-
-Monitor and `rules` cases rewrite a unique client name and altitude
-(starting at `710000`) through `New-UniqueRules`. That helper rewrites
-only the `<client>` `name=` and `altitude=` attributes. Static
-`[regex]::Replace(..., 1)` is a `RegexOptions` value, not a replace
-count, and would also rewrite `<collection name=` and `<rule name=`.
-
-`fixture_process_create_process_bad_eventtype.xml` and
-`fixture_collection_open_missing_guid.xml` are expected to exit `1`.
-`enforce_fo_create_empty_rewrite.xml` is a serialize-proof case: PASS
-when CreateRule is `S_OK` and UpdateRules is `0x80070057`.
-`connect --no-provision` after `unregister --all` is expected to exit
-`0`.
-
-Every want-`0` `Invoke-MonitorTrigger` call must pass `-ExpectEvent`
-and/or `-ExpectName`. A want-`0` call with neither binder is FAIL
-(`unbound-want0`). `ExpectEvent` matches `event=<id>` followed by
-whitespace or end of line, so `event=1000` does not match
-`event=10000`. ProcessCreate pumps copy `cmd.exe` to
-`esptool-sm-trig-<8hex>.exe` under `-OutDir` and require that leaf
-in a `name=` field. Filters that hard-code `$nt:...cmd.exe` or
-`*cmd.exe` are rewritten to that unique path.
-
-`monitor` still exits `1` on zero notifications. `coverage.json`
-`events` maps only those sparse ids that still have a remaining
-want-`0` or want-`1` case. Current ids: thread `2`/`3`, process
-`1000`, FoCreate/FoOpen `2000`/`2001`, directory `3004`, KTM
-`3010`/`3011`, volume mount/dismount `4000`/`4001` (omitted when
-`-SkipHeavy`), pipe `5000`, mailslot `6000`, registry `7000`-`7005` /
-`7008`-`7010` / `7012`-`7014`, object-handle `8001`, and boot `9000`
-(UpdateRules reject). `event_id_coverage` FAILs if a mapped id has no
-case.
-
-Also pumped: FoCreate/FoOpen with a unique probe leaf, FoCreate
-file-object equals (`REPLACE_FO_EQUALS`) and its idle negative,
-RegCreateKey plus `query kind=registry`, filtered pipe and mailslot,
-process NT-path equals and negative, `--iocp`, AND/XOR/implicit-AND
-ProcessCreate filters, named/integer/binary collections, and the
-process/event/token/client `<query>` documents. Unfiltered FoOpen
-(`monitor_fo_open` without a name binder) is not in the suite.
-SYSTEM hops without `--worker` cover `connect`, `provision`, `query`,
-`refs`, `collections`, `context`, `rules`, idle `monitor`, `clients`,
-`trust`, `enum-rules`, and `open-queue`. Admin hop denial is checked
-for every `CommandNeedsWorker` command.
-
-`refs` covers process (including `--properties` / `--supported` /
-`--duplicate` / `--context-enum`), file ByPath, registry
-`HKLM\Software`, thread, desktop `Default`, process-token, thread-token
-(`token` plus `--tid` and empty `--pid`), stream ByPath, missing kind
-(exit `1`), `--from-notify` without `--rules` (exit `1`), and
-`--from-notify` on `monitor_process_create_query_process.xml` and
-`monitor_fo_create_query_fileobject.xml`. `query --kind` covers process,
-token, stream, event (prints that `EspQueryEventProperties` is absent),
-event without `--supported` (exit `1`), ktm, client, client without
-`--properties` or `--supported` (exit `1`), and registry-key-object.
-`collections` covers no-flag string smoke, `--type 1`, `--type 3`, and
-`--type 2 --enum-ids --lifetime 1 --open` in one session.
-
-Monitor pumps include process `<query>` documents (`process`, `event`,
-`token`, `client`, `process-token`),
-`filter_process_create_and_process.xml`,
-`filter_process_create_xor_process.xml`, implicit AND,
-`monitor_create_trio_named.xml`, `monitor_process_create_type0.xml`,
-and the named / integer / binary collection ProcessCreate documents.
-
-`unregister` covers missing `--guid` (exit `2`), a non-GUID value
-(exit `2`), and a well-formed zero GUID (`--guid` and `--guid=value`).
-`persist-rules` and `clients` are a lifecycle: `unregister --all`,
-then `persist-rules` stdout matching `persist-rules [1-9][0-9]*`,
-then `clients` matching `registered-clients [1-9][0-9]*`, then
-`unregister --all`, then `clients` matching `registered-clients 0`.
-`exports` requires `resolved N of M` with N and M at least 1.
-`connect --no-provision` requires `ok EspConnectClient 0x00000000`.
-Missing or empty stdout on an `-ExpectText` case is FAIL.
-`trust --permission abcd` is expected to exit `1`.
-
-`service install` is checked with `--no-provision`, without it
-(ImagePath omits the flag), as a duplicate (exit `1`), and as
-`--service=value`. SCM `sc.exe start` is proven by `ipc ping` on the
-default `esptool` pipe. `service foreground` listens on the
-`--service` name; `--pipe` is ignored by `RunForeground`.
-
-# Gap scoring
-
-A path is treated as working only when `EspCreateRule` and
-`EspUpdateRules` return `S_OK` and the monitor prints at least one
-typed `event=` line. Armed-and-silent is FAIL (`want` `0`, `monitor`
-exit `1`).
-
-- Named FoOpen / FoCreate: want `0`, `event=2001` or `event=2000`,
-  and `name=` containing the unique probe leaf.
-- KTM, volume mount/dismount, registry rename / set-security / load,
-  filtered pipe and mailslot: want `0` plus the matching `ExpectEvent`.
-- Rewrite: serialize-proof PASS (`create=S_OK`,
-  `update=0x80070057`).
-- `filter_process_create_process_ntpath_neg.xml` is a negative
-  control (want `1`).
-- `monitor_boot_load_driver.xml` is an UpdateRules reject (want `1`).
-
-`Add-Case` accepts only `0`, `1`, `2`, and `nz`. Any other `want`
-string is FAIL.
-
-# Enforcing deny coverage
-
-`cli_help_enforce_compat` requires `--help` to name `--enforce-compat`.
-
-Native FoCreate (`2000`) deny is held under `monitor` and scored by
-target absence (`deny_file_create_file_absent`).
-
-`deny_process_create.xml`, `deny_fo_open_fileobject_deny.xml`, and
-`deny_registry_object.xml` are first installed without `--enforce-compat`.
-A refuse row PASSes only when the worker exits `1` and
-`sys_deny_*.out` contains a named diagnostic (`needs the espclient.dll
-enforce-compat patch`, `the enforce-compat patch is unavailable`,
-`enforcing action is unavailable`, or `has no event modify kind`).
-`the rule document is empty` is FAIL. XML comments must not contain
-`--`; XmlLite then never sees the `<esptool>` root.
-
-`Invoke-HeldCompatDeny` then holds `--worker rules --enforce-compat
---duration` as SYSTEM, polls the redirected holder log for the exact
-patch lines (`enforce-compat: rule` plus `installed via in-memory
-client patch`, or `the enforce-compat patch is unavailable` /
-`needs the espclient.dll enforce-compat patch`), and only then runs a
-trigger. A patched holder scores:
-
-- ProcessCreate `1000`: `Trigger-Spawn.ps1` must print
-  `operation=DENIED 0x80004005`; a second unique image must print
-  `operation=OK`.
-- FoOpen `2001`: `Trigger-OpenExisting.ps1` must print
-  `operation=DENIED 0x80070490` against an existing target file; a
-  second existing file must print `operation=OK`.
-
-A guest whose `espclient.dll` fails the SHA-256 patch gate records
-`*_compat_logged` from the refused marker and does not add live-deny
-rows. `deny_registry_create.xml` stays `action="suppress"` and is
-install-only. There is no passing `7000` deny case.
-
-`Run-EsptoolSmoke.ps1 -DenyOnly` runs host facts, `--help` /
-`cli_help_enforce_compat`, and `Invoke-EsptoolXmlCoverage.ps1`, then
-writes the summary. It skips CLI parse, SYSTEM hops, gap cases,
-exercise, service/IPC, and the full-suite coverage-map rows.
-
-# Deny retest on 10.0.29667 (2026-09-14)
-
-WINVM_102 (`WIN25H2-IDA`) earlier `results-102-deny` was **53 PASS /
-1 FAIL / 54 total**. The FAIL was `monitor_pipe_mailslot`
-(`received=0` / `event-miss`). `-DenyOnly` skipped
-`Invoke-EsptoolGapCases.ps1`, which was then the only definition of
-`New-PendingTrigger`, so XmlCoverage trigger lines were empty.
-
-The runner now owns `New-PendingTrigger` and `Invoke-SerializeRules`.
-`pipe_mailslot` uses one-process `pipemail`, `DurationMs 16000`, and
-`ExpectEventAny '5000,6000'`. That case PASSed on the later full run
-(`received=3 events=5000,6000`).
-
-Deny rows from that DenyOnly pass (unchanged contract):
-
-- `cli_help_enforce_compat` PASS
-- `deny_file_create_file_absent` PASS
-- `deny_deny_process_create_refused`,
-  `deny_deny_fo_open_fileobject_deny_refused`,
-  `deny_deny_registry_object_refused` PASS with the named fail-closed
-  diagnostic
-- `deny_registry_create_suppress_installs` PASS (`EspCreateRule` /
-  `EspUpdateRules` `S_OK` for `deny-reg-create-unsupported`)
-- `deny_process_create_compat_compat_logged` and
-  `deny_fo_open_compat_compat_logged` PASS `refused` (`espclient.dll`
-  SHA-256 does not match the verified build). No `*_denied` /
-  `*_negative` rows.
-
-# WINVM_120 full suite (2026-09-14, incomplete)
-
-The detached full run on HVHOST120 (`results-fresh`) last reported
-**98 PASS / 160 FAIL / 258 rows** with `smoke_alive=1`, still inside
-`Invoke-EsptoolXmlCoverage.ps1` monitors (`monitor_fo_cleanup`
-event-miss). `cli_help_enforce_compat` PASS. Deny rows were not
-written before Management WinRM dropped.
-
-Proxmox QEMU VMID 120 stayed `running` on snapshot
-`lab_kd_wesp_live_ready_29641`. `192.168.200.120` then returned
-destination-host-unreachable (Proxmox `192.168.68.90`) from the task
-host and from WINVM_100. Guest-agent NIC query is unavailable
-(`No QEMU guest agent configured`). Collect deny rows after Management
-WinRM returns; do not treat the 258-row TSV as a finished suite.
-
-# Live results on 10.0.29641
-
-WINVM_120 (HVHOST120) after detached leftover VHD cleanup and
-`unregister --all`: **220 PASS / 35 FAIL / 255 total**. Full TSV:
-`work/esptool_vm120_signed_smoke/summary.tsv`.
-
-What works: ABI stdout (`exports`, `connect --no-provision`,
-`persist-rules` / `clients` lifecycle), FoCreate equals and its
-negative, `RegCreateKey` plus registry query, thread / KTM / volume /
-pipe / mailslot `ExpectEvent` pumps, `exercise`, IPC, and
-`event_id_coverage`.
-
-What this build does not provide:
-
-- ProcessCreate and most registry notifies leave `name=-` (or a
-  PsExec wrapper path). `ExpectName` unique-leaf checks FAIL while
-  `event=` still arrives.
-- `<and>` / implicit AND ProcessCreate still fail UpdateRules
-  (`E_INVALIDARG`).
-- `fltmc unload wesp` returns `0x801f0010`; client reset is
-  `unregister --all`, not a filter unload.
-
-# Live results on 10.0.29667
-
-WINVM_102 (hostname `WIN25H2-IDA`, testsigning Yes, `wesp` at
-altitude 329500) ran the self-contained folder
-`C:\tools\esptool-smoke-live` (16 suite scripts plus `esptool.exe`
-752128 bytes, `rules` `have=116 want=116`, no `work/` leaves) on
-2026-09-14: **321 PASS / 0 FAIL / 321 total**. `smoke_alive` returned
-to 0. `xml_leaf_coverage` (`leaves=131`) and `event_id_coverage`
-(`ids=26`) passed. `monitor_pipe_mailslot` recorded
-`events=5000,6000`. `sys_exercise` and `sys_exercise_isolated` exited
-0. Artifact: `C:\tools\esptool-smoke-live\results\summary.json`
-(62529 bytes).
-
-An earlier bound run on the same guest after every rule XML leaf was
-copied (`have=115 want=115`) was **317 PASS / 0 FAIL / 317 total** at
-`C:\tools\esptool-smoke\results-102\summary.json`.
-
-Two defects were found and fixed while binding that run:
-
-- **`summary.json` serialized to `null`.** `Run-EsptoolSmoke.ps1` built the
-  summary with `cases = @($script:Cases)`. On PowerShell 7.6.x the array
-  subexpression throws `ArgumentException: Argument types do not match` for a
-  `System.Collections.Generic.List[object]`, which terminates the statement and
-  leaves the summary unassigned, so `ConvertTo-Json` wrote the literal `null`.
-  The summary now materializes the list with `.ToArray()` and fails loudly if
-  the serialized document comes back empty or `null`.
-- **`--worker monitor` did not hold for a non-queue rule.** `PumpNotifications`
-  returned immediately when no event queue existed, so a monitor run over an
-  `action="deny"` document disconnected straight away and the transient rule was
-  removed before a trigger could reach it. Measured on build 10.0.29667: the
-  monitor returned in under a second and the target create succeeded, while the
-  same document installed with `--worker rules --duration` denied it. The pump
-  now honors the hold duration when there is no queue, and the enforcing deny is
-  verified live under the monitor path (`create=1168`, file absent).
-
-`Invoke-MonitorTrigger` launches the monitor and the trigger with
-`-NoPsExec` (scheduled tasks). Bind inserts apply only to empty rules
-(`<query>` siblings are allowed; `<filter type="0"/>` is not rewritten).
-
-Measured binders on this guest:
-
-- Empty ProcessCreate monitors insert a type-10 `$nt:` unique image
-  (`bind-inserted received=1 events=1000`). ProcessCreate `name=` stays
-  `-`.
-- `RegCreateKey` (`7000`) accepts type-8
-  `\REGISTRY\MACHINE\SOFTWARE\<leaf>`. Notify `name=` decodes. QueryKey
-  `7009`, EnumKey `7013`, DeleteKey `7002`, and QueryValue `7010` reject
-  that type-8 leaf (`EspCreateRule 0x80070057`). Those documents stay
-  empty-filter plus `ExpectEvent`.
-- Multi-rule empty documents insert one typed leaf per bind kind.
-  `monitor_create_trio_named.xml` produced `received=3
-events=1000,2000,7000`.
-- `<and>` and implicit sibling AND still return `E_INVALIDARG` (want
-  `1`). `<xor>` ProcessCreate installs.
-- `EspUpdateRules` on `enforce_fo_create_empty_cancel.xml` returns
-  `S_OK`. Rewrite serialize still returns `update=0x80070057`.
-- `RegReplaceKey`, `RegRestoreKey`, `FsSetEa`, OR-contains registry,
-  and type-9 `value=1` delete install and produce zero matching
-  notifies (want `1`).
-
-# Expected non-zero exits
-
-These are contract outcomes, not tool defects:
-
-- Admin hop commands (`connect`, `query`, `provision`, `clients`,
-  `unregister`, `enum-rules`, `remove-rules`, `persist-rules`,
-  `open-queue`, `trust`, ...) exit `1` because `HopToWorker` requires
-  SYSTEM plus `SeTcbPrivilege`.
-- Admin `token set`, `token clear`, and any non-`status` token
-  subcommand exit `1` because the TCB gate runs before subcommand parse.
-  `token not-a-sub` and `token set not-a-perm` exit `2` only as SYSTEM.
-- Each `esptool.exe` invocation is a new process. `token set` in one
-  scheduled task does not leave a claim for `token clear` in the next.
-- `connect --permission restricted|full` exits `1` when the claim is
-  present and the process is not AM-PPL (`EspRegisterClient 0x80070057`).
-- `token clear` in a fresh SYSTEM process exits `1` (`0xC0000225`)
-  because the claim is per-process.
-- `provision --no-provision` in a fresh process exits `1` when the
-  claim is absent.
-- Idle `monitor` exits `1` when zero notifications arrive.
-- `service run` outside the service control manager exits `1`.
-- `CreateService` ImagePath is `esptool.exe service run --log ...` and
-  does not append `--service <name>`. After `sc.exe start`, the pipe
-  name is the default `esptool`, not the SCM service name, so
-  `ipc ping --pipe esptool` succeeds (exit `0`).
-- Repeated runs leave `EspRegisterClient` identities at altitude
-  `385000` plus 10. After the 8-step retry window is full, `connect
---no-provision` and every `rules` install that must connect exit `1`.
-  Unload `wesp` or reboot the guest before treating that as a tool
-  defect.
-
-# SYSTEM launch
-
-SYSTEM cases use a scheduled task whose wrapper is:
-
-```
-esptool.exe <args> > out 2>&1
-echo EXIT=%ERRORLEVEL% >> out
+```powershell
+Set-Location smoke
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Start-EsptoolSmokeDetached.ps1 -OutName results
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Read-EsptoolSmokeStatus.ps1 -OutName results
 ```
 
-The space before `>>` is required. A wrapper that writes
-`echo EXIT=%ERRORLEVEL%>>out` can concatenate the exit marker onto the
-previous line and break `Wait-Out`.
+For standalone guest staging outside the repository layout, copy `smoke\*.ps1`, `smoke\rules.manifest.json`, `smoke\README.md`, `esptool\build\bin\Release\esptool.exe` (placed at `smoke\esptool.exe` or `..\bin\esptool.exe`), and `rules\*.xml` (placed at `smoke\rules\*.xml` or `..\rules\*.xml`).
+
+## Runner Switches and Exit Codes
+
+- `-Exe <path>`: Overrides automatic binary discovery (`smoke\esptool.exe`, `..\esptool.exe`, `..\esptool\build\bin\Release\esptool.exe`, `C:\tools\esptool.exe`).
+- `-Dll <path>`: Overrides `C:\Windows\System32\espclient.dll`.
+- `-RulesDir <path>`: Overrides automatic XML directory discovery (`smoke\rules`, `..\rules`, `C:\tools\esptool-rules`).
+- `-OutDir <path>`: Overrides the output directory (`smoke\results`).
+- `-SkipIsolated`: Skips `exercise --isolated` (`120` child-process `call-one` invocations) and removes `--isolated` from the `option_coverage` gate.
+- `-SkipHeavy`: Skips `diskpart.exe` VHDX volume mount and dismount cases (`4000`, `4001`, and the `7` volume XML leaves listed in `$heavyLeaves`).
+- `-DenyOnly`: Runs `xml_rules_present`, `cli_help`, `Invoke-DenyCoverageSuite`, `Invoke-SmokeFinalCleanup`, `deny_event_coverage`, and `event_modify_coverage` without running the remaining CLI, reference, gap, corpus, `exercise`, or `service`/`ipc` sections.
+
+`Run-EsptoolSmoke.ps1` exits `0` when `FAIL == 0`, exits `1` when one or more rows record `FAIL`, and exits `2` if `-Exe`, `-Dll`, `-RulesDir`, or a required sub-suite script is missing.
+
+## Output Artifacts
+
+Each run writes structured artifacts under `-OutDir`:
+
+- `summary.tsv`: Tab-separated ledger (`case`, `want`, `got`, `verdict`, `group`, `note`) streamed incrementally by `Add-Case`.
+- `summary.json`: UTF-8 JSON report containing `exe`, `dll`, `rules_dir`, `out_dir`, `case_count`, `pass`, `fail`, and `cases` (materialized via `$script:Cases.ToArray()` so PowerShell `7` `List[object]` serialization never collapses to `null`).
+- `coverage.json`: Pass-gated coverage map (`deny_events` and `modify_types` under `-DenyOnly`; `commands`, `options`, `ctors`, `ref_exports`, and `events` on full runs).
+- `rewritten-rules\`: Per-case rewritten XML rule files with isolated client names, altitudes, and scratch target paths.
+- Per-case logs: `admin_*.out`, `sys_*.out`, `mon_*.out`, `mon_*.log`, `neg_*.out`, `trig_*.out`, `hold_*.out`, `hold_*.log`, `deny_*.out`, and `ctrl_*.out`.
+
+# Verified Results on Windows 11 Insider Preview (Build 10.0.29712.1013)
+
+Live verification on Windows 11 Insider Preview (Build `10.0.29712.1013`, x64, test-signing enabled, `wesp.sys` attached at altitude `329500`, `espclient.dll` `10.0.29712.1013`) alongside offline and guest `esptool_tests.exe` (`200 / 200` test cases, `10,741 / 10,741` assertions, `0` failures) produced zero failures across every suite mode.
+
+## Enforcement and Modification Gate (`-DenyOnly`: `109 / 109 PASS`)
+
+| Metric or Coverage Gate | Verified Count | Scope Verified |
+|---|---|---|
+| Total `-DenyOnly` cases | `109 / 109 PASS` (`FAIL = 0`) | `xml_rules_present` (`have=151 want=151`), `cli_help`, `Invoke-DenyCoverageSuite`, `deny_event_coverage`, and `event_modify_coverage`. |
+| `deny_event_coverage` | `33 / 33 PASS` | All `33` block-capable `ESP_EVENT_TYPE` IDs (`32` runtime `0x02` events plus `9000` `BootLoadDriver`) using native unpatched `Action = 5` (`BLOCK`, `EventModify.Type = 0`, without `--enforce-compat`). |
+| `event_modify_coverage` | `4 / 4 PASS` | All `4` `ESP_EVENT_MODIFY` types (`1` on `8000`, `2` on `8001`, `3` on `2000`, and `4` on `3007`). |
+
+Specific enforcement and modification behaviors proven in `-DenyOnly` and full runs:
+
+- **Active Pre-Operation Denial Across Enforceable Runtime Events**: `Invoke-HeldDeny` holds `--worker rules --duration 20000 --no-provision` as `SYSTEM` until `hold_<Title>.log` emits `rules: holding session` or `rules: rules installed, pumping`, runs the blocked target stimulus (`DENY_DONE`), asserts `operation=DENIED` matching `$ExpectedDeniedHresult`, and then runs a non-matching control stimulus (`CTRL_DONE`) asserting `operation=OK`. Active denial plus negative-control `operation=OK` is verified across `1000` (`ProcessCreate`, `deny_process_create.xml` and `enforce_process_create_process_deny.xml`), `2000` (`FoCreate`, `deny_file_create.xml` plus `deny_file_create_file_absent` and `enforce_fo_create_fileobject_deny.xml`), `2001` (`FoOpen` with `Block.Reason = 3` `NOT_FOUND` returning `0x80070002` or `0x80070490`, `deny_fo_open_fileobject_deny.xml`), `2002` and `2003` (`FoRead` and `FoWrite`, `deny_fo_io_matrix.xml`), `3000..3006` and `3008` (`deny_fs_io_matrix.xml`), `4002` (`VolumeFsctl` `0x80070005` denial and control `operation=OK`, `deny_ipc_vol_regcreate_accept.xml`), and `7002..7014` (`13` registry handle operations, `deny_reg_handle_matrix.xml`).
+- **Remaining `0x02` Block Events and Early-Boot `9000` Rule Installation**: `deny_ipc_vol_regcreate_accept.xml` (`4000`, `4002`, `5000`, `6000`, `7000`, `7001`) and `deny_boot_load_driver_9000.xml` (`9000` `BootLoadDriver`, `lifetime="persisted-early-boot"`) verify `EspCreateRule == 0x00000000` and `EspUpdateRules == 0x00000000`, with immediate `unregister --all` cleanup inside `finally`.
+- **`Action = 5` (`BLOCK`) Queue Telemetry and `Action = 6` (`ALLOW`) Precedence**: `action_block_with_notify_queue.xml` proves simultaneous pre-operation file-create denial (`0x80070005`) and asynchronous `+1120` `Block.AsyncEventQueue` delivery (`event=2000`). `action_allow_with_notify_queue.xml` proves higher-priority `Action = 6` (`ALLOW` with `+1112` `Allow.AsyncEventQueue`) overriding a lower-priority `Action = 5` (`BLOCK`) rule (`action_allow_file_created`).
+- **Fail-Closed `8000` `BLOCK` Refusal and `7000` Suppress**: `deny_registry_object.xml` (`eventType="8000" action="deny"`) exits `1` fail-closed with `BLOCK (5) is unavailable for event type 8000` because `ObCreateHandle` (`caps_mask = 0x19`) exposes `Modify` (`0x10`) rather than `Block` (`0x02`). `deny_registry_create.xml` (`Action = 4` `SUPPRESS_NOTIFY`) installs with `EspUpdateRules == 0x00000000`.
+- **All `4` `ESP_EVENT_MODIFY` Types**:
+  - `ESP_EVENT_MODIFY_OB_CREATE_HANDLE` (`1`, `8000`, `modify_ob_create_handle_strip_access.xml`): Clears `DESKTOP_SWITCHDESKTOP` (`0x0100`) on `CreateDesktopW(0x0103)`, verified via `NtQueryObject` (`create_granted=0x00000003`).
+  - `ESP_EVENT_MODIFY_OB_DUPLICATE_HANDLE` (`2`, `8001`, `modify_ob_duplicate_handle_strip_access.xml`): Preserves initial `CreateDesktopW` access (`create_granted=0x00000103`) while stripping `0x0100` on `DuplicateHandle` (`dup_granted=0x00000003`).
+  - `ESP_EVENT_MODIFY_FO_CREATE` (`3`, `2000`, `enforce_fo_create_empty_rewrite.xml`): Compiles and installs with `EspCreateRule == 0x00000000` and `EspUpdateRules == 0x00000000`, setting `FILE_READ_ATTRIBUTES` (`0x0080`) and clearing `FILE_WRITE_DATA` (`0x0002`) on a scoped scratch-file `CreateFileW(DesiredAccess = 0x3)` (`granted=0x00100081`).
+  - `ESP_EVENT_MODIFY_FS_QUERY_OPEN_FILE` (`4`, `3007`, `modify_fs_query_open_veto_binding.xml`): Installs `shouldVetoBinding="true"` (`ShouldVetoBinding = 1`) and delivers `event=3007` when `NtQueryInformationByName` (`FileStatInformation = 68`) executes against the scoped target file.
+
+## Full End-to-End Suite (`514 / 514 PASS`)
+
+| Coverage Gate | Verified Count | Scope Verified |
+|---|---|---|
+| Total full-suite cases | `514 / 514 PASS` (`FAIL = 0`) | Complete run without `-SkipHeavy` or `-SkipIsolated`, exiting `0` with `0` leaked guest resources. |
+| `command_coverage` | `59 / 59 PASS` | All `34` direct CLI commands (`exports`, `status`, `connect`, `rules`, `monitor`, `query`, `refs`, `collections`, `context`, `clients`, `queues`, `capabilities`, `match-pattern`, `ifeo-tag`, `unregister`, `enum-rules`, `remove-rules`, `enable-rule`, `disable-rule`, `delete-rule`, `persist-rules`, `open-queue`, `trust`, `exercise`, `call-one`, `ppl status`, `token status`, `token set`, `token clear`, `provision`, `service install`, `service uninstall`, `service run`, `service foreground`) plus all `25` `ipc` subcommands (`ipc ping` through `ipc match-pattern`). |
+| `option_coverage` | `82 / 82 PASS` | All `72` `Options.cpp` flags plus `10` `--flag=value` and `--helpfulness` non-prefix forms (`0` `cli_help` masking), including functional checks for `--no-auto-provision`, `--force-provision`, `--force-hop`, `--no-hop`, `--no-elevate`, `--clear-attribute`, `--worker-stage`, `--state-callback`, `--mvi-guid`, `--ifeo-tag`, `--replace-all`, `--fresh`, `--raw-exit`, `--connected`, `--descriptor`, `--clear-queue`, `--context-set`, `--collection-id`, `--collection-lifetime`, `--all-client`, `--client-name`, `--altitude`, `rules` `--add-or-replace`/`--remove-rule`/`--enable-rule`/`--disable-rule`, and deprecated no-ops `--enforce-compat` and `--bypass-eventtype`. |
+| `ctor_coverage` | `17 / 17 PASS` | Generic `EspCreateFilter` (`0`, FFI `3`) plus all `16` typed object-family filter constructors (`1..16`), alongside `ContextKey` (`0x80000000`, `context:1` set, enumerate, and query). |
+| `ref_export_coverage` | `21 / 21 PASS` | All `21` object-reference and view PE exports mapped strictly to dedicated live `refs` and `monitor` cases (`0` `sys_exercise` fallbacks): `EspCreateProcessReference`, `EspCreateProcessTokenReference`, `EspCreateThreadReference`, `EspCreateThreadTokenReference`, `EspCreateDesktopReference`, `EspCreateVolumeReference` (`mountvol.exe C:\ /L` volume GUID), `EspCreateDiskReference` (`C:` volume path plus `\\.\PhysicalDrive0` and `\\.\PhysicalDrive99` fail-closed `wesp.sys ID=2118` hint), `EspCreatePipeReference` and `EspCreateMailslotReference` (`Trigger-IpcObjects.ps1 -HoldSeconds 8`), `EspCreateRegistryKeyReference`, `EspCreateFileReferenceByPath`, `EspCreateFileStreamReferenceByPath`, `EspCreateFileReferenceById` (`fsutil.exe file queryfileid` 128-bit `FILE_ID_128` reversed from big-endian display order to little-endian memory order), `EspCreateFileStreamReferenceById` (`:esptool_ads` alternate data stream), `EspCreateEventObjectReference`, `EspCreateEventObjectReferenceById` (`--from-notify` plus unknown `--event-id 999999999` fail-closed `exit 1`), `EspDuplicateEventObjectReference`, `EspCloseEventObjectReference`, `EspGetEventObjectFromReference`, `EspGetEventObjectId`, and `EspGetEventObjectType`. |
+| `event_id_coverage` | `46 / 46 PASS` | All `46` active sparse `ESP_EVENT_TYPE` IDs (`1..3`, `1000..1002`, `2000..2004`, `3000..3011`, `4000..4002` with `4000` `VolumeMount` keeping `TargetFileObject` `+960 = 0`, `5000`, `6000`, `7000..7014`, `8000..8001`, and `9000`). |
+| `xml_leaf_coverage` | `151 / 151 PASS` | Every XML rule leaf in `rules/` (`151 / 151`) exercised with a `PASS` verdict and zero failing cases on that leaf, alongside `sys_exercise` and `sys_exercise_isolated` (`resolved 120, invoked 120, faulted 0`). |
+
+# Test Design and Safety Invariants
+
+- **Mandatory Pre-Stimulus Negative Controls on Filter Rules**: `Invoke-MonitorTrigger` rejects any `-Want '0'` `filter_*.xml` invocation that omits `-NegativeTriggerLines` (`missing-negative-control`). After `mon_<Title>.log` confirms `monitor: rules installed, pumping`, the harness executes `-NegativeTriggerLines` (`NEG_TRIGGER_DONE`) before running positive triggers. Any `[INFO ] notification #` entry logged during the negative window sets `neg=FIRED` (`neg-ctrl-fired`) and fails the case; passing rows record `neg=0`.
+- **Unique Client Identity and Bound Stimulus Scoping**: `New-UniqueRules` rewrites `<client name="esptool-sm-<12hex>" altitude="<seq>">` starting at altitude `710000` (`+10` per rule) via single-match instance `[regex]::Replace(..., 1)` so `<collection name=...>` and `<rule name=...>` attributes are preserved. `New-TriggerImage` copies `C:\Windows\System32\cmd.exe` to a per-run `esptool-sm-trig-<8hex>.exe` image, and `Add-UniqueEqualsFilter` binds empty telemetry rules to `Process:20` (`IMAGE_FILE_NT_PATH`, `type="10" property="20"`), `FileObject:1` (`type="6" property="1"`), or `RegistryKey:1` (`type="8" property="1"`). Every `-Want '0'` `Invoke-MonitorTrigger` call must specify `-ExpectEvent` or `-ExpectName` (`unbound-want0` fails otherwise), matching `event=<id>` at word boundaries so `event=1000` never false-matches `event=10000`.
+- **Decoded `<query>` Assertions and Exact Denied `HRESULT` Checks**: Monitor `<query>` cases assert `-ExpectText 'ok\s+EspQuery<Family>Properties'` (or `'ok\s+EspIsEventPropertySupported'` for `Event`) plus `-ExpectProps '<Family>:<Id>'` on stdout so undecoded or failed queries fail closed. `Invoke-HeldDeny` checks `operation=DENIED <hresult>` against `$ExpectedDeniedHresult` and requires `operation=OK` on the paired control stimulus.
+- **Homogeneous `<and>` Trees Versus Multi-Slot `<filter>` Siblings**: `EspCreateAndFilter` (`wesp.sys ID=308`) requires every operand inside `<and>` to belong to the same object family (`filter_process_create_and_process.xml` combines `Process:20` and `Process:11`; `filter_process_create_and3_process.xml` folds three `Process` predicates). Cross-family predicates (`Process:20` plus `Client:1` in `filter_process_create_process_implicit_and.xml`) are authored as sibling `<filter>` nodes directly under `<rule>`, routing each predicate to its respective `EventConfig` slot.
+- **Two-Rule `NOTIFY_ON_COMPLETION` Contract (`PostOperationClientMap`)**: Post-operation rules (`Action = 2`, `notify-on-completion`) require a companion pre-operation rule on the same `ESP_EVENT_TYPE` carrying `RuleFlags = 0x2` (`notifyOnCompletion="true"`) so `wesp.sys` inserts the client into `PostOperationClientMap` during pre-operation handling (`filter_process_create_event.xml` pairs `ev-pre-arm` with `ev-post-ntstatus` filtering `Event:2` `NTSTATUS == 0` on `FoCreate` `2000`).
+- **`ProtectedService` Foreground `--pipe` Wiring and Space-Safe Hop Forwarding**: `service foreground --service <svc> --pipe <svc>-custom` binds `\\.\pipe\<svc>-custom` (`admin_ipc_ping` exits `0` while `--pipe <svc>` exits `1`). All batch wrappers quote `--dll`, `--rules`, and `--log`, and `sys_rules_space_path` verifies `rules --force-hop` forwarding across `$OutDir\space path test\space rules test.xml` and `$OutDir\space path test\space log test.log`.
+- **Native Kernel Syscall Triggers (`3006`, `3007`, `RegistryKeyObject:1`)**: `Trigger-Pending.ps1` triggers `3006` (`FsSetEa`) via `ntdll!NtSetEaFile` with 4-byte-aligned `FILE_FULL_EA_INFORMATION`, triggers `3007` (`FsQueryOpenFile`) via `ntdll!NtQueryInformationByName` (`FileStatInformation = 68` driving `IRP_MJ_NETWORK_QUERY_OPEN`), and triggers `RegistryKeyObject:1` (`IS_TRANSACTED`) via real KTM transactions (`ktmw32!CreateTransaction`, `advapi32!RegCreateKeyTransactedW`, `RegDeleteKeyTransactedW`, and `CommitTransaction`).
+- **`HKCU` Preservation and Deterministic `try/finally` Resource Cleanup**: Registry hive-swap triggers (`7006` `RegReplaceKey`, `7007` `RegRestoreKey`, `7012` `RegLoadKey`) seed scratch hives from `HKLM\SOFTWARE\esptool_seed_*` and mount strictly under `HKLM\esptool_pend_tmp_<pid>_<guid>` or `HKLM\esptool_pend_load_<pid>_<guid>` with `RegUnLoadKeyW` inside `finally`, leaving `HKCU` untouched. Expandable 16 MB VHDX volumes (`pend_<pid>.vhdx` and `pend_dismount_<pid>.vhdx`) detach and delete inside `finally`. `Invoke-SmokeFinalCleanup` unregisters `Esptool-Smoke-*` scheduled tasks, stops and deletes temporary `esptool-sm*` SCM services, runs `unregister --all`, clears `ifeo-tag esptool_smoke_probe.exe:clear`, unloads any residual `HKLM\esptool_*` hives, and detaches any residual `pending\*.vhdx` images.
+
+# Expected Non-Zero Exit Contracts and SYSTEM Wrapper
+
+`Add-Case` accepts expected exit codes `0`, `1` (runtime, trust, driver, or idle-pump failure), `2` (`ValidateUsageBeforeHop` CLI or XML parse rejection), and `nz` (any non-zero exit). Key non-zero contracts verified by the suite:
+
+| Case Pattern | Expected Exit | Contract Verified |
+|---|---|---|
+| Missing or malformed CLI arguments (`cli_*`, `admin_*_missing`, `--helpfulness`, `--no-provision --force-provision`, `--no-hop --force-hop`, `--state-callback 50:80`, invalid `--mvi-guid`) | `2` | `ValidateUsageBeforeHop` rejects invalid flags, conflicting options, and malformed GUID or ratio arguments before any worker hop. |
+| Malformed XML fixtures (`fixture_process_create_process_bad_eventtype.xml`, `fixture_collection_open_missing_guid.xml`, `ipc rules --rules ...bad_eventtype.xml`) | `2` | `RuleParser` rejects invalid XML attributes and missing collection GUIDs at parse time. |
+| Driver-rejected rule fixtures (`fixture_combinator_invalid_eventtype.xml`, `deny_registry_object.xml`, `ipc rules` driver reject) | `1` | Valid XML syntax rejected at rule compilation or `EspCreateRule` / `EspUpdateRules` returns runtime exit `1`. |
+| Unprivileged `Administrator` token-mutation commands (`token set`, `token clear`, `provision`, `connect --force-provision`, `connect --no-auto-provision`, `connect --clear-attribute`) | `1` | `RequireSystemWithTcb()` blocks `WESP://Permission` token attribute mutation outside `NT AUTHORITY\SYSTEM` with `SeTcbPrivilege`. |
+| Per-process claim absence (`token clear`, `--worker connect --clear-attribute`, `--worker provision --no-provision`) | `1` | `WESP://Permission` claims are per-process; clearing an absent attribute returns `STATUS_NOT_FOUND` (`0xC0000225`). |
+| Idle `monitor` (`sys_monitor_idle`, `sys_hop_monitor_idle`, `monitor_proc_ntpath_neg`, `monitor_fo_equals_neg`) and unknown `--event-id` | `1` | `monitor` exits `1` when zero notifications arrive within `--duration`; `refs event --event-id 999999999` fails closed via `EspCreateEventObjectReferenceById`. |
+| `service run` outside SCM, duplicate `service install`, and `ipc` without server | `1` | `StartServiceCtrlDispatcherW` outside SCM, duplicate SCM service creation, and pipe client calls with no active listener exit `1`. |
+
+`Invoke-SystemEsp` executes `SYSTEM` scheduled tasks through a temporary `cmd.exe` batch wrapper:
+
+```bat
+@echo off
+cd /d "<WorkingDirectory>"
+"<Exe>" <ArgLine> > "<StdoutPath>" 2>&1
+echo EXIT=%ERRORLEVEL% >> "<StdoutPath>"
+```
+
+The space between `%ERRORLEVEL%` and `>>` is mandatory so `cmd.exe` never parses a trailing exit-code digit (`1` or `2`) as stream redirection (`1>>` or `2>>`), ensuring `Wait-Out` reliably observes `EXIT=<code_int>`.

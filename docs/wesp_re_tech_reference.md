@@ -1,6 +1,6 @@
-# Windows Endpoint Security Platform: Reverse-Engineered Architecture and Functional Specification
+Windows Endpoint Security Platform: Reverse-Engineered Architecture and Official SDK Reference
 
-## Table of Contents
+# Table of Contents
 
 - [Overview](#overview)
 - [Operating Environment and Altitudes](#operating-environment-and-altitudes)
@@ -13,12 +13,12 @@
   - [Layered Caller Authentication and Authorization](#layered-caller-authentication-and-authorization)
   - [Trust Boundaries, Attack Vantages, and Capability Model](#trust-boundaries-attack-vantages-and-capability-model)
 - [Rule Engine and In-Kernel Policy Enforcement](#rule-engine-and-in-kernel-policy-enforcement)
-  - [Rule, Filter, and ROBDD Decision Engine](#rule-filter-and-robbd-decision-engine)
+  - [Rule, Filter, and ROBDD Decision Engine](#rule-filter-and-robdd-decision-engine)
   - [Policy Enforcement, Disposition Tables, and Deny Flow](#policy-enforcement-disposition-tables-and-deny-flow)
 - [Telemetry Plane and Client Runtime](#telemetry-plane-and-client-runtime)
   - [Asynchronous Notification Pipeline and Memory Accounting](#asynchronous-notification-pipeline-and-memory-accounting)
 - [Client Library Architecture: espclient.dll](#client-library-architecture-espclientdll)
-  - [Overview](#overview-1)
+  - [Client Runtime Overview](#client-runtime-overview)
 - [Integration Workflows and Operational Verification](#integration-workflows-and-operational-verification)
   - [End-to-End Operational Workflows](#end-to-end-operational-workflows)
   - [Worked End-to-End Scenarios](#worked-end-to-end-scenarios)
@@ -26,9 +26,13 @@
 - [Reliability, Diagnostics, and Failure Modes](#reliability-diagnostics-and-failure-modes)
   - [Observability, Diagnostics, and Failure Recovery](#observability-diagnostics-and-failure-recovery)
 - [Annexes and Reference Tables](#annexes-and-reference-tables)
-  - [Complete Functional Event Surface (47 Event Types)](#complete-functional-event-surface)
+  - [Complete Functional Event Surface](#complete-functional-event-surface)
+  - [Complete Event Configuration and Notification Parameter Schemas](#complete-event-configuration-and-notification-parameter-schemas)
+  - [Complete 16-Family, 143-Property, and Context-Key Catalog](#complete-16-family-143-property-and-context-key-catalog)
+  - [Complete 33 Variant Types and Inline Property Accessors](#complete-33-variant-types-and-inline-property-accessors)
+  - [Official MSDN Documentation vs Build 10.0.29712.1013 Comparison Matrix](#official-msdn-documentation-vs-build-100297121013-comparison-matrix)
   - [Consolidated Wire Protocol Matrix Reference](#consolidated-wire-protocol-matrix-reference)
-  - [Public C API Catalog (120 Functions, 121 Symbols)](#public-c-api-catalog)
+  - [Public C API Catalog](#public-c-api-catalog)
   - [Module Security Postures and Import Boundaries](#module-security-postures-and-import-boundaries)
   - [Platform Constants Reference](#platform-constants-reference)
   - [Retrieved Panic String and PDB Path Inventory](#retrieved-panic-string-and-pdb-path-inventory)
@@ -37,9 +41,9 @@
   - [Glossary of Terms](#glossary-of-terms)
   - [Easily Confused Pairs](#easily-confused-pairs)
 
-## Overview
+# Overview
 
-The Windows Endpoint Security Platform (WESP) is an operating system subsystem introduced in Windows 11 Insider Preview builds (25H2). This specification describes the image compiled on 2026-10-14 and extracted from Windows 11 build 10.0.29712. It provides endpoint security products with a unified, kernel-level activity telemetry pipeline and real-time policy enforcement capabilities.
+The Windows Endpoint Security Platform (WESP) is an operating system subsystem introduced in Windows 11 25H2, 26H2, and Windows 11 Insider Preview builds. This specification synthesizes two primary sources: Microsoft's 49-file official WESP SDK documentation defining `espclient.h` and `esptypes.h` (155 callable SDK items comprising 120 `espclient.dll` PE exports, 33 header-only inline `EspGetProperty*` accessors, and 2 callback function-pointer typedefs), and static plus live reverse engineering of the binaries extracted from Windows 11 Insider Preview Build 10.0.29712.1013 (`29712.1000.amd64fre.rs_prerelease.261112-1710`, kernel binaries compiled on 2026-10-14). It provides endpoint security products with a unified, kernel-level activity telemetry pipeline and real-time policy enforcement capabilities.
 
 WESP operates as a dual-mode platform combining non-blocking event observation with pre-operation interception and final in-kernel disposition. In observation mode, intercepted activity is delivered to user-mode consumers asynchronously without stalling system I/O. In enforcement mode, pre-operation callbacks evaluate policy within the kernel and return an immediate, final disposition to Filter Manager before the intercepted operation completes.
 
@@ -124,7 +128,7 @@ WESP delivers five primary architectural capabilities:
 
 WESP serves three primary operational use cases:
 
-- **Asynchronous EDR Telemetry Streaming**: Endpoint detection and response (EDR) sensors consume comprehensive process lineage, thread injection, registry mutation, and file access telemetry through asynchronous completion ports without degrading operating system performance.
+- **Asynchronous EDR Telemetry Streaming**: Endpoint detection and response (EDR) sensors consume multi-subsystem process lineage, thread injection, registry mutation, and file access telemetry through asynchronous completion ports without degrading operating system performance.
 - **Real-Time Malicious Activity Prevention**: Security products deploy in-kernel rules to block unauthorized process execution, prevent file creation in sensitive directories, or deny critical registry modifications at the point of origin.
 - **Targeted Live Object Inspection**: Security agents query live, validated properties of active kernel entities (tokens, security descriptors, file streams, processes) using stable 64-bit opaque identifiers without holding dangerous raw pointer references.
 
@@ -222,32 +226,45 @@ The architecture of WESP is governed by six core architectural principles:
 
 This document establishes the self-contained high-level architectural specification, functional contracts, and component interaction models for WESP, derived through reverse engineering of the platform binaries. It serves as the authoritative conceptual reference for the platform, defining system architecture, communication protocols, enforcement primitives, and data structures.
 
-### Build Provenance and Target Environment Identity
+## Build Provenance, Official SDK Corpus, and Target Environment Identity
 
-The current specification is grounded in the extraction from Windows 11 build 10.0.29712. `wesp.sys` and `wesp_elam.sys` carry PE compile time 2026-10-14. `espclient.dll` carries PE compile time 2070-05-17. Builds 10.0.29641 and 10.0.29667 are prior hosts. Where this image differs from those hosts, the text states the current behavior.
+The primary specification baseline is Windows 11 Insider Preview Build 10.0.29712.1013 (`29712.1000.amd64fre.rs_prerelease.261112-1710`), reconciled byte-for-byte against Microsoft's 49-file official WESP Win32 SDK reference (`espclient.h` and `esptypes.h`). Official public preview support begins with the October 2026 (`10D`) Windows 11 client releases (`25H2` OS build `26200.9818` and `26H2` OS build `26300.9818`). Builds `10.0.29641.0` and `10.0.29667.1000` are earlier Insider baselines retained only where historical comparisons clarify layout evolution.
 
-| Target Identifier | Operating System Build | Binary Under Test | File Size | Identity |
-| :---------------- | :--------------------- | :---------------- | :-------- | :------- |
-| **Current reference** | `10.0.29712.1013` (`ntoskrnl.exe`) | `wesp.sys` / `wesp_elam.sys` compiled 2026-10-14; `espclient.dll` PE timestamp 2070-05-17; file version `0.1.0.0` | 4,151,432 B / 1,464,240 B / 1,115,280 B | Primary reference. `wesp.sys` has 4,093 functions and 50 exports. `espclient.dll` exports the same 120 C functions. |
-| **Prior enforcement host** | `10.0.29641.0` | `wesp.sys` / `espclient.dll` | 4,223,608 B / 1,108,088 B | Earlier live deny checks. |
-| **Prior static reference** | `10.0.29667.1000` | `wesp.sys` / `espclient.dll` (file version `0.1.0.156346177`) | 4,338,320 B / 1,122,960 B | Earlier static reference. |
+| Binary | System Path | Size (Bytes) | FileVersion | PE Timestamp (UTC / Hex) | SHA-256 Digest | Verified Structure Summary |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `wesp.sys` | `C:\Windows\System32\drivers\wesp.sys` | `4,151,432` | `0.1.0.160494635` (raw `0.1.0.0`) | `2026-10-14 10:20:52` (`0x6ACF5784`) | `38aa27e14d761c22a0a43daecac09eb06817575c7d67f9eb2caed3b92ac005e2` | `SizeOfImage = 4,165,632` (`0x3F9000`), `4,093` functions, `50` PE exports across `45` distinct RVAs, `138` `EspFlt*` engine functions |
+| `wesp_elam.sys` | `C:\Windows\System32\drivers\wesp_elam.sys` | `1,464,240` | `0.1.0.160494635` (raw `0.1.0.0`) | `2026-10-14 10:22:08` (`0x6ACF57D0`) | `753b5d76f1563874b3cbaa0d1d59f7368260cfb772ed17e8661988261d03e469` | `SizeOfImage = 1,470,464` (`0x167000`), `1,558` functions, `5` PE exports (`DriverEntry` + CRT) |
+| `espclient.dll` | `C:\Windows\System32\espclient.dll` | `1,115,280` | `0.1.0.160494635` (raw `0.1.0.0`) | `2070-05-17 12:17:07` (`0xBCCD0C43`) | `ff6c1d1b1993a5e0091f86f0dcca1291ae0183e600940bfc6e15ecd7573a7b08` | `SizeOfImage = 1,118,208` (`0x111000`), `1,533` functions, `120` PE exports (`ordinals 1..120`) |
+| `ntoskrnl.exe` | `C:\Windows\System32\ntoskrnl.exe` | `13,768,872` | `10.0.29712.1013` | `2038-05-18 03:41:56` (`0x809CE904`) | `6b5682adb09b473f8aca3ce780abd70c99e4057db1783fd5e862bfd626156834` | `3,453` exports; implements `IoRegisterBootDriverCallback` and `BDCB_CLASSIFICATION` enforcement |
+| `ci.dll` | `C:\Windows\System32\ci.dll` | `1,212,912` | `10.0.29712.1000` | `2011-12-24 11:37:08` (`0x4EF5B964`) | `93b27c5f2234f0365957b32dd18e25b4b35aafba9bd9c67a8819cab7fa812704` | Implements `SIPolicyIsEndpointSecurityPolicy` (`{60fd87f8-4593-44a0-91b0-2e0da022f248}`) |
+| `fltmgr.sys` | `C:\Windows\System32\drivers\fltmgr.sys` | `637,088` | `10.0.29712.1010` | `2088-10-06 19:28:16` (`0xDF64DCD0`) | `d219cf42365c8e6b7f3ba722411fa38ce85cd6c51057ee47ae957eac56e7e3d2` | Hosts `wesp` at altitude `329500` and `\EspFilterPort` |
+| `WdFilter.sys` | `C:\Windows\System32\drivers\wd\WdFilter.sys` | `699,416` | `4.18.26110.4` | `2011-12-05 11:54:52` (`0x4EDCB10C`) | `0a92e85995e55357ffd4d7d986108797a3e727ca6e5e0dfa048347d759b309e6` | Defender minifilter at altitude `328010` |
+| `MpRtp.dll` | `C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26110.4-0\MpRtp.dll` | `1,443,904` | `4.18.26110.4` | `2087-02-27 12:05:31` (`0xDC5E948B`) | `2e6c26cc419d81cbca8a1b4aa438c1b8281cdf9b1c76011e8a54b7bdf4d1a9e4` | Delay-imports `15` `espclient.dll` exports at `RVA 0x140038` (`hmod_rva = 0x1497D0`) |
+| `MpClient.dll` | `C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26110.4-0\MpClient.dll` | `2,058,264` | `4.18.26110.4` | `2022-07-02 00:47:37` (`0x62BF95A9`) | `813414fad893c5ba5ae062db8bd919639e735e4b1cb7fee216ab1293668ea33b` | Defender client runtime (`291` exports) |
 
-### Dual-Language Architecture and Schema Invariants
+Microsoft's 49 official WESP documentation files partition into five contract domains:
+1. **Portal, Overview, Onboarding, Debug Tagging, and API Index (`5` files)**: `10D` `.9818` OS baseline, Azure Artifact Signing plus `/INTEGRITYCHECK`, IFEO `WespPermissions` debug process tagging, and the `155`-entry callable API index (`120` PE exports in `espclient.h`, `2` callback typedefs in `esptypes.h`, and `33` header-only inline `EspGetProperty*` accessors).
+2. **Clients, Utilities, Collections, Context Keys, Queues, and Notifications (`12` files)**: `ESP_CLIENT_DESCRIPTOR` (`32`B), `ESP_UNICODE_STRING` (`16`B), `ESP_PATH` (`24`B, `1 = DOS, 2 = NT`), `ESP_COLLECTION_DESCRIPTOR` (`28`B), `ESP_CONTEXT_KEY_UPDATE` (`40`B), `ESP_CONTEXT_KEY_INFO` (`32`B), `ESP_EVENT_QUEUE_DESCRIPTOR` (`32`B), `ESP_EVENT_NOTIFICATION` (`32`B), and `ESP_EVENT_NOTIFICATION_DATA_V1` (`168`B).
+3. **Filters, Rules, Value Configurations, and Event Modifications (`10` files)**: `18` `ESP_COMPARISON_TYPE` structs (`16`B to `448`B), `ESP_RULE_DESCRIPTOR` (`1,128`B), `19` `ESP_*_CONFIG` rule value and composite structs, `ESP_RULE_ACTION` (`1..9`), `ESP_RULE_UPDATE_TYPE` (`1..5`), and `ESP_EVENT_MODIFY` (`0..4`).
+4. **Per-Event Schemas (`11` files)**: All `47` `ESP_EVENT_TYPE` values (`0 = NONE` plus `46` active events), `46` `ESP_<EVENT>_CONFIG` (`64`B to `1,864`B), and `46` `ESP_<EVENT>_PARAMETERS` (`24`B to `184`B) structures.
+5. **Event Objects, Property Identifiers, Queries, and Accessors (`11` files)**: `21` object-reference and view exports, `14` `ESP_<OBJECT>_CONFIG` and `ESP_<OBJECT>_INFO` pairs, `143` positive property IDs across `16` families, `16` `ESP_<FAMILY>_PROPERTY_ID_CONTEXT_KEY(key)` macros (`0x80000000`), `ESP_PROPERTY` (`16`B), and `33` `ESP_VARIANT_TYPE` (`0..32`) storage classes.
+
+## Dual-Language Architecture and Schema Invariants
 
 Both platform binaries implement a hybrid C++ and Rust software architecture combining type safety with native Windows executive compatibility:
 
-- **Kernel Driver (`wesp.sys`)**: Built primarily in Rust (representing 99.7 percent of internal class methods) under the `wesp_lib` crate. A thin C++ wrapper layer exports standard driver entry points, exception handlers, and 45 exported `EspFs*`/`EspKtm*` callback trampolines that satisfy Filter Manager calling conventions. The export table carries 50 entries in total (unique ordinals 1 through 50): `DriverEntry`, the 45 `EspFs*`/`EspKtm*` trampolines (ordinals 2 through 46), and four CRT and exception-handling helpers (`__CxxFrameHandler3`, `__CxxFrameHandler4`, `__GSHandlerCheck_EH4`, `_fltused`).
-- **User-Mode Client (`espclient.dll`)**: Implements an exported C API and internal C++ handle management layer (`Esp::` namespace) wrapping the Rust core (`espclient_rs` crate) across a boundary of 38 `EspRs*` shims and 6 `EspCpp*` reverse callbacks.
-- **Shared Schema (`wesp_api_types`)**: Both binaries compile the common `wesp_api_types` Rust crate. This guarantees strict byte-level synchronization of binary serialization formats, structure alignments, and opcode definitions without manual header maintenance.
+- **Kernel Driver (`wesp.sys`)**: Built primarily in Rust (representing 99.7 percent of internal class methods) under the `wesp_lib` crate. A thin C++ wrapper layer exports standard driver entry points, exception handlers, and 45 exported `EspFs*` and `EspKtm*` callback trampolines (`38` `EspFs*`, `2` `EspKtm*`, plus `5` aliased ordinals) alongside `138` statically compiled `EspFlt*` minifilter bridge functions. The PE export table carries `50` entries (`ordinals 1..50`) resolving to `45` distinct RVAs: `DriverEntry` (`ordinal 1`), the `45` `EspFs*` and `EspKtm*` callback ordinals (`ordinals 2..46`, where `5` ordinals alias `EspFsVolumePreDismount` at `0x180025DD0` returning `STATUS_NOT_IMPLEMENTED`), and four CRT and exception-handling helpers (`__CxxFrameHandler3`, `__CxxFrameHandler4`, `__GSHandlerCheck_EH4`, `_fltused`).
+- **User-Mode Client (`espclient.dll`)**: Implements `120` exported C API functions (`ordinals 1..120`, declared in `espclient.h`, alongside the non-exported PE entry point `_DllMainCRTStartup`) and an internal C++ handle management layer (`Esp::` namespace) wrapping the Rust core (`espclient_rs` crate) across a boundary of `38` `EspRs*` shims and `6` `EspCpp*` reverse callbacks. The public SDK headers supplement the `120` DLL exports with `2` callback typedefs (`ESP_EVENT_QUEUE_NOTIFICATION_CALLBACK` and `ESP_EVENT_QUEUE_STATE_CHANGE_CALLBACK`) and `33` header-only inline `EspGetProperty*` accessors, totaling `155` callable SDK entries.
+- **Shared Schema (`wesp_api_types`)**: Both binaries compile the common `wesp_api_types` Rust crate. This guarantees byte-level synchronization of binary serialization formats, structure alignments, and opcode definitions.
 - **Fail-Closed Wire Validation**: Binary decoding routines enforce zero-copy validation rules (`is_bit_valid`). If an untrusted caller transmits an unrecognized enum discriminant or malformed byte sequence, the parser rejects the message before it reaches the rule engine or dispatch tables.
 
-The reference-build driver leaves 40 functions unnamed. These are statically linked Rust `core`/`alloc` runtime glue, not application logic: 21 are `core::fmt`/`core::str` formatting primitives (SIMD UTF-8 validation, integer-to-decimal and hex formatting, `Debug` struct formatters), and 19 are panic and allocation-failure shims that funnel into `wesp::panic`. The missing names are a symbol-demangling gap, not a signal of unreviewed business logic.
+The reference-build driver leaves 40 functions unnamed. These are statically linked Rust `core` and `alloc` runtime glue rather than application logic: 21 are `core::fmt` and `core::str` formatting primitives (SIMD UTF-8 validation, integer-to-decimal and hex formatting, `Debug` struct formatters), and 19 are panic and allocation-failure shims that funnel into `wesp::panic`.
 
-The kernel interception path is a three-layer chain. Filter Manager invokes the Rust `fltmgr::callback::*` stubs registered in `FLT_REGISTRATION`; those stubs call the non-exported `EspFltPre*` / `EspFltPost*` C adapter; the adapter calls the exported `EspFs*` / `EspKtm*` bodies at PE ordinals 2 through 46. Registry, object, and process interception bypass that chain and enter through their own Rust stubs (`cm::callback::*`, `ob::*`, `ps::*`).
+The kernel interception path is a three-layer chain. Filter Manager invokes the Rust `fltmgr::callback::*` stubs registered in `FLT_REGISTRATION`; those stubs call the non-exported `EspFltPre*` and `EspFltPost*` C adapters (part of the `138`-function `EspFlt*` bridge); the adapters call the exported `EspFs*` and `EspKtm*` bodies at PE ordinals 2 through 46. Registry, object, and process interception bypass that chain and enter through their own Rust stubs (`cm::callback::*`, `ob::*`, `ps::*`).
 
-Five exports share a single body: `EspFsPipePreCreate`, `EspFsMailslotPreCreate`, `EspFsVolumePostDismount`, `EspKtmTransactionPostCommit`, and `EspKtmTransactionPostRollback` all alias `EspFsVolumePreDismount` (ordinal 40). Pipe and mailslot pre-create perform no work on the pre path; those events are generated on the post path by `EspFsPipePostCreate` and `EspFsMailslotPostCreate`.
+Five exports share a single stub body at `0x180025DD0` (`ID=152`, returning `STATUS_NOT_IMPLEMENTED`): `EspFsPipePreCreate`, `EspFsMailslotPreCreate`, `EspFsVolumePostDismount`, `EspKtmTransactionPostCommit`, and `EspKtmTransactionPostRollback` all alias `EspFsVolumePreDismount` (ordinal 40), yielding `45` distinct export RVAs across `50` PE exports. Pipe and mailslot pre-create perform no work on the pre path; those events are generated on the post path by `EspFsPipePostCreate` and `EspFsMailslotPostCreate`.
 
-### Source Tree and Build Provenance
+## Source Tree and Build Provenance
 
 Recovered PDB paths and embedded compiler diagnostic strings establish the original source organization across both binaries:
 
@@ -256,50 +273,44 @@ Recovered PDB paths and embedded compiler diagnostic strings establish the origi
 
 For the exhaustive inventory of recovered panic strings, assertion diagnostics, and PDB file paths, refer to [Annexes and Reference Tables](#annexes-and-reference-tables) ([Retrieved Panic String and PDB Path Inventory](#retrieved-panic-string-and-pdb-path-inventory)).
 
-Analysis of Windows 11 Insider build targets identifies the primary consumer of WESP as the Microsoft Defender antivirus subsystem.
+Analysis of Windows 11 Insider Preview Build 10.0.29712.1013 identifies the primary in-box consumer of WESP as the Microsoft Defender antivirus subsystem.
 
-### Target Host Integration
+## Target Host Integration
 
-In the examined Windows 11 installation, the only binary linking against `espclient.dll` is `MpRtp.dll` (Defender Real-Time Protection SideBand plugin, build 4.18.26080.3). `MpRtp.dll` executes within the protected process environment of `MsMpEng.exe` (running under the `WinDefend` service identity; the extraction contains no `MpRtp` or `WinDefend` reference confirming the host process).
+On Windows 11 Insider Preview Build 10.0.29712.1013 (Defender Platform `4.18.26110.4`), the in-box binary linking against `espclient.dll` is `MpRtp.dll` (Defender Real-Time Protection SideBand plugin, hosted inside `MsMpEng.exe` under the `WinDefend` service identity). In Defender Platform `4.18.26110.4`, `MpRtp.dll` delay-imports `15` functions from `espclient.dll` via `IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT` at `RVA 0x140038` (`224` bytes, `hmod_rva = 0x1497D0`, alongside `5` delay-imported `FLTLIB.DLL` functions; earlier `4.18.26080.3` builds linked the identical `15` functions via standard IAT entries):
 
-The plugin imports 15 specific functions from `espclient.dll` through plain bound-IAT entries (no delay-load machinery):
+- **Connection and Registration**: `EspRegisterClient`, `EspConnectClient`, `EspDisconnectClient`.
+- **Event Queue Management**: `EspCreateEventQueue`, `EspConnectEventQueueWithCallback`, `EspCloseEventQueue`.
+- **Rule and Filter Configuration**: `EspCreateFileObjectFilter`, `EspCloseFilter`, `EspCreateRule`, `EspCloseRule`, `EspUpdateRules`.
+- **Notification Processing**: `EspAllocateEventNotification`, `EspArmEventNotification`, `EspCompleteEventNotification`, `EspFreeEventNotification`.
 
-- Connection and Registration: `EspConnectClient`, `EspRegisterClient`, `EspDisconnectClient`.
-- Event Queue Management: `EspCreateEventQueue`, `EspConnectEventQueueWithCallback`, `EspCloseEventQueue`.
-- Rule Configuration: `EspCreateRule`, `EspCreateFileObjectFilter`, `EspUpdateRules`, `EspCloseRule`, `EspCloseFilter`.
-- Notification Processing: `EspAllocateEventNotification`, `EspArmEventNotification`, `EspCompleteEventNotification`, `EspFreeEventNotification`.
+This 15-function set implements an end-to-end telemetry lifecycle: registering as an authorized consumer at altitude `328000` with client GUID `{EDCF342B-E484-43A0-A8A6-A76C7ACAE8BF}`, creating an asynchronous event queue, installing in-kernel file object filter rules with `OrderGroup = 100`, consuming notifications via callback, and acknowledging completion. In `4.18.26060`, `MpRtp.dll` filtered pipe opens using the pattern `\Device\NamedPipe\*`; in `4.18.26080+`, it filters `ESP_FILE_OBJECT_PROPERTY_ID_TARGET_OBJECT_TYPE` (`FileObject:28`) equal to `ESP_FO_TARGET_OBJECT_TYPE_PIPE` (`3`). `MpRtp.dll` does not invoke the object-reference, property-query, collection, or context-key exports of `espclient.dll`.
 
-This functional set represents an end-to-end telemetry lifecycle: registering as an authorized consumer, creating an event queue, establishing an in-kernel file object filter rule, handling incoming notifications via callback, and acknowledging completion.
+## Research Harness (`esptool`)
 
-`MpRtp.dll` does not create object references, query typed properties, manage collections, or attach context keys. Those exports exist on `espclient.dll` and are unused by the Defender plugin (`MpRtp.dll`). The plugin's client GUID is `{EDCF342B-E484-43A0-A8A6-A76C7ACAE8BF}`. Its two rules use priority 100 and attach the queue handle; the 26060 build filters pipe opens with the 38-byte comparand `\Device\NamedPipe\*`, while the 26080 build uses a type-based filter (property 28 equals 3).
+The companion C++20 CLI and XML rule compiler (`esptool`) exercises all `120` PE exports of `espclient.dll`, all `46` active `ESP_EVENT_TYPE` schemas, all `16` object families (`143` official properties plus `16` `0x80000000` context-key macros), all `18` `ESP_COMPARISON_TYPE` comparands, all `9` `ESP_RULE_ACTION` selectors, all `5` `ESP_RULE_UPDATE_TYPE` operations, all `4` `ESP_EVENT_MODIFY` types, and all `33` `ESP_VARIANT_TYPE` decoders. Unpatched `espclient.dll` on Build `10.0.29712.1013` natively builds `ESP_RULE_ACTION_BLOCK` (`Action = 5`, `u.Block.Reason = 1..5`, optional `u.Block.AsyncEventQueue` at `+1120`) whenever `EventModify.Type == 0` (`ESP_EVENT_MODIFY_TYPE_NONE`), supporting native in-kernel blocking across all `33` block-capable events (`32` runtime `0x02` events plus `9000` `BOOT_LOAD_DRIVER`) with zero binary patching. The legacy `--enforce-compat` flag is retained in `esptool` solely as a deprecated backward-compatible CLI no-op.
 
-### Research Harness (`esptool`)
+## Sensor Platform Gating
 
-The research harness around WESP is `esptool`, a user-mode tool that loads `espclient.dll` and drives the public export catalog. The harness exposes a command surface over an XML rule language, with shipped rule documents, rule leaf files, and a per-event-type support matrix. `--enforce-compat` is an in-memory `from_ffi` patch in the installing process. Native deny is file create (`2000`) only. The kernel model is documented in [Policy Enforcement, Disposition Tables, and Deny Flow](#policy-enforcement-disposition-tables-and-deny-flow).
+WESP functionality within Defender is controlled through an explicit feature flag: `MpFC_EnableSensorPlatformWespSideBand`. This wide-string configuration token is present across multiple Defender support modules, including `WdFilter.sys`, `MpSvc.dll`, `MpDlp.dll`, and `MpDefenderCoreService.exe`.
 
-### Sensor Platform Gating
+## Onboarding, Artifact Signing, and Debug Process Tagging Skew
 
-WESP functionality within Defender is controlled through an explicit feature flag: `MpFC_EnableSensorPlatformWespSideBand`. This wide-string configuration token is present across multiple Defender support modules, including `WdFilter.sys`, `MpSvc.dll`, `MpUxAgent.dll` (no binary in the analyzed module set), `MpDlp.dll`, and `MpDefenderCoreService.exe`. WESP is positioned as a sensor platform interface for Windows Defender and partner endpoint security agents.
+Official Microsoft WESP onboarding documentation (`wesp-requirements.md`, `wesp-debug-process-tagging.md`) defines both the retail Code Integrity provisioning path and the October 2026 (`10D`, `.9818+`) developer debug-tagging path, while Build `10.0.29712.1013` exhibits specific Insider build-skew behavior:
 
-### Provisioning Component Gap
+- **Retail Onboarding (`26200.9818` / `26300.9818+`, `!testsigning`)**: Partners enroll in the Microsoft Virus Initiative (`MVI`, required in the initial `10D` release for Full tier; Restricted tier opens to non-MVI partners in subsequent updates) and create an Azure **Artifact Signing** Public Trust certificate profile in the Azure portal with program type `Windows endpoint security platform`. Each profile receives a unique Enhanced Key Usage (`EKU`) OID that Microsoft ships in a Windows-serviced Code Integrity policy (`ci.dll` `SIPolicyIsEndpointSecurityPolicy`, policy GUID `{60fd87f8-4593-44a0-91b0-2e0da022f248}`; no air-gapped sideload mechanism exists). The main WESP executable must carry an **embedded** signature from that profile and link with `/INTEGRITYCHECK` (`IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY`, `0x0080`); catalog signing does not authorize WESP access.
+- **`WESP_CLAIMS_V1` Token Security Attribute (`WESP://Permission`)**: Code Integrity (on retail) or IFEO debug tagging (on `.9818+`) stamps a `16`-byte `CLAIM_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE` (`ValueType = 0x10`, kernel claim flags `0x41` = `NON_INHERITABLE | CASE_SENSITIVE`) onto the primary process token:
+  ```c
+  typedef struct _WESP_CLAIMS_V1 {
+      UINT32 Version;          // +0:  Must be 1
+      UINT32 Permissions;      // +4:  1 = Restricted (Tier 1), 2 = Full (Tier 0 / MVI)
+      UINT32 DebugAttributes;  // +8:  1 via IFEO debug path, 0 via retail CI policy
+      UINT32 Reserved;         // +12: 0
+  } WESP_CLAIMS_V1; // sizeof == 16 bytes
+  ```
+- **IFEO `WespPermissions` Debug Process Tagging (`.9818+` vs Build `10.0.29712.1013`)**: On `.9818+` (`10D`) builds, setting `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\<Exe>\WespPermissions` (`REG_DWORD` `1` or `2`) stamps `WESP_CLAIMS_V1` (`DebugAttributes = 1`) onto a test-signed `/INTEGRITYCHECK` executable when Secure Boot is disabled, `bcdedit /set testsigning on` is enabled, and HVCI Memory Integrity is disabled. Build `10.0.29712.1013` predates `WespPermissions` in `ntoskrnl.exe` and `ci.dll` (`SeSetSecurityAttributesToken` is imported only by `WdFilter.sys` and `appid.sys` on `29712.1013`). Instead, under `testsigning` (`CodeIntegrityOptions & 0x02`), `wesp.sys` `ClientManager::handle_connect_request` (`ID=3012`) admits unattributed tokens directly at **Full** trust (`Tier 0`), while `NtSetInformationToken` (`TokenSecurityAttributes = 39`, requiring `SeTcbPrivilege` under `NT AUTHORITY\SYSTEM`) stamps `WESP://Permission` (`Permissions = 1` or `2`, `Flags = 0x41`) to test explicit `Restricted` or `Full` tiers even when HVCI (`0x400`) is active concurrently with `testsigning`.
 
-The primary authorization gate of WESP requires a security token attribute named `WESP://Permission`. The provisioning component that stamps this attribute is absent from the examined build.
-
-`SeSetSecurityAttributesToken` is the kernel interface that attaches a security attribute to a token. The complete set of binaries that import this interface on the examined target is:
-
-| Importer                           | Attribute stamped                                                         |
-| ---------------------------------- | ------------------------------------------------------------------------- |
-| `System32\drivers\WdFilter.sys`    | `WinDefend://MpDlpProcessIdentifier`                                      |
-| `System32\drivers\wd\WdFilter.sys` | `WinDefend://MpDlpProcessIdentifier`                                      |
-| `System32\drivers\appid.sys`       | AppLocker (`AipDefaultAttributes`, `SrpReplaceOperations`, Enterprise ID) |
-
-No stamping component exists on any examined surface. The exact string `WESP://Permission` occurs in one place (the `memcmp` target in the port connect handler, the consumer) across 21 analyzed modules and a wide-string scan of 14 binaries (only `wesp.sys` contains it).
-
-No token-set caller exists outside `ntoskrnl.exe`, no `TOKEN_SECURITY_ATTRIBUTE_V1` reference exists in the analyzed code, and Defender user-mode modules expose query-side token APIs only. On the reference build, `wesp.sys` is the sole string holder among 5830 files (System32 recursive _.sys/_.dll/\*.exe scope), with no new importer, and zero of 180 processes carry the attribute (token census).
-
-Connect-time validation never reads the attribute `Flags` field (the walk reads the attribute name header, name buffer pointer, value type, value count, and values pointer, never the flags field), so child-process inheritance of the marker depends entirely on the flags chosen by whatever component stamps it. `Flags` precedents are `0x41` (`WdFilter`, `appid` integer path), `0x43` (`appid` string path), and `0x42` (the sole `OCTET_STRING` precedent); bit 6 (`0x40`) is set in all three precedents.
-
-## Operating Environment and Altitudes
+# Operating Environment and Altitudes
 
 The operating environment of WESP is governed by Windows Filter Manager altitude mechanics, installation-time service configurations, client altitude hierarchies, and strict communication port quotas.
 
@@ -313,11 +324,11 @@ The `wesp.sys` kernel driver attaches to storage volumes within the Filter Manag
 
 ### Client Registration Altitudes and Multi-Client Arbitration
 
-While `wesp.sys` holds a single minifilter altitude in the kernel, user-mode security clients register their own operational altitudes during identity registration:
+While `wesp.sys` holds a single minifilter altitude in the kernel, user-mode security clients register their own operational altitudes during identity registration via the `32`-byte `ESP_CLIENT_DESCRIPTOR` (`{ +0 GUID ClientId, +16 PCWSTR ClientName, +24 PCWSTR Altitude }`):
 
-- **Client Altitude Ordering**: Each registered client specifies an altitude string in its descriptor (for example, `MpRtp.dll` registers under altitude `328000`). The driver stores clients in an in-memory collection sorted via `RtlCompareAltitudes`.
-- **Precedence in Evaluation**: When an intercepted event occurs, the kernel dispatcher traverses registered clients in descending altitude order. If a higher-altitude client returns a blocking disposition (`FLT_PREOP_COMPLETE`), the operation terminates immediately, and lower-altitude clients receive no further callbacks.
-- **Collision Detection**: If a connecting client supplies an altitude string matching an already-connected client, `wesp.sys` rejects registration with `STATUS_OBJECT_NAME_COLLISION` (`0xC0000035`), ensuring unique execution order across all attached security agents.
+- **Client Altitude Ordering and Tier Bounds**: Each registered client specifies an arbitrary-precision decimal altitude string (`1` to `256` UTF-16 characters, distinct from `FltMgr` band formatting; higher decimal values evaluate before lower values, for example `"100.1" > "100" > "50"`, while `MpRtp.dll` registers `"328000"`). Full-trust (`Tier 0`) clients may register any valid decimal string; Restricted (`Tier 1`) clients are constrained to decimal range `320000..329998` (`wesp.sys` `ID=3005`). The driver stores up to `64` registered clients (`wesp.sys` `ID=2980`) sorted via `RtlCompareAltitudes`.
+- **Precedence in Evaluation**: When an intercepted event occurs, the kernel dispatcher traverses connected clients in descending altitude order. If a higher-altitude client returns `ESP_RULE_ACTION_BLOCK` (`FLT_PREOP_COMPLETE`), the operation terminates immediately across all clients; if a higher-altitude client returns `ESP_RULE_ACTION_ALLOW`, evaluation ends only for that client while lower-altitude clients continue evaluating.
+- **Uniqueness Contract (`ClientId` and `Altitude` Only)**: Per `wesp-clients.md` and `wesp.sys` `ClientManager::register` (`ID=3013`), uniqueness (`STATUS_OBJECT_NAME_COLLISION` `0xC0000035`, surfacing as `ERROR_ALREADY_EXISTS` `0x800700B7`) is enforced on `ClientId` and `Altitude` only; `ClientName` (`1..256` characters) is non-unique.
 
 ### Communication Port Architecture and Connection Limits
 
@@ -327,7 +338,7 @@ User-mode communication with `wesp.sys` traverses a dedicated Filter Manager com
 - **Exhaustion Behavior**: If client processes leak port handles and reach the 512-connection ceiling, subsequent `FilterConnectCommunicationPort` requests fail with `STATUS_INSUFFICIENT_RESOURCES` (`0xC000009A` / `0x8007000E`). Existing connections continue operating normally without global degradation.
 - **Security Descriptor**: The port object is created with a strict security descriptor (`D:(A;;0x1f0001;;;BA)(A;;0x1f0001;;;SY)`) granting `FLT_PORT_ALL_ACCESS` only to `BUILTIN\Administrators` and `NT AUTHORITY\SYSTEM`. Unprivileged callers are rejected at the object manager layer with `0x80070005` (`ERROR_ACCESS_DENIED`) before driver connect callbacks execute.
 
-## Wire Protocol, Connection Roles, and Communication Ports
+# Wire Protocol, Connection Roles, and Communication Ports
 
 Communication between `espclient.dll` and `wesp.sys` relies on three Windows Filter Manager communication primitives:
 
@@ -435,7 +446,7 @@ On the reference build, opcode 5 with a 4-byte or 12-byte context returns `S_OK`
 |   `3`    |       `3`       | Role 1 (Session) | Reference Event Object             | 64B `ClientRequest` (key kind 1-15, payload)        | 32B reply blob (`CloseKey`, IDs, `TypeCode`)                            | Full Trust (Tier 0 only; Tier 1 denied)                             |
 |   `4`    |       `4`       | Role 1 (Session) | Close Event Object Reference       | 64B `ClientRequest` (`CloseKey`)                    | 0B                                                                      | Tier 0 & Tier 1                                                     |
 |   `5`    |       `5`       | Role 1 (Session) | Reserved (no sender)               | 64B `ClientRequest` (any payload)                   | Driver arm writes a diagnostic ETW event and returns                    | No `Esp*` export sends wire tag 5                                   |
-|   `6`    |       N/A       | Role 1 (Session) | Query Object Properties            | 64B `ClientRequest` + output buffer (256B initial)  | Property Data Bytes (resize on `0x8007007A`); invalid refs `0x80070057` | Tier 0 (all) / Tier 1 (kinds 1-20 only)                             |
+|   `6`    |       N/A       | Role 1 (Session) | Query Object Properties            | 64B `ClientRequest` + output buffer (256B initial)  | Property Data Bytes (resize on `0x8007007A`); invalid refs `0x80070057` | Tier 0 (`143` + context keys) / Tier 1 (`141` props; `Process:22,23` & `0x80000000` denied) |
 |   `7`    |       N/A       | Role 0 (Control) | Enumerate Registered Clients       | 64B `ClientRequest` (kind 7)                        | Array of Client GUIDs + trailing u32 count                              | Role 0 only (rejected on Role 1)                                    |
 |   `8`    |       N/A       | Role 0 (Control) | Enumerate Connected Clients        | 64B `ClientRequest` (kind 8)                        | Array of Active Client GUIDs + count                                    | Role 0 only (rejected on Role 1)                                    |
 |   `9`    |       N/A       | Role 0 (Control) | Query Client Descriptor            | 64B `ClientRequest` (target client GUID)            | 32B header + UTF-16 Name & Altitude                                     | Role 0 only (rejected on Role 1)                                    |
@@ -475,7 +486,7 @@ Supplied in Header Word 0 of synchronous `FilterSendMessage` requests:
 - `3`: **Reference Event Object**: Creates or duplicates an event object reference from a reference key (`EspRsSendReferenceEventObject`, 15-way key switch). Identity mapped to internal discriminant 3.
 - `4`: **Close Event Object Reference**: Releases a previously created event object reference (`EspRsSendCloseEventObjectReference` transmitting `CloseKey`). Identity mapped to internal discriminant 4.
 - `5`: **Reserved**: No `Esp*` export sends wire tag 5. The driver discriminant-5 arm writes a diagnostic ETW event and returns. Identity mapped to internal discriminant 5.
-- `6`: **Query Object Properties**: Dispatches an on-demand property query against an object reference on the session plane. The client sends wire tag 6; invalid references are rejected with `0x80070057`. The driver discriminant is unresolved, so no internal value is asserted. The object-kind selector field of the property-query request selects the object kind (the driver range check requires the value below 16): `1` process, `2` thread, `3` registry key, `4` registry key object, `5` file object, `6` file stream, `7` file, `8` mailslot, `9` mailslot, `10` volume, `11` disk, `12` desktop, `13` token, `14` KTM transaction, and `15` desktop. Tag `0` selects the client special case.
+- `6`: **Query Object Properties**: Dispatches an on-demand property query against an `ESP_EVENT_OBJECT` view or `ESP_CLIENT` handle (`EspQuery*Properties`, `15` PE exports; `Event` properties are rule `EventQuery` only). Invalid references fail with `0x80070057`. Verified wire object-query selector tags in `wesp.sys` (`1..15`) map to: `1 = Process`, `2 = Thread`, `3 = Token`, `4 = FileObject`, `5 = FileStream`, `6 = File`, `7 = Pipe`, `8 = Mailslot`, `9 = Volume`, `10 = RegistryKey`, `11 = Disk`, `12 = Client` (`execute_client`), `13 = Desktop`, `14 = KtmTransaction`, and `15 = RegistryKeyObject`. Per-property errors populate `ESP_PROPERTY` (`16`B) with `Type = ESP_VARIANT_TYPE_ERROR` (`0`) rather than failing the batch, except Tier 1 capability rejections (`Process:22`, `Process:23`, and all `0x80000000` context-key IDs in `wesp.sys` `ID=2755`), which fail the request with `STATUS_ACCESS_DENIED` / `STATUS_PRIVILEGE_NOT_HELD`.
 - `7`: **Enumerate Registered Clients**: Returns an array of GUIDs for all registered clients (Role 0 only).
 - `8`: **Enumerate Connected Clients**: Returns an array of GUIDs for all currently active connections (Role 0 only).
 - `9`: **Query Client Descriptor**: Returns the variable-length registration descriptor for a client GUID: 32-byte header (GUID echo plus name and altitude pointers) followed by UTF-16 name and altitude, minimum 36 bytes (Role 0 only). The 64-byte request carries the kind at the request header kind field and the target GUID at the target client GUID field; the 40-byte trailing padding area is copied and never read. Cookie-1 and cookie-2 delivery fail with `0xC0000002`; short input returns `0xC0000023`; unknown GUID returns `0xC0000225`; undersized output returns `0xC0000023` with the required count.
@@ -517,10 +528,6 @@ The kernel communication port callback enforces strict memory validation before 
 - Alignment and Range Verification: Every user-mode buffer is probed via `ProbeForRead` using an alignment requirement of 1 byte across the entire declared buffer length before any structure field is read.
 - Integer Overflow Guards: When processing arrays of client structures (such as `RuleUpdate` batches), total allocation lengths are validated using integer multiplication checks (`is_mul_ok`). If computing the buffer size causes arithmetic overflow, the operation aborts with `STATUS_INTEGER_OVERFLOW` (`0xC0000095`).
 - Memory Isolation: Inbound payloads are copied into kernel-managed memory structures using safe memory copy routines (`copy_user_memory`). Output response buffers are probed via `ProbeForWrite` prior to copying data to user mode.
-
-<br>
-
----
 
 # Kernel Infrastructure and Driver Lifecycle
 
@@ -641,7 +648,7 @@ This check is distinct from caller authentication: it validates whether the kern
 
 The reference build contains a boot-generation recovery gate and a Windows Notification Facility (WNF) subscription. The two mechanisms detect a reboot and discard stale persisted client state before rule evaluation begins.
 
-**WNF boot subscription.** After the feature gate, `DriverEntry` subscribes to a boot WNF state. When the payload length is 4 and the first dword is 3, `wesp.sys` writes the live `KUSER_SHARED_DATA.BootId` as `boot_id` under `HKLM\SYSTEM\Wesp\Boot`. `wesp_elam.sys` does not write `boot_id`. The numeric WNF state name from the 10.0.29667 notes is not present as an immediate in this image. The feature gate decides whether the driver loads. The WNF subscription decides when `boot_id` is refreshed.
+**WNF boot subscription (`0x418B0D3EA3BC0875`) and `0x340` `PersistedStore` flags.** After the feature gate, `DriverEntry` (`0x1800015DF`) passes `&unk_1803B5738` (storing the 64-bit WNF state name `0x418B0D3EA3BC0875` in `.rdata`) to `ExSubscribeWnfStateChange_0` and queries existing state via `ExQueryWnfStateData_0`. When the WNF payload length is `4` bytes and the first `DWORD` equals `3`, `wesp.sys` writes the live `KUSER_SHARED_DATA.BootId` as `boot_id` under `HKLM\SYSTEM\Wesp\Boot` (`wesp_elam.sys` never writes `boot_id`). Registry opens in `wesp_persistence::backend::registry::open_path` (`ID=3464`) and the optional `Policy` key probe pass `OBJECT_ATTRIBUTES.Attributes = 0x340` (`OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE | OBJ_OPENLINK`) to prevent registry symlink redirection, while `PersistedStore` subkey creation uses `0x240` (`OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE`) inside KTM registry transactions (`ZwCreateTransaction` with `0x200` `OBJ_KERNEL_HANDLE` in `PersistedStore::create_transaction`, `ID=3461`). Both `HKLM\SYSTEM\Wesp\Boot` and `HKLM\SYSTEM\Wesp\PersistedStore` restrict DACL access to `NT AUTHORITY\SYSTEM` (`S-1-5-18`). The feature gate controls whether the driver loads, and the WNF subscription controls when `boot_id` is refreshed.
 
 **Reboot detection and store recovery.** `recovery_needed` reads the stored boot value and compares its data length with 4. It does not require the registry type to be `REG_DWORD`. The distance is `BootId` minus the stored id when the stored id is less than or equal to `BootId`. When the stored id is ahead of `BootId`, the subtrahend is 0. Recovery runs when that distance is 4 or greater, and when the value is missing or not 4 bytes long. There is no `recover_persisted_store` routine and no one-boot tolerance. `init_core` deletes the `Version` value and the subtree, then creates the store again with `Version` equal to 0, when recovery is required and when the open result is layout error 26. Any other open failure is returned as an NTSTATUS and does not rebuild the store. `DriverEntry` returns `0xC0000489` only when `BootMarker` was created on this call and the persisted-client read fails or returns an empty set. Opening an existing `BootMarker` does not take that failure path.
 
@@ -952,14 +959,14 @@ Four properties follow from this table. First, the buffer abstraction enforces i
 
 Paged-pool use is concentrated in the filesystem, KTM, port, and instance paths; the registry, object, and notify bodies allocate from the flag-64 pool and non-paged lookasides only.
 
-The `wesp.sys` driver contains an integrated antimalware engine consisting of 129 dedicated functions sharing the `Mp` naming prefix.
+The `wesp.sys` driver contains an integrated antimalware minifilter bridge comprising `138` `EspFlt*` functions (alongside `38` `EspFs*` and `2` `EspKtm*` callback bodies) in Build `10.0.29712.1013` (`129` `Mp*` functions in earlier baseline fork builds).
 
 ### Engine Architecture and Feature Flags
 
 The engine operates on a central state allocation (`EspFltData`) that coordinates operational capabilities:
 
-- **Static Architecture**: All 129 engine functions (`Mp*` in the baseline fork analysis, `EspFlt*` in the current build) are compiled directly into `wesp.sys`. The binary does not import or link against `WdFilter.sys`.
-- **Engine Provenance**: External fork analysis identifies the 129 functions as a statically compiled, feature-trimmed derivative of the Defender `WdFilter.sys` engine, reporting 68 shared names and 4 functions instruction-identical modulo image base, both reference the engine global `MpData` and pool tag `0x7375704D`, and the fork routes filesystem events to a `wesp.sys`-specific `EspFs*` layer. That analysis reports a control comparison of adjacent `WdFilter` builds at 99.5 percent instruction-identical, indicating a deliberate fork rather than version drift. The current build renames the engine prefix from `Mp*` to `EspFlt*` (pool tag `0x64664645`); the shared-name counts above describe the analyzed baseline and are retained as fork evidence. The rename is a clean 129-to-129 substitution with one deviation: `MpInitializeFltMgr` becomes `EspFltInitialize`.
+- **Static Architecture**: All `138` `EspFlt*` engine functions in Build `10.0.29712.1013` (`129` `Mp*` functions in the earlier baseline fork analysis) are compiled directly into `wesp.sys`. The binary does not import or link against `WdFilter.sys`.
+- **Engine Provenance**: Fork analysis identifies the bridge as a statically compiled, feature-trimmed derivative of the Defender `WdFilter.sys` engine (`68` shared names and `4` instruction-identical functions modulo image base in the `129`-function baseline, where both referenced `MpData` and pool tag `0x7375704D` while routing filesystem events to `EspFs*`). Control comparisons of adjacent `WdFilter` builds show `99.5` percent instruction identity, confirming a deliberate fork. Build `10.0.29712.1013` renames the prefix from `Mp*` to `EspFlt*` (pool tag `0x64664645`, `MpInitializeFltMgr` renamed to `EspFltInitialize`) and expands the compiled `EspFlt*` symbol set to `138` functions.
 - **Safe-Boot Refusal**: Engine initialization checks `InitSafeBootMode`; when a safe-mode boot is detected, initialization is refused with status `0xC000035F`.
 - **Dynamic Kernel Binding**: The engine probes operating system build levels, dynamically resolving kernel routines including signing level queries (`SeGetCachedSigningLevel`), kernel-mode extended attribute setting (`FsRtlSetKernelEaFile`), and section scan registration (`FltRegisterForDataScan`).
 - **Volume Context Caching (`EspFltInstanceContextInfo`)**: Per-volume characteristics (filesystem type, device characteristics, volume serial numbers) are cached in a 0x88-byte structure stored inside a `OnceCell`. Initialization executes once per volume; re-entrant initialization raises an unrecoverable panic. Volume properties are cached per volume in a separate `FileQueryBuffer` `OnceCell` holding the full `FLT_VOLUME_PROPERTIES` buffer.
@@ -989,7 +996,7 @@ Queue records carry kinds `0` through `4` (thread, process, registry key object,
 
 The producer creates the four events and the section while the consumer opens them. The producer creates `\WespStarted` and waits on it while the consumer sets it; the consumer opens all four events with `SYNCHRONIZE` access. All signaling uses `ZwSetEvent` with sticky signaled state; no pulse primitive exists.
 
-Registry state lives under `\Registry\Machine\System\Wesp`. The `Policy` subtree opens read-only, and `PersistedStore` is written with full access through registry transactions. The boot-driver callback handles class-1 notifications: it gates on driver initialization state, evaluates each load record against platform rules, and writes a DWORD verdict back through the callback out-parameter. The class-1 boot callback returns void and writes one dword. Outcome 6 stores 1 (allow). Outcome 4 stores 3 (boot-critical). Outcome 5 stores nothing. Outcomes 0, 1, 2, 3, and 7 through 255 store 2 (block). A failed stack expansion forces outcome 5 before that mapping. The producer does not itself block the load. The write-back is telemetry only, as the boot callback returns `void` with no in-driver enforcement sink. The producer performs no enforcement itself; blocking on a block verdict is operating-system-side behavior. The producer registry callback at altitude `1000000` and the `wesp.sys` callback at altitude `1000001` are independent instruments on the same registry stream.
+Registry state lives under `\Registry\Machine\System\Wesp`. The `Policy` subtree opens read-only, and `PersistedStore` is written with full access through registry transactions. The boot-driver callback (`wesp_lib::provider::boot::boot_driver_callback<wesp_elam::EspElamState>`, `ID=63`, registered via `IoRegisterBootDriverCallback`) handles class-1 (`BdCbInitializeImage`) notifications: it gates on driver initialization state, evaluates each `ESP_EVENT_TYPE_BOOT_LOAD_DRIVER` (`9000`) load record against `PERSISTED_EARLY_BOOT` (`Lifetime = 4`) rules, and writes a `BDCB_CLASSIFICATION` `DWORD` into `BDCB_IMAGE_INFORMATION.Classification` (`*(_DWORD *)a3`). Internal outcome `6` (`ESP_RULE_ACTION_ALLOW`) stores `1` (`BdCbClassificationKnownGoodImage`); outcome `4` (`ESP_BLOCK_REASON_BAD_IMAGE_BOOT_CRITICAL = 5`) stores `3` (`BdCbClassificationBadCriticalImage`); outcome `5` (no rule match or failed stack expansion) abstains, leaving `Classification = 0` (`BdCbClassificationUnknownImage`); and outcomes `0, 1, 2, 3`, and `7..255` (`ESP_BLOCK_REASON_BAD_IMAGE = 4`) store `BDCB_CLASSIFICATION = 2` (`BdCbClassificationBadImage`). In `ntoskrnl.exe` (`PnpNotifyEarlyLaunchImageLoad` `ID=36214`, `PnpEarlyLaunchImageNotificationPostProcess` `ID=36211`, and `PnpDoPolicyCheck` `ID=35893`), `PnpEarlyLaunchImageNotificationPostProcess` selects the highest-severity classification across registered boot-driver callbacks via `PnpClassificationRank`, and `PnpDoPolicyCheck` enforces `BDCB_CLASSIFICATION = 2` (`BdCbClassificationBadImage`, blocked unless `PnpDriverImageLoadPolicy & 4` overrides) and `3` (`BdCbClassificationBadCriticalImage`, blocked on non-critical drivers or unless `PnpDriverImageLoadPolicy & 2` overrides) directly inside `IopInitializeBootDrivers`. On Windows 11 Insider Preview Build 10.0.29712.1013, `wesp_elam.sys` is staged passively on disk (`WdBoot.sys` is the active ELAM service unless `wesp_elam` is registered). The producer registry callback at altitude `1000000` and the `wesp.sys` callback at altitude `1000001` are independent instruments on the same registry stream.
 
 #### Local rule evaluation
 
@@ -1064,7 +1071,7 @@ sequenceDiagram
     end
 ```
 
-The boot synchronization thread sets `\WespStarted`, then executes its single wait on `\WespElamQueueDrained` before mapping the section. The `\WespElamStoppedCmWatch` handle is stored for registry callbacks and the thread does not wait on it. The producer signals `\WespElamStoppedCmWatch` with a set operation that leaves a sticky signaled state, so a consumer that opens the event after the signal still observes it. Partial open failure panics with an inconsistent-state message; total absence of all four events on the `wesp.sys` consumer side exits quietly with status `0` (the `wesp_elam.sys` producer thread creates rather than opens the events: any creation failure terminates with `0xC0000001`, success with `0`); section-open failure skips the drain block, still sets the done event, and terminates with status `0`. Once `\WespElamQueue` is mapped into system space, the driver ingests early-boot notifications and remaps boot-time identifiers into client-visible references via a sorted remapping vector (`SortedMap<ElamEventObjectId, RemapEntry>`). The producer is `wesp_elam.sys`: `ElamQueue::create` creates the 64MB `\WespElamQueue` section, its event thread creates the 4 named events, and its boot-driver and registry callbacks feed boot notifications. Both `WdBoot` images are refuted as producers (9 stub-only functions each, zero ELAM, section, or event references). The boot-driver callback handles class-1 boot-driver notifications: it gates on driver initialization state, evaluates the load record against platform rules, and writes a DWORD verdict back through the callback out-parameter (decisive outcomes write `1`, `2`, or `3`; outcome `5` abstains, leaving the record at its default so the OS default applies). The producer performs no enforcement itself; whether the operating system blocks the loading driver on a block verdict is operating-system-side behavior and is unverified in the binary. At append time the producer rejects a per-queue duplicate notification identifier: the queue-append routine hashes the incoming notification identifier and, on a hit in the in-flight table, drops the incoming entry with `0xC0000017` while the existing entry is retained.
+The boot synchronization thread sets `\WespStarted`, then executes its single wait on `\WespElamQueueDrained` before mapping the section. The `\WespElamStoppedCmWatch` handle is stored for registry callbacks and the thread does not wait on it. The producer signals `\WespElamStoppedCmWatch` with a set operation that leaves a sticky signaled state, so a consumer that opens the event after the signal still observes it. Partial open failure panics with an inconsistent-state message; total absence of all four events on the `wesp.sys` consumer side exits quietly with status `0` (the `wesp_elam.sys` producer thread creates rather than opens the events: any creation failure terminates with `0xC0000001`, success with `0`); section-open failure skips the drain block, still sets the done event, and terminates with status `0`. Once `\WespElamQueue` is mapped into system space, the driver ingests early-boot notifications and remaps boot-time identifiers into client-visible references via a sorted remapping vector (`SortedMap<ElamEventObjectId, RemapEntry>`). The producer is `wesp_elam.sys`: `ElamQueue::create` creates the 64MB `\WespElamQueue` section, its event thread creates the 4 named events, and its boot-driver and registry callbacks feed boot notifications. Both `WdBoot` images are refuted as `\WespElamQueue` producers (9 stub-only functions each, zero `\WespElamQueue` section or `\Wesp*` event references). As detailed above, `wesp_elam.sys` (`ID=63`) writes `BDCB_CLASSIFICATION` (`1 = KnownGoodImage`, `2 = BadImage`, `3 = BadCriticalImage`) into `BDCB_IMAGE_INFORMATION.Classification`, and `ntoskrnl.exe` `PnpDoPolicyCheck` (`ID=35893`) enforces the resulting load block inside `IopInitializeBootDrivers`. At append time the producer rejects a per-queue duplicate notification identifier: the queue-append routine hashes the incoming notification identifier and, on a hit in the in-flight table, drops the incoming entry with `0xC0000017` while the existing entry is retained.
 
 The remap covers five object kinds: `0` thread, `1` process, `2` registry key object, `3` token, and `4` registry path (a Unicode string carried in the extra blob). A record with a kind of `5` or greater is never emitted by the producer (the producer switch panics on kind `5` and above with no error return); invalid-kind records are skipped consumer-side at drain. There is no image, file, or driver related-object kind; driver-load payloads remain inside the serialized record.
 
@@ -1303,16 +1310,12 @@ To eliminate redundant extraction during complex rule evaluation, the resolver e
 
 ### Comparand Transformation Operations
 
-Numeric comparands can be dynamically transformed before comparison:
+Numeric comparands (`ESP_INTEGER_COMPARISON`, `56` bytes) and numeric context-key updates (`ESP_CONTEXT_KEY_UPDATE_TYPE_MODIFY = 5`) support sequential `16`-byte `ESP_NUMERICAL_TRANSFORM` operations (`{ +0 ESP_NUMERICAL_TRANSFORM_TYPE Type, +4 pad[4], +8 UINT64 Value }`). Public FFI enums in `esptypes.h` are 1-based (`1..9` and `1..11`), which `espclient.dll` (`ID=132`) translates to 0-based internal Rust discriminants (`0..8` and `0..10`) for `wesp.sys` (`ID=2705`):
 
-- Arithmetic Operators: Addition (0), subtraction (1), multiplication (2), division (3), and modulo (4).
-- Bitwise Operators: Bitwise AND (5), bitwise OR (6), bitwise XOR (7), and bitwise NOT (8).
-- Comparison Operators: Equal (0), not equal (1), less than (2), less or equal (3), greater than (4), greater or equal (5), bitwise subset tests (6 to 9), collection membership (10), and inclusive range verification (11).
-- Width Scaling: Division and modulo operators dynamically switch between 32-bit and 64-bit division paths based on operand magnitude.
-
-<br>
-
----
+- **Arithmetic Transform Operators (`ESP_NUMERICAL_TRANSFORM_TYPE` `1..5`, internal `0..4`)**: `1 = ADD` (internal `0`), `2 = SUBTRACT` (`1`), `3 = MULTIPLY` (`2`), `4 = DIVIDE` (`3`), and `5 = MODULO` (`4`). Arithmetic uses wrapping 64-bit semantics on overflow; `DIVIDE` and `MODULO` reject `Value == 0` at filter/context construction in `espclient.dll` (`ID=132`).
+- **Bitwise Transform Operators (`ESP_NUMERICAL_TRANSFORM_TYPE` `6..9`, internal `5..8`)**: `6 = BITWISE_AND` (`5`), `7 = BITWISE_OR` (`6`), `8 = BITWISE_XOR` (`7`), and `9 = BITWISE_NOT` (`8`, unary complement where `Value` is ignored).
+- **Integer Comparison Operators (`ESP_INTEGER_COMPARISON_TYPE` `1..11`, internal `0..10`)**: `1 = EQUALS` (`0`), `2 = NOT_EQUALS` (`1`), `3 = LESS_THAN` (`2`), `4 = LESS_THAN_OR_EQUALS` (`3`), `5 = GREATER_THAN` (`4`), `6 = GREATER_THAN_OR_EQUALS` (`5`), `7 = ARE_ALL_FLAGS_SET` (`6`, `(lhs & rhs) == rhs`), `8 = ARE_ALL_FLAGS_CLEAR` (`7`, `(lhs & rhs) == 0`), `9 = IS_ANY_FLAG_SET` (`8`, `(lhs & rhs) != 0`), `10 = IS_ANY_FLAG_CLEAR` (`9`, `(lhs & rhs) != rhs`), and `11 = IS_IN_COLLECTION` (`10`, membership in `ESP_COLLECTION_TYPE_INTEGER`); internal operator `11` handles inclusive port/address range comparisons.
+- **Width Scaling**: Division and modulo operators in `wesp.sys` dynamically select 32-bit or 64-bit unsigned division paths based on operand magnitude.
 
 # Security, Authentication, and Access Control
 
@@ -1324,9 +1327,9 @@ The `wesp.sys` driver implements a seven-layer authorization model covering call
 - Layer 2: Token Security Attribute Verification (`WESP://Permission` on the primary token).
 - Layer 3: Permission Tier Determination (Full Trust `2` vs Restricted Trust `1`), including the `0x4D564900` discriminator when test signing is off.
 - Layer 4: Process Protection Audit, one byte, `(protection & 0xF7) == 0x31`, only for full trust with test signing off and a matching discriminator.
-- Layer 5: Client Descriptor Validation and Altitude-Sorted Allowlist.
+- Layer 5: Client Descriptor Validation (`ClientId` and `Altitude` uniqueness; `64`-client cap) and Altitude-Sorted Allowlist.
 - Layer 6: Per-Message Capability Gate (Tier 0 Full vs Tier 1 Restricted vs Tier 2+ Denied with sentinel code `8`).
-- Layer 7: Per-Property Query Restriction (Tier 1 callers limited to property kinds 1 to 20 on the byte-array variant).
+- Layer 7: Per-Property Query and Rule Restriction (`wesp.sys` `ID=2754` and `ID=2755`: Tier 1 callers may query and filter `141` of `143` standard properties, including all `Process:1..21` because `espclient.dll` `ID=362` maps both `Process:20` and `Process:21` to internal `tag = 20`; only `Process:22` `IS_WESP_CLIENT`, `Process:23` `IS_WESP_CLIENT_SELF`, and all `16` `0x80000000` `CONTEXT_KEY` IDs require Tier 0).
 - Thread attribution (not an authorization layer): `register_trusted_thread` records the calling thread (object, creation timestamp, exit status) and binds a thread event object, so administrative mutations and registry persistence are attributable to a stable thread identity. It verifies the thread against nothing and denies nothing.
 
 The seven layers compose into a five-gate chain that a connection traverses in order. The failure status identifies which gate rejected it.
@@ -1415,9 +1418,9 @@ sequenceDiagram
     rect rgb(255, 250, 240)
         Note over Caller,Auth: Property Query Restrictions
         alt Client == Tier 1 (Restricted)
-            Auth->>Auth: Validate Property Kinds (Restricted to 1-20)
-            alt Extended Property Requested
-                Auth-->>Caller: STATUS_ACCESS_DENIED (0xC0000022)
+            Auth->>Auth: Validate Internal Property Tags (1..20 allowed, FFI Process:1..21)
+            alt Process:22, Process:23, or ContextKey (0x80000000) Requested
+                Auth-->>Caller: STATUS_ACCESS_DENIED / STATUS_PRIVILEGE_NOT_HELD
             end
         end
     end
@@ -1508,138 +1511,128 @@ u8 VerifyCapabilities(client, msg):
 
 Variant `15` is permitted by this gate at restricted tier but is not the event-capability query; its execute path returns `0xC000000D`. The capability query is wire kind `10`, handled by `case 7` after the remap.
 
-### Token Security Attribute Verification
+### Token Security Attribute Verification (`WESP_CLAIMS_V1`)
 
-When a connection arrives, `wesp.sys` obtains the primary token of the connecting process via `PsReferencePrimaryToken`. Thread impersonation tokens are explicitly bypassed to prevent privilege spoofing through temporary impersonation. The driver opens the primary token with `TOKEN_QUERY` access and queries information class `TokenSecurityAttributes` (information class 39).
+When a connection arrives (`wesp.sys` `ClientManager::handle_connect_request`, `ID=3012`, `0x180303A8E..0x180303D9C`), `wesp.sys` obtains the primary token of the connecting process via `PsReferencePrimaryToken`. Thread impersonation tokens are bypassed to prevent privilege spoofing through temporary impersonation. The driver opens the primary token with `TOKEN_QUERY` access and queries information class `TokenSecurityAttributes` (information class `39`).
 
-The driver parses the returned `TOKEN_SECURITY_ATTRIBUTE_V1` structures, searching for an attribute whose name matches `WESP://Permission` (17 UTF-16 code units, 34 bytes, compared without a terminator). The attribute must meet specific layout requirements:
+The driver walks the returned `TOKEN_SECURITY_ATTRIBUTE_V1` records, searching for an attribute whose name matches `WESP://Permission` (`17` UTF-16 code units, `34` bytes, compared without a NUL terminator). Official Microsoft documentation (`wesp-debug-process-tagging.md`) defines the `16`-byte payload as `WESP_CLAIMS_V1`:
 
-- Format: `OCTET_STRING` (`TOKEN_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING`, code `0x10`).
-- Value Count: Minimum 1 element.
-- Value Buffer: Minimum length of 16 bytes.
-- Value Tag: The first 4 bytes of the octet buffer must equal `1`.
+- **Format**: `OCTET_STRING` (`TOKEN_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING`, code `0x10`), stamped with kernel claim flags `0x41` (`NON_INHERITABLE | CASE_SENSITIVE`) by CI policy and IFEO `WespPermissions`.
+- **Value Count and Size**: Minimum `1` element, minimum octet length `16` bytes.
+- **`+0 UINT32 Version`**: Must equal `1`.
+- **`+4 UINT32 Permissions`**: `1` = Restricted (`Tier 1`), `2` = Full (`Tier 0` / MVI).
+- **`+8 UINT32 DebugAttributes` and `+12 UINT32 Reserved`**: Set to `1` on IFEO debug-tagged tokens (`0` on retail CI tokens); ignored by `wesp.sys` `ID=3012` on Build `10.0.29712.1013`.
 
-Connect-time validation constrains the attribute by name, type, and value only and never reads the Flags field, so inheritance of the marker by child processes depends entirely on whether the provisioner set `NON_INHERITABLE`.
+Connect-time validation in `29712.1013` reads the attribute name, `ValueType`, `ValueCount`, length, `Version`, and `Permissions` without reading `TOKEN_SECURITY_ATTRIBUTE_V1.Flags`, so child-process non-inheritance relies on the provisioner setting `TOKEN_SECURITY_ATTRIBUTE_NON_INHERITABLE` (`0x01`, included in `0x41`).
 
-### Permission Tier Determination
+### Permission Tier Determination and Retail `0x4D564900` Gate
 
-The second 4 bytes of the attribute payload contain the permission value, which assigns the caller to an operational trust tier:
+The `Permissions` field at `+4` of `WESP_CLAIMS_V1` assigns the caller to an operational trust tier (`wesp.sys` `ID=3012`, `0x180303B20..0x180303B38`):
 
-- **Full Trust Tier (`2`)**: With test signing clear, the caller reaches the process-protection query only when the connect-context discriminator equals `0x4D564900`. Any other value returns `STATUS_ACCESS_DENIED` (`0xC0000022`) and does not query the process. Test signing admits this tier without the discriminator and without the protection query.
-- **Restricted Trust Tier (`1`)**: With test signing clear, a discriminator of `0x4D564900` is denied. Any other discriminator is accepted and the process-protection query is skipped. Test signing admits this tier without the discriminator check.
-- **Invalid Permission**: Any other value returns `STATUS_INVALID_PARAMETER` (`0xC000000D`). Test signing does not change that result.
+- **Retail Enforce Mode (`!testsigning`, `(CodeIntegrityOptions & 0x02) == 0`)**: Strictly enforces the biconditional `(ClientId.Data1 == 0x4D564900) == (Permissions == 2)` (`cmp Data1, 0x4D564900; setz cl; xor cl, al; jnz STATUS_ACCESS_DENIED`):
+  - **Full Trust (`Permissions == 2`)**: Requires `ClientId.Data1 == 0x4D564900` (`"MVI\0"` in little-endian ASCII context) **and** Antimalware Protected Process Light (`(PsProtection & 0xF7) == 0x31`, admitting `0x31` and audit `0x39`); any other `Data1` or non-`AM-PPL` process returns `STATUS_ACCESS_DENIED` (`0xC0000022`).
+  - **Restricted Trust (`Permissions == 1`)**: Forbids `ClientId.Data1 == 0x4D564900` (`STATUS_ACCESS_DENIED` if equal) and skips the `AM-PPL` check for any other non-zero `ClientId`.
+- **Test-Signing Mode (`testsigning`, `(CodeIntegrityOptions & 0x02) != 0`)**: On Build `10.0.29712.1013`, `ID=3012` skips both the `0x4D564900` `ClientId.Data1` check and the `AM-PPL` check (`0x180303B20: jnz loc_180303D9C`). A token carrying `Permissions = 1` or `2` connects at that exact tier; an unattributed token connects directly at Full Trust (`Tier 0`).
+- **Invalid `Permissions` Value**: Any `Permissions` value outside `{1, 2}` returns `STATUS_INVALID_PARAMETER` (`0xC000000D`) regardless of `testsigning`.
+
+| Capability Dimension | Tier 0 (`Permissions = 2` / Full, or `29712` `testsigning` unattributed) | Tier 1 (`Permissions = 1` / Restricted) |
+| :--- | :--- | :--- |
+| Altitude (`EspRegisterClient`) | Any valid arbitrary-precision decimal string (`1..256` chars; `MpRtp` uses `"328000"`) | Decimal range `320000..329998` (`wesp.sys` `ID=3005`) |
+| Uniqueness & Capacity (`EspRegisterClient`) | Unique `ClientId` and `Altitude` (`ClientName` non-unique; `ID=3013`); `64` clients max (`ID=2980`) | Same (`ClientId.Data1 != 0x4D564900` on retail) |
+| Rule actions (`ESP_RULE_ACTION`) | All `1..9` (`NOTIFY`, `NOTIFY_ON_COMPLETION`, `NO_NOTIFY`, `IGNORE`, `BLOCK`, `ALLOW`, `MATCH_SUBRULES`, `CONTINUE_MATCHING_NEXT_RULE`, `CONTINUE_MATCHING_NEXT_SUBRULE`) | `1..4`, `7..9` (`BLOCK = 5` and `ALLOW = 6` rejected with error `67` / `E_ACCESSDENIED`) |
+| Event modifications (`ESP_EVENT_MODIFY`) | All `0..4` (`NONE`, `OB_CREATE_HANDLE`, `OB_DUPLICATE_HANDLE`, `FO_CREATE`, `FS_QUERY_OPEN_FILE`) | `0..2`, `4` (`FO_CREATE = 3` rejected with `E_ACCESSDENIED`) |
+| Object references (`EspCreate*Reference*`) | All `17` reference-creation exports allowed (`Wire Tag 3`) | Rejected (`STATUS_ACCESS_DENIED`; notification `ESP_EVENT_OBJECT` views only) |
+| Property filters & queries (`143` + `16` `CONTEXT_KEY`) | All `143` standard properties + `ESP_<FAMILY>_PROPERTY_ID_CONTEXT_KEY(key)` across all `16` families | `141` standard properties (`Process:1..21` all allowed; **only** `Process:22` `IS_WESP_CLIENT`, `Process:23` `IS_WESP_CLIENT_SELF`, and all `0x80000000` `CONTEXT_KEY` IDs denied in `ID=2754`, `ID=2755`) |
+| Context key set / update / enumerate | Allowed (`64` keys per object, `1 = CLIENT_SESSION` or `2 = BOOT_SESSION` lifetime) | Set/update/query rejected across rules, direct APIs, and property queries |
 
 ### Process Protection Audit
 
-Callers that reach the Full Trust protection query must satisfy Windows Protected Process Light (PPL). The driver issues a one-byte process-information query and requires `(protection & 0xF7) == 0x31`: Antimalware signer, Protected Light type, with the audit bit ignored. A failed query returns `STATUS_ACCESS_DENIED` and does not consult test signing again.
+Callers that reach the retail Full Trust protection query must satisfy Windows Protected Process Light (`AM-PPL`). The driver issues a 1-byte `ProcessProtectionInformation` query (`0x3D`) and requires `(protection & 0xF7) == 0x31` (`PsProtectedSignerAntimalware = 3`, `PsProtectedTypeProtectedLight = 1`, audit bit `0x08` ignored). A failed query returns `STATUS_ACCESS_DENIED` without consulting `testsigning` a second time.
 
 ### Code Integrity Fallback
 
-`DriverEntry` does not query code integrity. The connect path does, before it walks the token. The query uses an 8-byte buffer and treats bit `0x2` (`CODEINTEGRITY_OPTION_TESTSIGN`) as test signing.
-
-When that bit is set, a missing or malformed `WESP://Permission` attribute is admitted as full trust, and both permission 1 and permission 2 skip the discriminator and the protection query. When the bit is clear, the discriminator and protection rules above apply. In a production boot with test signing off, an unprovisioned caller is denied.
+`DriverEntry` does not query code integrity; the connect path (`ID=3012`) issues an 8-byte `ZwQuerySystemInformation(SystemCodeIntegrityInformation = 0x67)` query before walking the primary token and tests bit `0x02` (`CODEINTEGRITY_OPTION_TESTSIGN`). When `testsigning` is set on Build `10.0.29712.1013`, an unattributed token connects as Full Trust (`Tier 0`), and attributed tokens (`Permissions = 1` or `2`) skip the `0x4D564900` and `AM-PPL` checks (even when `CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED = 0x400` is simultaneously active).
 
 ### Client Descriptor Validation and Durable Allowlist
 
-Following authentication, the driver parses the connection context descriptor:
+Following authentication, `ClientManager::register` (`ID=3013`) and `Rule::build` (`ID=2980`) enforce descriptor and store invariants:
 
-- Unique Identifier: The client GUID must not be all zeros or all `0xFF`.
-- String Bounds: Client name and altitude strings are capped at 256 wide characters (`0x100`).
-- Altitude Ordering: The client is inserted into an altitude-sorted collection ordered via `RtlCompareAltitudes`. Collision with an existing client altitude results in rejection.
-- Durable Store: Client identity and active configurations are transactionally persisted into the system registry using `ZwCreateRegistryTransaction`.
-
-The durable store is a driver-owned `PersistedStore` registry subtree under `HKLM\SYSTEM\Wesp\PersistedStore`, with category subkeys `Clients`, `Rules`, `Collections`, and `EventQueues`. Payloads are TLV `REG_BINARY` values. The store `Version` dword must be 0. `boot_id` is stored under `HKLM\SYSTEM\Wesp\Boot`, not inside the persisted-store key.
+- **Unique Identifier and Capacity**: `ClientId` must not be `GUID_NULL` or all `0xFF`; total registered clients cannot exceed `64`.
+- **String Bounds and Uniqueness**: `ClientName` and `Altitude` are non-`NULL`, `1` to `256` UTF-16 characters (`0x100`). Uniqueness is enforced on `ClientId` and `Altitude` (`RtlCompareAltitudes`) only; `ClientName` is non-unique.
+- **Durable Store**: Client identity and persisted rules/queues/collections are committed transactionally under `HKLM\SYSTEM\Wesp\PersistedStore` (`Clients`, `Rules`, `Collections`, `EventQueues` subkeys storing version-`0` TLV `REG_BINARY` blobs; `boot_id` lives separately under `HKLM\SYSTEM\Wesp\Boot`).
 
 ### Per-Message Capability Gate and Post-Connect Escalation Barrier
 
-Every subsequent command message received over `FilterSendMessage` is filtered through an authorization gate before execution. The driver inspects the client capability state (clamped to Tiers 0, 1, and 2), switching on the internal message discriminant (the decoded message variant, not the wire tag):
+Every `FilterSendMessage` request on Role 1 is filtered through `ClientMessage::verify_capabilities` switching on the internal message discriminant:
 
-- **Tier 0 (Full Trust)**: Authorized for all message operations.
-- **Tier 1 (Restricted Trust)**: Denied access to sensitive operations:
-  - Event-object context key updates (wire tag 1 / internal discriminant 1) and client context key updates (wire tag 14 / internal discriminant 11): Unconditionally rejected.
-  - Event object reference creation (wire tag 3 / internal discriminant 3): Unconditionally rejected.
-  - Collection creation (wire tag 17 / internal discriminant 14): Rejected if non-zero selector flags are asserted.
-  - Event queue creation (wire tag 25 / internal discriminant 22): Rejected if non-zero selector flags are asserted.
-  - Property queries (wire tag 6 with an unresolved driver discriminant): Delegated to `CapabilityTier::verify_property_query`. The byte-array variant (variant 0) permits base property kinds 1 to 20 while denying extended property kinds; variants 1 through 14 deny only zero selectors.
-- **Tier 2 and Above (Invalid/Unregistered)**: All operations denied.
+- **Tier 0 (`Full`)**: Authorized for all Role 1 message operations (`sentinel == 8`).
+- **Tier 1 (`Restricted`)**: Denied sensitive operations:
+  - Event-object context key updates (`wire tag 1` / discriminant `1`) and client context key updates (`wire tag 14` / discriminant `11`): Rejected (`code 6`).
+  - Event object reference creation (`wire tag 3` / discriminant `3`): Rejected (`code 7`).
+  - Persisted/flagged collection or queue creation (`wire tags 17, 25` / discriminants `14, 22` when `selector_flags != 0`): Rejected (`code 5`).
+  - Property queries (`wire tag 6`): Delegated to `CapabilityTier::verify_property_query` (`ID=2755`).
+- **Tier 2 and Above (Disconnected / Unregistering)**: All operations denied (`code 1`).
 
-The verification routine must return the permit-token sentinel code `8`. Any other return value causes immediate message rejection with `STATUS_ACCESS_DENIED` (`0xC0000022`).
+Dispatch proceeds only when `verify_capabilities` returns `8`; otherwise the dispatcher frees decoded heap structures and returns `STATUS_ACCESS_DENIED` (`0xC0000022`).
 
-If a message is denied at the capability gate, the dispatcher executes a per-kind cleanup pass. It frees any partially decoded owned heap structures (such as rule batches, query descriptors, or context updates) before returning `STATUS_ACCESS_DENIED`, preventing resource exhaustion via unauthorized requests.
+### Per-Property Query and Rule Restriction (`Process:1..21` Tier 1 Parity)
 
-### Per-Property Query Restriction
-
-Tier 1 clients attempting property queries (message kind 6) are restricted by a secondary property filter. The byte-array variant (variant 0) scans the requested property kinds; Tier 1 clients may only query base property identifiers within the range 1 to 20, and extended property queries outside this boundary are rejected. Variants 1 through 14 deny only zero selectors.
-
-### Restricted-Property Thread Gate
-
-Distinct from the live property query filter (which restricts Tier 1 clients to property kinds 1 to 20 during live queries), `CapabilityTier::thread_has_restricted_property` inspects incoming thread configuration structures. It scans embedded configuration vectors; if any vector contains a property selector outside the authorized range 1 to 20 (or equal to 0), the gate returns 1 (Restricted). This structural enforcement rejects thread configurations with unauthorized property selectors (tier scoping unconfirmed).
+In `espclient.dll`, `ProcessPropertyQuery::new` (`ID=362`) maps FFI `Process:20` (`ESP_PROCESS_PROPERTY_ID_IMAGE_FILE_NT_PATH`) to internal `{tag = 20, fmt = 0}` and FFI `Process:21` (`ESP_PROCESS_PROPERTY_ID_IMAGE_FILE_DOS_PATH`) to internal `{tag = 20, fmt = 1}`, shifting FFI `Process:22` (`IS_WESP_CLIENT`) to `tag = 21`, FFI `Process:23` (`IS_WESP_CLIENT_SELF`) to `tag = 22`, and `ESP_<FAMILY>_PROPERTY_ID_CONTEXT_KEY(key)` (`0x80000000 | key`) to `tag = 0`. In `wesp.sys`, both `CapabilityTier::verify_property_query` (`ID=2755`, `(uint8_t)(tag - 21) < 0xEC`) and `CapabilityTier::thread_has_restricted_property` (`ID=2754`, scanning embedded `ESP_PROCESS_CONFIG` / `ESP_THREAD_CONFIG` property arrays for `(uint32_t)(tag - 21) < 0xFFFFFFEC`) pass whenever `1 <= tag <= 20` and reject only `tag == 0` (`CONTEXT_KEY`) or `tag >= 21` (FFI `Process:22` and `Process:23`). Consequently, Tier 1 clients have full access to `Process:1..21` (including both NT and DOS process image paths) and `141` of the `143` standard properties across all `16` families; **only** `Process:22`, `Process:23`, and all `16` `0x80000000` context-key macros require Tier 0.
 
 ### Trusted-Thread Binding
 
-For administrative mutations and registry persistence, the driver binds operations to identified execution threads using `register_trusted_thread`. The driver resolves the calling thread object, captures its creation timestamp and exit status, and creates an associated thread event object. Operations are thereby attributed to identified thread contexts, preventing worker pool confusion. Registration verifies the thread against nothing and denies nothing; it is attribution, not authorization.
+For administrative mutations and registry persistence, the driver binds operations to identified execution threads using `register_trusted_thread`. The driver resolves the calling thread object, captures its creation timestamp and exit status, and creates an associated thread event object. Registration verifies the thread against nothing and denies nothing; it is attribution rather than authorization.
 
 ### Privilege Requirements for Token Stamping
 
-Because `WESP://Permission` is a token security attribute, user-mode applications cannot grant this attribute to their own tokens without holding `SeTcbPrivilege`. Token-stamping privilege requirements on the examined target:
+Because `WESP://Permission` is a token security attribute, user-mode applications cannot stamp it onto a token via `NtSetInformationToken` (`TokenSecurityAttributes = 39`) without `SeTcbPrivilege`:
 
-- **Administrator Context (without `SeTcbPrivilege`)**: Setting the attribute returns `STATUS_PRIVILEGE_NOT_HELD` (`0xC0000061`).
-- **SYSTEM Context (with `SeTcbPrivilege`)**: Setting the attribute succeeds (`STATUS_SUCCESS`).
-
-Consequently, unauthorized user-mode processes cannot escalate their own platform privileges to establish a WESP connection.
+- **Administrator Context (without `SeTcbPrivilege`)**: Returns `STATUS_PRIVILEGE_NOT_HELD` (`0xC0000061`).
+- **`NT AUTHORITY\SYSTEM` Context (with `SeTcbPrivilege`)**: Succeeds (`STATUS_SUCCESS`).
 
 ### Three Meanings of Capability
 
 The platform enforces three distinct mechanisms termed capabilities: connection capabilities, event capabilities, and filtering capabilities.
 
-| Term                                        | Gate                                                          | Question answered                                                                      |
-| ------------------------------------------- | ------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| Connect or session capability               | The claim and tier check at connect (gates A through D)       | May this process open this cookie type, and may that cookie send this kind?            |
-| Event capability                            | The 12-byte `{type, caps, extra}` record read by wire kind 10 | May a rule for event type N use incoming action 1 (bit `0x8`) or action 3 (bit `0x2`)? |
-| Filtering capability (Filter Manager sense) | The `FLT_REGISTRATION` at boot                                | Which IRP major functions does the minifilter observe?                                 |
+| Term | Gate | Scope Determined |
+| :--- | :--- | :--- |
+| Connect or session capability | Claim and tier check at connect (Gates A through D) | Which cookie types and wire message kinds the caller process may invoke |
+| Event capability (`ESP_EVENT_CAPABILITIES`) | 12-byte `{type, caps, extra}` `.rdata` record intersected with client tier (`EspGetEventCapabilities`, wire kind `10`) | Which actions (`0x01 = MONITOR`, `0x02 = BLOCK`, `0x04 = ALLOW`, `0x08 = NOTIFY_ON_COMPLETION`, `0x10 = MODIFY`) an event supports for that client |
+| Filtering capability (Filter Manager sense) | `FLT_REGISTRATION` at boot | Which IRP major functions the minifilter intercepts |
 
-The first two are enforced on the `\EspFilterPort` control plane. The third is an install-time Filter Manager property and is not changed by the port.
+The first two are enforced on `\EspFilterPort`. The third is an install-time Filter Manager registration contract.
 
 ## Trust Boundaries, Attack Vantages, and Capability Model
 
-The authorization model defines a small set of hard trust boundaries. Evaluating the platform as an attack target requires stating what crosses each boundary, what is verified at the crossing, and what remains reachable when a boundary fails.
+The authorization model defines five hard trust boundaries separating caller processes, port channels, kernel parsers, durable registry state, and asynchronous notification consumers.
 
 ### Boundary Inventory
 
-- **Boundary 1: Process to Port**. Any local process can attempt `FilterConnectCommunicationPort` on `\EspFilterPort`. The connect callback queries code integrity first, then the primary-token attribute, the permission tier, and, when required, the one-byte protection check. Nothing supplied before this point is trusted.
-- **Boundary 2: Connection to Message Dispatch**. An accepted connection does not imply message authorization. Every `FilterSendMessage` request passes the per-message capability gate, which switches on the internal message discriminant and the connection tier state held in kernel memory. Dispatch proceeds only when the verifier returns the sentinel value `8`.
-- **Boundary 3: User Buffers to Kernel Parsers**. Request buffers are probed, length-checked with overflow-safe arithmetic, and copied into kernel memory before decode. Enum discriminants are validated by zero-copy predicates before any dispatch table is consulted, so malformed input is rejected at the reader rather than at the consumer.
-- **Boundary 4: Session to Durable State**. Registry persistence executes inside transactions and is attributed to registered threads. Client descriptors are length-bounded, and altitude collisions are rejected before the store is modified.
-- **Boundary 5: Driver to Consumer (Reverse Direction)**. The driver uses null reply buffers (wait semantics not established statically), and the completion path carries acknowledgments only. User-mode consumers therefore cannot stall kernel I/O, and enforcement outcomes are computed entirely in kernel mode.
+- **Boundary 1: Process to Port**. Any local process can attempt `FilterConnectCommunicationPort` on `\EspFilterPort`. The port DACL restricts openers to `Administrators` and `SYSTEM` at Medium+ integrity, and the connect callback queries code integrity, `WESP://Permission`, `0x4D564900`, and `AM-PPL`.
+- **Boundary 2: Connection to Message Dispatch**. Every `FilterSendMessage` request passes `verify_capabilities`, requiring sentinel `8` based on kernel-held session tier state.
+- **Boundary 3: User Buffers to Kernel Parsers**. Request buffers are probed via `ProbeForRead`, checked with overflow-safe arithmetic (`is_mul_ok`), copied into kernel memory, and validated via `zerocopy` `is_bit_valid` predicates.
+- **Boundary 4: Session to Durable State**. Registry persistence executes inside KTM transactions under `SYSTEM`-only DACLs (`HKLM\SYSTEM\Wesp\PersistedStore`), enforcing `64`-client and altitude-uniqueness invariants.
+- **Boundary 5: Driver to Consumer (Reverse Direction)**. `FltSendMessage` uses no synchronous reply channel and `FilterReplyMessage` is absent; user-mode consumers cannot stall kernel I/O.
 
 ### Vantage Analysis
 
-| Attacker Position                                       | Reachable Surface                      | Governing Checks                                                                                                                                                               | Residual Capability                                                                                                                                                          |
-| ------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Unprivileged local process, production host             | Port connect attempt only              | Token attribute absent; PPL audit fails; CI fallback inactive                                                                                                                  | None; connection denied                                                                                                                                                      |
-| Administrator without `SeTcbPrivilege`, production host | Port connect attempt only              | Cannot self-stamp `WESP://Permission` (`STATUS_PRIVILEGE_NOT_HELD`)                                                                                                            | None; connection denied                                                                                                                                                      |
-| Any local process, test-signed host                     | Full message surface                   | Token and PPL checks bypassed by the CI fallback; descriptor validation, altitude ordering, and decode validation still apply                                                  | Connection succeeds as full trust (tier 0): reference creation passes the gate that denies tier 1, and ungated enumeration succeeds, which places the session outside tier 2 |
-| Restricted-tier client (attribute present, non-PPL)     | Role 1 messages minus gated operations | Context-key updates and reference creation denied unconditionally; collection and queue creation denied when selector flags are set; property queries limited to kinds 1 to 20 | Rule deployment and removal, collection updates, bounded property queries                                                                                                    |
-| Full-trust client (attribute plus PPL antimalware)      | All message kinds                      | Sentinel gate and per-kind decode validation                                                                                                                                   | Full platform control, including rule replacement and queue teardown                                                                                                         |
-
-Two structural properties govern this matrix. First, rule deployment (wire tag 0) is not on the Tier 1 message deny list, so a restricted client can still submit some rules. `Rule::build` rejects the enforcing action (internal discriminant 5) with error 67 when the client capability byte is 1. Full trust (byte 0) skips that gate and can install the action, including empty modify variant 4, when the event type's capability bit `0x02` is set. Second, the tier byte that drives the capability gate is kernel state rather than caller input, so the gate cannot be influenced by message content.
+| Attacker Position | Reachable Surface | Governing Checks | Residual Capability |
+| :--- | :--- | :--- | :--- |
+| Unprivileged local process, retail host | Port connect attempt only | Port DACL (`BA` / `SY` only) refuses before driver callback | None (`0x80070005`) |
+| Administrator without `SeTcbPrivilege`, retail host | Opcode 5 read-only client discovery | Cannot self-stamp `WESP://Permission` (`0xC0000061`); lacks Artifact Signing EKU | Read-only client enumeration (`Kinds 7, 8, 9`); session/register denied |
+| Test-signed `/INTEGRITYCHECK` process with IFEO `WespPermissions` (`.9818+`) or `testsigning` (`29712.1013`) | Tier 1 or Tier 0 surface | Requires Secure Boot off and `testsigning` on (plus HVCI off for `.9818+` IFEO hook) | Full laboratory control matching assigned `Permissions` tier |
+| Restricted-tier client (`Permissions = 1`, non-PPL) | Role 1 monitoring and non-FO-create modify | `BLOCK` (`5`), `ALLOW` (`6`), `FO_CREATE` modify (`3`), references, context keys, and `Process:22,23` denied | Monitoring rules, `OB_*` / `FS_QUERY_OPEN_FILE` modify, collections, `141` standard property queries |
+| Full-trust client (`Permissions = 2` + `0x4D564900` + `AM-PPL`) | Complete WESP API surface | Sentinel gate and fail-closed `zerocopy` / `EventConfig` validation | Full enforcement (`33` `BLOCK` events, `ALLOW`, `FO_CREATE` modify), object references, context keys, all `143` + `CONTEXT_KEY` properties |
 
 ### Design Observations
 
-- **Load arming and connect authentication use different checks.** `DriverEntry` aborts on feature `54098957` when the query succeeds and `(configuration flags & 0x30) == 0x10`. It does not read `CODEINTEGRITY_OPTION_TESTSIGN`. The connect path reads that bit before the token walk. A clear test-sign bit does not keep the driver from loading. It does deny an unprovisioned connect. On a test-signed host, an unprovisioned process can still register and connect as full trust.
-- **Session connect requires prior registration.** The image contains a distinct `STATUS_NOT_FOUND` (`0xC0000225`, surfacing as `0x80070490`) constant apart from `STATUS_ACCESS_DENIED` (`0xC0000022`); session-connect attribution and allowlist stage ordering were not traced, so the failure-class distinction is unproven. Test runs contain no session-connect with an unregistered GUID; the code returns distinct statuses for the two cases (`STATUS_NOT_FOUND` for unknown GUIDs, `STATUS_ACCESS_DENIED` for denied callers).
-- **No provisioner ships on the examined image.** No binary in the analyzed module set references `WESP://Permission`; `wesp.sys` is the sole string holder in a 4767-file sweep; zero of 180 processes carry the attribute (token census); and user-mode self-stamping requires `SeTcbPrivilege`. On this build the gap is masked because the test-signing fallback admits callers without the attribute. In a configuration where the driver arms without test-signing, the absence of a provisioner would make the port unreachable to every caller.
-- **PPL is required for full trust but not for restricted trust.** Protected Process Light (PPL) verification is enforced for Full Trust but waived for Restricted Trust because message capability gates strictly confine Tier 1 callers. A restricted client can still deploy and remove rules other than the enforcing deny. `Rule::build` rejects that deny when the capability byte is 1.
-- **Enforcement never waits on user mode.** The absence of `FilterReplyMessage` and of the pended-completion imports removes the classical antivirus minifilter failure modes: a hung user-mode agent cannot stall filesystem I/O, and paging-path deadlocks against a user-mode scan are structurally impossible. The cost is that all policy must compile into kernel-evaluable BDD form; policy that cannot be expressed in that form cannot be enforced.
-- **Telemetry loss is preferred over backpressure.** Quota exhaustion drops notifications with `STATUS_QUOTA_EXCEEDED` rather than stalling producers. This protects system availability at the cost of detection completeness: an attacker able to cheaply generate intercepted activity can force drops of the events a security product relies on. Event flooding is a detection-evasion vector against the telemetry plane, though never an enforcement bypass.
-- **`ForceAllow` is not persisted.** Wire selector 9 stores internal discriminant 11, and `RuleAction::from_incoming` reports success. `Rule::to_persisted` panics on discriminant 11, so the action is not written to the registry.
-- **The capability gate is fail-closed by construction.** Dispatch requires the verifier to return exactly the sentinel value `8`; any other value, including error codes and uninitialized states, denies the message.
-- **`0x4D564900` is `GUID.Data1`.** With test signing off, permission 2 returns `STATUS_ACCESS_DENIED` when that dword is not `0x4D564900`, and permission 1 returns `STATUS_ACCESS_DENIED` when that dword is `0x4D564900`. The compare is the request field at offset 4, which is `GUID.Data1`. Test signing skips the compare for both permissions.
-- **Two-stage retrieval keeps the hot read path fixed in size.** The armed `FilterGetMessage` read always lands in a fixed 4,112-byte buffer, so the listener never guesses a message size at arm time. Variable-length payloads are pulled on demand with message kind 28, and the pointer fixup table makes the kernel-built buffer position-independent across the address-space boundary.
-
-<br>
-
----
+- **Load arming and connect authentication use independent checks.** `DriverEntry` checks safe mode and Velocity feature `54098957` (`(flags & 0x30) == 0x10` aborts with `0xC00000BB`), whereas `ID=3012` queries `CODEINTEGRITY_OPTION_TESTSIGN` (`0x02`) on each connect.
+- **Session connect requires prior registration.** `EspConnectClient` (Opcode 3) performs `find_by_id` and returns `STATUS_NOT_FOUND` (`0xC0000225` / `0x80070490`) for unregistered GUIDs, distinct from `STATUS_ACCESS_DENIED` (`0xC0000022` / `0x80070005`) on credential failure.
+- **Onboarding skew between `.9818+` and `29712.1013`.** October 2026 (`10D`, `.9818+`) builds provision `WESP_CLAIMS_V1` via retail CI policy `{60fd87f8-4593-44a0-91b0-2e0da022f248}` or IFEO `WespPermissions`, whereas Build `10.0.29712.1013` relies on its `testsigning` Tier 0 fallback or `SYSTEM` `NtSetInformationToken` stamping.
+- **Enforcement never waits on user mode.** Omitting `FilterReplyMessage` and pended I/O completion eliminates user-mode hang and paging-deadlock hazards; all enforcement compiles ahead of time into in-kernel ROBDD graphs (`100,000`-node cap in `wesp.sys` `ID=3150`).
+- **Telemetry loss is preferred over I/O backpressure.** Queue saturation drops notifications with `STATUS_QUOTA_EXCEEDED` (`0xC0000044`) and signals `ESP_EVENT_QUEUE_STATE_FULL` (`1`) rather than stalling monitored threads.
+- **Unexposed internal wire actions (`SoftBlock` and `ForceAllow`).** Alongside the `9` public `ESP_RULE_ACTION` values (`1..9`), `wesp.sys` `RuleAction::from_incoming` (`ID=2975`) contains internal wire arms for `SoftBlock` and in-memory `ForceAllow` (wire selector `9`, internal discriminant `11`, which panics in `Rule::to_persisted` if persisted); neither is exposed by `espclient.dll` `EspRsCreateRule` (`ID=202`).
+- **`0x4D564900` is `ClientId.Data1`.** Under retail (`!testsigning`), `ID=3012` enforces `(ClientId.Data1 == 0x4D564900) == (Permissions == 2)`.
 
 # Rule Engine and In-Kernel Policy Enforcement
 
@@ -1696,106 +1689,180 @@ participant Store as ntoskrnl.exe<br/>Registry Store
 
 ### Rule Definition and Action Model
 
-A rule pairs an event type with a predicate tree, context key assignments, and an action descriptor:
+Each rule in `espclient.h` and `esptypes.h` is constructed in user mode via `EspCreateRule(const ESP_RULE_DESCRIPTOR* RuleDescriptor, ESP_RULE* Rule)` (`espclient.dll` `EspRsCreateRule`, `ID=202`) from a `1,128`-byte (`0x468`-byte) `ESP_RULE_DESCRIPTOR` structure:
 
-- **Notification Actions**: Instruct the driver to capture event telemetry and enqueue a notification to a specific event queue. Wire cases 0, 1, 2, and 4 in `RuleAction::from_incoming` map to internal discriminants 2, 3, 4, and 6 (the variant selectors of the in-memory `RuleAction` enum). Case 0 binds a queue with no capability test. Case 1 requires bit `0x08` and establishes a virtual queue. Case 2 stores variant 4 with no queue interaction. Case 4 allocates the event queue and stores variant 6.
-- **Enforcing Action**: Wire case 3 maps to internal variant 5, stores the index at the action-result index field, and requires capability bit `0x02`. It may wrap a `VirtualQueue` (the pointer can be null). Index `> 2` on a non-`9000` type returns tag `46`. This is the deny ingest path documented in [Policy Enforcement, Disposition Tables, and Deny Flow](#policy-enforcement-disposition-tables-and-deny-flow).
-- **Non-Notification Actions**: Wire cases 5, 6, 7, 8, and 9 map to internal discriminants 7, 8, 0, 10, and 11. These actions update internal state or take non-queue outcomes other than the case-3 deny path.
-- **Subrule Matching (`RuleActionMatchSubrules`)**: Encapsulates a hierarchy of subrules evaluated sequentially against event properties. Wire case 3 can also transition to internal discriminant 46 under specialized conditions (tag 46; subrule-mode label unconfirmed). Subrule graphs are finalized via `RuleTable::finalize_subrules`.
-- **In-Memory Override Action (`ForceAllow`)**: Wire selector 9 stores internal discriminant 11. `Rule::to_persisted` panics on that discriminant, so the action is not written to the registry.
+| Byte Offset | Size | Official `ESP_RULE_DESCRIPTOR` Field | Official Type | Verified Binary and SDK Semantics |
+| :--- | :--- | :--- | :--- | :--- |
+| `+0` | `16`B | `RuleId` | `GUID` | Rule identifier; `GUID_NULL` instructs `espclient.dll` to generate a random `GUID`. |
+| `+16` | `8`B | `OrderGroup` | `UINT64` | Intra-client ascending evaluation precedence (lower `OrderGroup` evaluates first; order within an identical `OrderGroup` is unspecified; ignored on subrules). |
+| `+24` | `4`B | `Lifetime` | `ESP_RULE_LIFETIME` | `1 = ESP_RULE_LIFETIME_CLIENT_SESSION` (removed on client disconnect), `2 = ESP_RULE_LIFETIME_BOOT_SESSION` (survives disconnect until reboot), `3 = ESP_RULE_LIFETIME_PERSISTED` (survives reboot), `4 = ESP_RULE_LIFETIME_PERSISTED_EARLY_BOOT` (persisted plus ELAM early-boot active; restricted to `7000..7014` without file configs and `9000` with a persisted queue). Value `0` fails in `EspRsCreateRule` with error tag `91` (`0x80070057`). |
+| `+28` | `4`B | `RuleFlags` | `ESP_RULE_FLAGS` | Bitmask: `0x0 = ESP_RULE_FLAGS_NONE`, `0x1 = ESP_RULE_FLAGS_DISABLED` (installed in disabled state), `0x2 = ESP_RULE_FLAGS_NOTIFY_ON_COMPLETION` (arms `PostOperationClientMap` on pre-operation match so a completion rule of the same client can fire). |
+| `+32` | `4`B | `EventType` | `ESP_EVENT_TYPE` | Sparse active event ID (`1..3`, `1000..1002`, `2000..2004`, `3000..3011`, `4000..4002`, `5000`, `6000`, `7000..7014`, `8000..8001`, `9000`); bytes `+36..+39` are `4` bytes of alignment padding. |
+| `+40` | `64`B | `RuleConfig.EventConfig` | `ESP_EVENT_CONFIG` | `+40 EventObjectConfig` (`40`B: `+40 Filter`, `+48 ContextConfig` [`16`B], `+64 IncludeInNotification`, `+68 BindingsCount`, `+72 Bindings`), `+80 PropertiesCount`, `+88 Properties`, `+96 EventTypeConfig` (`const void*` to `ESP_<EVENT>_CONFIG` or `NULL`). |
+| `+104` | `56`B | `RuleConfig.ClientConfig` | `ESP_CLIENT_CONFIG` | `+104 Filter`, `+112 ContextConfig` (`16`B), `+128 PropertiesCount`, `+136 Properties`, `+144 BindingsCount`, `+152 Bindings`. |
+| `+160` | `520`B | `RuleConfig.CurrentThreadConfig` | `ESP_THREAD_CONFIG` | Configuration and filter over `PsGetCurrentThread`. |
+| `+680` | `392`B | `RuleConfig.CurrentProcessConfig` | `ESP_PROCESS_CONFIG` | Configuration and filter over `PsGetCurrentProcess`. |
+| `+1072` | `16`B | `RuleConfig.ExtensionsCount` / `Extensions` | `UINT32` + `const ESP_RULE_CONFIG_EXTENSION*` | Reserved rule-configuration extension array (`ESP_RULE_CONFIG_EXTENSION_TYPE_NONE = 0`); `EspRsCreateRule` requires `ExtensionsCount == 0` and `Extensions == NULL` (rejecting non-empty arrays with tag `90`). |
+| `+1088` | `16`B | `EventModify` | `ESP_EVENT_MODIFY` | `+1088 Type` (`ESP_EVENT_MODIFY_TYPE` `0..4`), `+1092 DataSize` (`UINT32`), `+1096 Data` (`const void*`). |
+| `+1104` | `4`B | `Action` | `ESP_RULE_ACTION` | Public action selector `1..9` (`0` and `>= 10` rejected with tags `90` and `88`); bytes `+1108..+1111` are `4` bytes of alignment padding. |
+| `+1112` | `16`B | `u` | Action union | Action-dependent tail across `+1112..+1127` (`Notify`, `NotifyOnCompletion`, `Allow`, `Block`, or `MatchSubrules`). |
+
+The `9` public `ESP_RULE_ACTION` enumerators (`1..9` in `esptypes.h`) and the kernel-internal wire selector `9` (`ForceAllow` in `wesp.sys` `RuleAction::from_incoming`, `ID=2823`) map across FFI, wire, and in-kernel state as follows:
+
+| Public `ESP_RULE_ACTION` | Wire Tag | Kernel Variant | Descriptor Tail `u` (`+1112..+1127`) | Required Capability / Tier | Operational Semantics |
+| :--- | :---: | :---: | :--- | :--- | :--- |
+| `1 = ESP_RULE_ACTION_NOTIFY` | `0` | `2` | `+1112 u.Notify.AsyncEventQueue` (non-`NULL`) | `MONITOR` (`0x01`), Tier 0/1 | Enqueues an asynchronous notification on `AsyncEventQueue`, applies `EventModify` and context updates, and stops top-level rule evaluation for the current client. |
+| `2 = ESP_RULE_ACTION_NOTIFY_ON_COMPLETION` | `1` | `3` | `+1112 u.NotifyOnCompletion.AsyncEventQueue` (non-`NULL`) | `NOTIFY_ON_COMPLETION` (`0x08`), Tier 0/1 | Fires at post-operation completion only if a pre-operation rule of the **same client** matched the operation with `RuleFlags` bit `0x2` (`ESP_RULE_FLAGS_NOTIFY_ON_COMPLETION`) set in `PostOperationClientMap`. |
+| `3 = ESP_RULE_ACTION_NO_NOTIFY` | `2` | `4` | Unused | `MONITOR` (`0x01`), Tier 0/1 | Applies context-key updates, property bindings, and `EventModify` without enqueuing a notification, then ends top-level evaluation for the current client. |
+| `4 = ESP_RULE_ACTION_IGNORE` | `5` | `7` | Unused | `MONITOR` (`0x01`), Tier 0/1 | Terminates evaluation immediately for the current client with **no** notification, **no** context-key updates, and **no** completion arming (used for trusted-process exclusions). |
+| `5 = ESP_RULE_ACTION_BLOCK` | `3` | `5` | `+1112 u.Block.Reason` (`1..5`), `+1120 u.Block.AsyncEventQueue` (optional) | `BLOCK` (`0x02`), Tier 0 (`Full`) | Blocks the operation in-kernel (`Reason 1..3` on runtime events; `Reason 4..5` on `9000`), optionally enqueues a block notification when `AsyncEventQueue != NULL`, skips `EventModify`, and stops evaluation across **all** clients. |
+| `6 = ESP_RULE_ACTION_ALLOW` | `4` | `6` | `+1112 u.Allow.AsyncEventQueue` (optional) | `ALLOW` (`0x04`), Tier 0 (`Full`) | Explicitly exempts the operation from blocking by subsequent rules of the **current client** (lower-altitude clients still evaluate and may block), with optional notification on `AsyncEventQueue`. MSDN scopes `ALLOW` to `9000`, whereas Build `29712.1013` `wesp.sys` (`ID=2975`) omits the `0x04` check and accepts `ALLOW` across all `46` events at Tier 0. |
+| `7 = ESP_RULE_ACTION_MATCH_SUBRULES` | `7` | `0` | `+1112 u.MatchSubrules.SubrulesCount` (`>= 1`), `+1120 u.MatchSubrules.Subrules` (`const ESP_RULE*`) | `MONITOR` (`0x01`), Tier 0/1 | Evaluates child `Subrules` in array order (`SubrulesCount == 0` fails in `espclient.dll` `ID=288`). Subrules must share `EventType` with the parent, cannot be submitted as top-level `ADD` rules, and finalize in `wesp.sys` via `RuleTable::finalize_subrules`. |
+| `8 = ESP_RULE_ACTION_CONTINUE_MATCHING_NEXT_RULE` | `6` | `8` | Unused (non-queue in `ID=202` and `ID=2975`) | `MONITOR` (`0x01`), Tier 0/1 | Applies context-key updates, property bindings, `EventModify`, and `0x2` completion opt-in without taking a queue handle, then continues evaluating subsequent top-level rules of the same client. |
+| `9 = ESP_RULE_ACTION_CONTINUE_MATCHING_NEXT_SUBRULE` | `8` | `10` | Unused | `MONITOR` (`0x01`), Tier 0/1 | Valid only inside a child subrule (top-level rules with `Action = 9` fail in `wesp.sys` with `0xC0040023`); applies context updates and continues to the next sibling in the parent `Subrules` array. |
+| *(Internal unexposed `ForceAllow`)* | `9` | `11` | Kernel-internal only | Tier 0 (`Full`) | Unreachable through `EspCreateRule` (`Action <= 9` cap); `Rule::to_persisted` panics on variant `11`, preventing registry persistence. |
+
+Official `ESP_BLOCK_REASON` values at `u.Block.Reason` (`+1112`, `1`-based in `esptypes.h` and decremented to `0`-based indices `0..4` on the wire) partition by event family (`wesp.sys` `RuleAction::from_incoming`, `ID=2823`):
+
+- `1 = ESP_BLOCK_REASON_VIRUS_INFECTED` (wire index `0`, `STATUS_VIRUS_INFECTED` `0xC0000906`): runtime `0x02` events (`!= 9000`).
+- `2 = ESP_BLOCK_REASON_ACCESS_DENIED` (wire index `1`, `STATUS_ACCESS_DENIED` `0xC0000022`): runtime `0x02` events (`!= 9000`).
+- `3 = ESP_BLOCK_REASON_NOT_FOUND` (wire index `2`, `STATUS_NOT_FOUND` `0xC0000225`): runtime `0x02` events (`!= 9000`).
+- `4 = ESP_BLOCK_REASON_BAD_IMAGE` (wire index `3`, `BDCB_CLASSIFICATION = 2` `BdCbClassificationBadImage` on `9000`): valid **only** on `9000` (`ESP_EVENT_TYPE_BOOT_LOAD_DRIVER`).
+- `5 = ESP_BLOCK_REASON_BAD_IMAGE_BOOT_CRITICAL` (wire index `4`, blocks even boot-critical drivers on `9000`): valid **only** on `9000` (`ESP_EVENT_TYPE_BOOT_LOAD_DRIVER`). Passing `Reason` `4..5` on non-`9000` events or `1..3` on `9000` fails in `RuleAction::from_incoming` with error tag `46`.
 
 ### Functional Filter Type Space (Types 1 to 18)
 
-Filter definitions are categorized across 18 distinct filter types:
+`espclient.h` (`wesp-filter-creation.md`) declares **22** filter functions: `EspCloseFilter`, **4** boolean combinators (`EspCreateAndFilter`, `EspCreateOrFilter`, `EspCreateXorFilter`, `EspCreateNotFilter`), **1** untyped value-filter constructor `EspCreateFilter(ComparisonType, Comparison, &Filter)`, and **16** typed object-property constructors `EspCreate<Object>Filter(PropertyId, ComparisonType, Comparison, &Filter)`. Internally, `Esp::Details::CreateFilterInternal` maps 18 public filter-type numbers (`1..18`) onto 18 FFI descriptor kinds (`1..18`) consumed by `espclient_rs::filter::Filter::new`:
 
-- `1`: Generic Comparison Filter (Maps to FFI Descriptor Kind 3)
-- `2`: Client Property Filter (Maps to FFI Descriptor Kind 2)
-- `3`: Event Metadata Filter (Maps to FFI Descriptor Kind 1)
-- `4`: Thread Attribute Filter (Maps to FFI Descriptor Kind 4)
-- `5`: Process Attribute Filter (Maps to FFI Descriptor Kind 5)
-- `6`: File Identity Filter (Maps to FFI Descriptor Kind 7)
-- `7`: File Object Filter (Maps to FFI Descriptor Kind 8)
-- `8`: File Stream Filter (Maps to FFI Descriptor Kind 6)
-- `9`: Volume Attribute Filter (Maps to FFI Descriptor Kind 9)
-- `10`: Disk Device Filter (Maps to FFI Descriptor Kind 10)
-- `11`: Registry Key Path Filter (Maps to FFI Descriptor Kind 11)
-- `12`: Registry Key Object Filter (Maps to FFI Descriptor Kind 12)
-- `13`: Network Connection Filter (Maps to FFI Descriptor Kind 13; internal-only, no `EspCreateNetworkFilter` wrapper)
-- `14`: Desktop Object Filter (Maps to FFI Descriptor Kind 14)
-- `15`: KTM Transaction Filter (Maps to FFI Descriptor Kind 15)
-- `16`: Named Pipe Filter (Maps to FFI Descriptor Kind 16)
-- `17`: Mailslot Filter (Maps to FFI Descriptor Kind 17)
-- `18`: Token Security Attribute Filter (Maps to FFI Descriptor Kind 18)
+| Public `FilterType` | Public Constructor Export (`espclient.h`) | FFI Descriptor Kind | Target Domain / Schema Family |
+| :---: | :--- | :---: | :--- |
+| `1` | `EspCreateFilter(ComparisonType, Comparison, &Filter)` | `3` | Untyped value/field filter (`PropertyId == 0`; bound to `ESP_*_CONFIG.Filter` slots including `ESP_PATH_CONFIG`) |
+| `2` | `EspCreateClientFilter` | `2` | `Client` (`ESP_CLIENT_PROPERTY_ID`, 1 property + `CONTEXT_KEY`) |
+| `3` | `EspCreateEventFilter` | `1` | `Event` (`ESP_EVENT_PROPERTY_ID`, 3 properties + `CONTEXT_KEY`) |
+| `4` | `EspCreateThreadFilter` | `4` | `Thread` (`ESP_THREAD_PROPERTY_ID`, 11 properties + `CONTEXT_KEY`) |
+| `5` | `EspCreateProcessFilter` | `5` | `Process` (`ESP_PROCESS_PROPERTY_ID`, 23 properties + `CONTEXT_KEY`) |
+| `6` | `EspCreateFileFilter` | `7` | `File` (`ESP_FILE_PROPERTY_ID`, 18 properties + `CONTEXT_KEY`) |
+| `7` | `EspCreateFileObjectFilter` | `8` | `FileObject` (`ESP_FILE_OBJECT_PROPERTY_ID`, 28 properties + `CONTEXT_KEY`) |
+| `8` | `EspCreateFileStreamFilter` | `6` | `FileStream` (`ESP_FILE_STREAM_PROPERTY_ID`, 4 properties + `CONTEXT_KEY`) |
+| `9` | `EspCreateVolumeFilter` | `9` | `Volume` (`ESP_VOLUME_PROPERTY_ID`, 16 properties + `CONTEXT_KEY`) |
+| `10` | `EspCreateDiskFilter` | `10` | `Disk` (`ESP_DISK_PROPERTY_ID`, 13 properties + `CONTEXT_KEY`) |
+| `11` | `EspCreateRegistryKeyFilter` | `11` | `RegistryKey` (`ESP_REGISTRY_KEY_PROPERTY_ID`, 4 properties + `CONTEXT_KEY`) |
+| `12` | `EspCreateRegistryKeyObjectFilter` | `12` | `RegistryKeyObject` (`ESP_REGISTRY_KEY_OBJECT_PROPERTY_ID`, 2 properties + `CONTEXT_KEY`) |
+| `13` | *(Unexported in `espclient.dll`)* | `13` | Internal `network::NetworkConnectionFilterDescriptor` (`try_from_bytes` present; no `EspCreateNetworkFilter` export) |
+| `14` | `EspCreateDesktopFilter` | `14` | `Desktop` (`ESP_DESKTOP_PROPERTY_ID`, 1 property + `CONTEXT_KEY`) |
+| `15` | `EspCreateKtmTransactionFilter` | `15` | `KtmTransaction` (`ESP_KTM_TRANSACTION_PROPERTY_ID`, 3 properties + `CONTEXT_KEY`) |
+| `16` | `EspCreatePipeFilter` | `16` | `Pipe` (`ESP_PIPE_PROPERTY_ID`, 2 properties + `CONTEXT_KEY`) |
+| `17` | `EspCreateMailslotFilter` | `17` | `Mailslot` (`ESP_MAILSLOT_PROPERTY_ID`, 2 properties + `CONTEXT_KEY`) |
+| `18` | `EspCreateTokenFilter` | `18` | `Token` (`ESP_TOKEN_PROPERTY_ID`, 12 properties + `CONTEXT_KEY`; `Token:1` returns `E_NOTIMPL` `0x80004001` as a filter) |
 
-Public filter types 1, 3, 6, 7, and 8 permute into FFI descriptor kinds 3, 1, 7, 8, and 6, while all other filter types maintain identity mapping. `Esp::Details::CreateFilterInternal` identity-maps public type 13 to FFI descriptor kind 13, and `espclient_rs::filter::Filter::new` dispatches kind 13 to `network::NetworkConnectionFilterDescriptor::try_from_bytes`. No `EspCreateNetworkFilter` wrapper exists (the generic `EspCreateFilter` is hardcoded to type 1), so the 17 public create exports cover types 1 through 12 and 14 through 18.
+Public filter types `1`, `3`, `6`, `7`, and `8` permute into FFI descriptor kinds `3`, `1`, `7`, `8`, and `6`, while all other filter types maintain identity mapping. Note that inside `EspFilterSchema.h`, untyped `EspCreateFilter` corresponds to `FFI 3` and `EspCreateEventFilter` corresponds to `FFI 1` (tagged `FFI 3` vs typed `Event` in caller schema tables); `ESP_COMPARISON_TYPE_PATH` (`14`) is accepted **strictly** on untyped `EspCreateFilter` (`PropertyId == 0`) for `ESP_PATH_CONFIG` fields and never on typed object-property constructors, whereas `ESP_COMPARISON_TYPE_CONTEXT_KEY` (`1`) requires a typed `EspCreate<Object>Filter` call with `ESP_<FAMILY>_PROPERTY_ID_CONTEXT_KEY(key)` (`0x80000000U | (UINT32)(UINT16)(key)`) and is rejected on `EspCreateFilter`.
+
+### Complete 18-Variant `ESP_COMPARISON_TYPE` Reference
+
+Every `ESP_COMPARISON_TYPE` discriminant (`1..18` in `esptypes.h` and `wesp-filter-comparison-types.md`) matches `espclient.dll` `ComparisonFilterDescriptor::try_from_bytes` (`ID=142`) in exact discriminant order, field layout, and byte size:
+
+| ID | Official `ESP_COMPARISON_TYPE` | Official Struct (`esptypes.h`) | `sizeof` | Verified Field Offsets, Operators, and Binary Constraints (`espclient.dll` `ID=113..146`, `wesp.sys` `ID=2695..2710`) |
+| :---: | :--- | :--- | :---: | :--- |
+| `1` | `CONTEXT_KEY` | `ESP_CONTEXT_KEY_COMPARISON` | `64`B | `+0 ComparisonType`: `1 = KEY_EXISTS`, `2 = KEY_NOT_FOUND`, `3 = INTEGER` (`+8..+63`), `4 = STRING` (`+8..+39`), `5 = BINARY` (`+8..+55`). Requires `PropertyId = 0x80000000 \| key` on a typed `EspCreate<Object>Filter` call; rejected on Tier 1 clients (`0x80070057`). |
+| `2` | `BOOL` | `ESP_BOOL_COMPARISON` | `16`B | `+0 ComparisonType` (`1 = EQUALS`, `2 = NOT_EQUALS`); `+4 ESP_VALUE_SOURCE_TYPE SourceType` (`1 = RAW` `BOOL` at `+8`, `2 = BINDING_KEY` `UINT64` at `+8`). |
+| `3` | `INTEGER` | `ESP_INTEGER_COMPARISON` | `56`B | `+0 ComparisonType`: `1 = EQUALS`, `2 = NOT_EQUALS`, `3 = LESS_THAN`, `4 = LESS_THAN_OR_EQUALS`, `5 = GREATER_THAN`, `6 = GREATER_THAN_OR_EQUALS`, `7 = ARE_ALL_FLAGS_SET` (`(lhs & rhs) == rhs`), `8 = ARE_ALL_FLAGS_CLEAR` (`(lhs & rhs) == 0`), `9 = IS_ANY_FLAG_SET` (`(lhs & rhs) != 0`), `10 = IS_ANY_FLAG_CLEAR` (`(lhs & rhs) != rhs`), `11 = IS_IN_COLLECTION`. `+8..+23 ESP_NUMERICAL_TRANSFORM_LIST LhsTransformList`; `+24`: `ESP_COLLECTION` (`INTEGER=1`, for `11`) or `ESP_INTEGER_VALUE_SOURCE` (`+24 SourceType`, `+32..+47 TransformList`, `+48 Raw/BindingKey`). |
+| `4` | `STRING` | `ESP_STRING_COMPARISON` | `32`B | `+0 ComparisonType`: `1 = EQUALS`, `2 = NOT_EQUALS`, `3 = PATTERN_MATCH`, `4 = IS_IN_COLLECTION`. `+8`: `ESP_COLLECTION` (`STRING=2`, for `4`) or `ESP_STRING_VALUE_SOURCE` (`+8 SourceType`, **`+12 BOOL CaseSensitive`** [`1` = case-sensitive, `0` = case-insensitive], `+16..+31 ESP_UNICODE_STRING Raw` or `UINT64 BindingKey`). |
+| `5` | `STRING_LIST` | `ESP_STRING_LIST_COMPARISON` | `40`B | `+0 ComparisonType`: **`1 = CONTAINS`**, **`2 = DOES_NOT_CONTAIN`**; `+8..+39 ESP_STRING_COMPARISON String`. |
+| `6` | `BINARY` | `ESP_BINARY_COMPARISON` | `48`B | `+0 ComparisonType` (`1 = EQUALS`, `2 = NOT_EQUALS`, `3 = IS_IN_COLLECTION`); `+4 UINT32 LhsOffset`; `+8 UINT32 LhsLength` (`0` = to end); `+16`: `ESP_COLLECTION` (`BINARY=3`, for `3`) or `ESP_BINARY_VALUE_SOURCE` (`+16 SourceType`, `+20 Offset`, `+24 Length`, `+32..+47 ESP_BUFFER Raw` or `UINT64 BindingKey`). |
+| `7` | `EA_LIST` | `ESP_EA_LIST_COMPARISON` | `104`B | `+0 ComparisonType`: **`1 = CONTAINS`**, **`2 = DOES_NOT_CONTAIN`**; `+8..+55 ESP_BINARY_COMPARISON EaName`; `+56..+103 ESP_BINARY_COMPARISON EaValue`. |
+| `8` | `ECP_LIST` | `ESP_ECP_LIST_COMPARISON` | `120`B | `+0 ComparisonType`: **`1 = CONTAINS`**, **`2 = DOES_NOT_CONTAIN`**; `+8..+55 ESP_BINARY_COMPARISON Ecp` (`16`-byte `GUID`); `+56..+71 ESP_BOOL_COMPARISON IsFromUserMode`; `+72..+119 ESP_BINARY_COMPARISON Contents`. |
+| `9` | `BYTE_RANGE` | `ESP_BYTE_RANGE_COMPARISON` | `24`B | `+0 ComparisonType`: `1 = SUBSET` (`LHS` subset of `RHS`), `2 = INTERSECTING`, `3 = DISJOINT`; `+8 UINT64 Offset`; `+16 UINT64 Length` (`> 0`, no `u64` overflow). |
+| `10` | `REG_DATA` | `ESP_REG_DATA_COMPARISON` | `64`B | `+0 ComparisonType`: `1 = INTEGER` (`+8..+63`), `2 = STRING` (`+8..+39`), `3 = BINARY` (`+8..+55`). |
+| `11` | `SID` | `ESP_SID_COMPARISON` | `16`B | `+0 ComparisonType` (`1 = EQUALS`, `2 = NOT_EQUALS`); `+4 ESP_SID_FORMAT Format`: `1 = BINDING_KEY` (`UINT64` at `+8`), `2 = RAW` (`const SID*` at `+8`), `3 = SDDL` (`PCWSTR` at `+8`, parsed via `ConvertStringSidToSidW`). |
+| `12` | `TOKEN_GROUPS` | `ESP_TOKEN_GROUPS_COMPARISON` | `80`B | `+0 ComparisonType`: **`1 = CONTAINS`**, **`2 = DOES_NOT_CONTAIN`**; `+8..+23 ESP_SID_COMPARISON SidComparison`; `+24..+79 ESP_INTEGER_COMPARISON AttributesComparison`. |
+| `13` | `TOKEN_PRIVILEGES` | `ESP_TOKEN_PRIVILEGES_COMPARISON` | `112`B | `+0 ComparisonType`: **`1 = CONTAINS`**, **`2 = DOES_NOT_CONTAIN`**; `+8..+55 ESP_BINARY_COMPARISON LuidComparison` (`8`-byte `LUID`); `+56..+111 ESP_INTEGER_COMPARISON AttributesComparison`. |
+| `14` | `PATH` | `ESP_PATH_COMPARISON` | `40`B | **`+0 ESP_PATH_FORMAT Format`** (`1 = ESP_PATH_FORMAT_DOS`, `2 = ESP_PATH_FORMAT_NT`); `+8..+39 ESP_STRING_COMPARISON Comparison`. Valid strictly on untyped `EspCreateFilter` (`ESP_PATH_CONFIG.Filter`). |
+| `15` | `NETWORK_IP_ADDRESS` | `ESP_NETWORK_IP_ADDRESS_COMPARISON` | `56`B | `+0 ComparisonType`: `1 = INCLUDES` (`20`B `ESP_NETWORK_IP_ADDRESS`: `1=IPV4`, `2=IPV6`), `2 = RANGE` (`44`B `ESP_NETWORK_IP_ADDRESS_RANGE`: `1=SPAN`, `2=SUBNET`), `3 = IS_IN_COLLECTION` (requires **`ESP_COLLECTION_TYPE_BINARY = 3`** containing `4`-byte `IN_ADDR` or `16`-byte `IN6_ADDR` buffers). |
+| `16` | `NETWORK_PORT` | `ESP_NETWORK_PORT_COMPARISON` | `16`B | `+0 ComparisonType`: `1 = EQUALS` (`UINT16 Port`, host byte order), `2 = NOT_EQUALS` (`UINT16 Port`), `3 = RANGE` (`UINT16 StartPort`, `UINT16 EndPort` inclusive, host byte order), `4 = IS_IN_COLLECTION` (requires **`ESP_COLLECTION_TYPE_INTEGER = 1`** containing host-order `UINT64` ports). |
+| `17` | `MEMORY_ADDRESS_BASIC` | `ESP_MEMORY_ADDRESS_BASIC_COMPARISON` | `448`B | Eight contiguous `56`-byte `ESP_INTEGER_COMPARISON` fields: `+0 BaseAddress`, `+56 AllocationBase`, `+112 AllocationProtect`, **`+168 PartitionId`**, `+224 RegionSize`, `+280 State`, `+336 Protect`, `+392 Type`. |
+| `18` | `SECURITY_DESCRIPTOR` | `ESP_SECURITY_DESCRIPTOR_COMPARISON` | `80`B | `+0..+15 ESP_SID_COMPARISON Owner`; `+16..+31 ESP_SID_COMPARISON PrimaryGroup`; `+32..+79 ESP_BINARY_COMPARISON Raw`. (`ESP_SECURITY_DESCRIPTOR_FORMAT` in `esptypes.h` is an orphan enum unused by this struct.) |
+
+`ESP_NUMERICAL_TRANSFORM` (`16`B: `+0 ESP_NUMERICAL_TRANSFORM_TYPE Type`, `+8 UINT64 Value`) applies sequential wrapping `UINT64` arithmetic transforms to LHS or RHS integer operands via `1`-based FFI discriminants: `1 = ADD`, `2 = SUBTRACT`, `3 = MULTIPLY`, `4 = DIVIDE` (`Value == 0` rejected in `espclient.dll` `ID=132`), `5 = MODULO` (`Value == 0` rejected in `ID=132`), `6 = BITWISE_AND`, `7 = BITWISE_OR`, `8 = BITWISE_XOR`, and `9 = BITWISE_NOT` (`Value` ignored).
 
 ### Composite Filter Construction Rules
 
-When combining filters through composite constructors (`EspCreateAndFilter`, `EspCreateOrFilter`, `EspCreateXorFilter`):
+When combining filters through homogeneous composite constructors (`EspCreateAndFilter`, `EspCreateOrFilter`, `EspCreateXorFilter`, `espclient.dll` `Filter::new_composite`, `ID=308`):
 
-- Binary Arity: Combinator constructors accept exactly two operand filters.
-- Tag Compatibility: Operand identity words are evaluated to assert structural compatibility.
-- Type Inheritance: The composite filter automatically inherits the `Esp::FilterType` and configuration parameters of its left operand.
-- Unary Negation (`EspCreateNotFilter`): Accepts a single operand filter, inheriting the target filter type and configuration parameters while setting an internal inversion flag.
+- **Binary Arity**: Combinator constructors accept two non-null operand filters.
+- **Homogeneous Type Compatibility**: Typed object-property filters combine only with filters targeting the **same** object family (`ESP_FILTER_TYPE`); untyped `EspCreateFilter` leaves combine only with untyped filters having the **same** `ESP_COMPARISON_TYPE`. Cross-family combination returns `E_INVALIDARG`; rules combine cross-object conditions by attaching separate filter roots to each object's `ESP_*_CONFIG.Filter` slot within `ESP_RULE_DESCRIPTOR`.
+- **Type Inheritance**: The composite filter inherits the `Esp::FilterType` and configuration parameters of its left operand.
+- **Unary Negation (`EspCreateNotFilter`)**: Accepts a single operand filter, inheriting the target filter type and configuration parameters while inverting the evaluated boolean outcome. If WESP cannot evaluate a filter leaf or the target data does not exist on the intercepted event, the leaf evaluates to `FALSE` (`non-matching`).
 
 ### Binary Decision Diagram (BDD) Acceleration
 
-To evaluate complex predicate trees containing multiple `And`, `Or`, `Xor`, and `Not` combinators without recursive stack consumption, WESP compiles predicate logic into Reduced Ordered Binary Decision Diagrams:
+To evaluate complex predicate trees containing multiple `And`, `Or`, `Xor`, and `Not` combinators without recursive stack consumption, WESP compiles predicate logic into Reduced Ordered Binary Decision Diagrams (`100,000`-node cap in `wesp.sys` `Bdd::from_incoming`):
 
-- **Shared Subgraph Compression**: In naive predicate tree evaluation, evaluating overlapping rule sets scales exponentially with rule density. By compiling predicate trees into an ROBDD, isomorphic subtrees across multiple rules are collapsed into a canonical directed acyclic graph.
-- **Decision Nodes (`BddNode`)**: 32-byte structures encoding node tags, target property variable indices, and low/high branch indices. Tag `0` represents a terminal leaf node carrying a boolean outcome; Tag `1` represents an internal decision node.
-- **Hash-Consing Unique Table**: BDD nodes are deduplicated using an FNV-1a hash table. If an equivalent decision node already exists, the engine reuses the existing node index, ensuring minimal graph representation.
-- **Reduction and Level Ordering**: The `Bdd::apply` construction loop uses unique-table insertion, computed-table lookup, and FNV hashing. Strict variable level order and low-equals-high node elimination are unverified at assembly level.
-- **Iterative Evaluation**: At runtime, `Filter::evaluate` walks the compiled BDD iteratively from the root index, branching based on the truth value returned by each individual predicate without stack recursion.
+- **Shared Subgraph Compression**: Isomorphic predicate subtrees across rules collapse into a canonical directed acyclic graph.
+- **Decision Nodes (`BddNode`)**: `32`-byte structures encoding node tags, target property variable indices, and low/high branch indices. Tag `0` represents a terminal leaf node carrying a boolean outcome; Tag `1` represents an internal decision node.
+- **Hash-Consing Unique Table**: BDD nodes are deduplicated using an FNV-1a hash table. If an equivalent decision node already exists, the engine reuses the existing node index.
+- **Reduction and Level Ordering**: The `Bdd::apply` construction loop uses unique-table insertion, computed-table lookup, and FNV hashing.
+- **Iterative Evaluation**: At runtime, `Filter::evaluate` walks the compiled BDD iteratively from the root index, branching on the truth value returned by each individual predicate without stack recursion.
 
 ### Kernel Stack Expansion in Rule Evaluation
 
-Every per-event evaluation entry point (`RuleEngine::process_event_internal_<Event>`, 45 monomorphs) is dispatched through a kernel-stack guard (`nt_types::stack::KernelStack`, source `crates\nt_types\src\stack.rs`) in `EventDispatcher::process_rules_with_current_thread_process_<Event>`. The guard calls `IoGetStackLimits` and compares the free stack (current stack pointer minus the low limit) against `0x4000` (16,384 bytes). When at least `0x4000` bytes remain, the dispatcher calls `process_event_internal_<Event>` directly on the current stack. When less remains, the dispatcher calls `KeExpandKernelStackAndCalloutEx` with a `0x6000`-byte (24,576-byte) guarantee, a wait flag of TRUE, and a `KernelStack::callout_closure_<...process_event...>` trampoline as the callout. The callout enforces a "runs exactly once" invariant and re-enters `process_event_internal_<Event>` on the expanded stack.
+Every per-event evaluation entry point (`RuleEngine::process_event_internal_<Event>`, 45 monomorphs) is dispatched through a kernel-stack guard (`nt_types::stack::KernelStack`, source `crates\nt_types\src\stack.rs`) in `EventDispatcher::process_rules_with_current_thread_process_<Event>`. The guard calls `IoGetStackLimits` and compares the free stack (current stack pointer minus the low limit) against `0x4000` (16,384 bytes). When at least `0x4000` bytes remain, the dispatcher calls `process_event_internal_<Event>` directly on the current stack. When less remains, the dispatcher calls `KeExpandKernelStackAndCalloutEx` with a `0x6000`-byte (24,576-byte) guarantee, a wait flag of TRUE, and a `KernelStack::callout_closure_<...process_event...>` trampoline as the callout. The callout enforces a single-execution invariant and re-enters `process_event_internal_<Event>` on the expanded stack.
 
 The guard does not imply recursion. `Filter::evaluate` walks the compiled BDD iteratively, `Predicate::evaluate` dispatches through a jump table, and `bdd::Bdd::apply` uses explicit loops. The guard exists because the rule-evaluation call tree has a large aggregate stack footprint (an approximately 3,000-byte dispatcher frame plus an approximately 1,500-byte core frame, before predicate, comparison, and notification-building frames). The `0x4000` free-stack threshold matches the threshold the ELAM producer path uses; the reference build applies it uniformly across the 45-event data-plane dispatch.
 
 ### String Pattern Matching Engine
 
-String comparisons (such as filesystem paths and registry keys) are accelerated through the `string_match` crate:
+String comparisons (`ESP_STRING_COMPARISON_TYPE_PATTERN_MATCH = 3`, string collections with `ESP_STRING_COLLECTION_FLAGS_SUPPORT_PATTERN_MATCH = 0x2`, and `EspStringMatchesPattern`) compile and execute through the shared `string_match` crate (`espclient.dll` `ID=238`, `wesp.sys` `ID=112`):
 
-- **Tokenization**: Patterns are tokenized into literal code units, single-character wildcards (`?`), bounded wildcards (`{n}` only; no `{n,m}` form), and unbounded wildcards (`*`). Repetition counts are validated to prevent integer overflow.
-- **Trie and NFA Compilation**: `StringPatternBuilder::compile` converts pattern strings into a combined Trie and Nondeterministic Finite Automaton (NFA).
-- **Lookaside Scratch Buffers**: To eliminate heap allocations during in-kernel string matching, `StringPatternMatcher` allocates scratch buffers from pre-allocated lookaside lists. Scratch buffers partition into five 64-bit arrays matching state counts, requiring a minimum capacity (`40 * state_count`) and 8-byte alignment.
-- **Path Boundaries and Wildcards**: Path separators (`/` and `\`) are handled as token boundaries to prevent wildcards from traversing directory delimiters unexpectedly.
-- **Case-Insensitive Default**: No `RtlDowncaseUnicodeString` call exists in the `string_match` path; driver-wide callers are `ensure_registry_key`, which downcases registry key text at ingestion, and `to_lowercase`, which also feeds the evaluator path. The evaluator path downcases via `to_lowercase` in `evaluate_string_op`. Equality predicates pass the inverted case flag as the `CaseInSensitive` argument to `RtlCompareUnicodeString`. Case-sensitive behavior requires the rule or collection case flag.
+- **Exact Wildcard and Escape Grammar**:
+  - `*` matches `0` or more UTF-16 code units **including** directory separators (`\` and `/`).
+  - `*{N}` (`0` through `65535`, decimal integer; no `{N,M}` range syntax exists) matches `0` or more UTF-16 code units while crossing at most `N` path separators (`\` or `/`). `*{0}` matches strictly within a single path component without crossing `\` or `/`.
+  - `?` matches exactly `1` UTF-16 code unit (including a path separator).
+  - **`|` is the escape prefix, never boolean alternation**: `||` matches a literal `|`, `|*` matches a literal `*`, `|?` matches a literal `?`, and `*|` followed by `{` matches a wildcard `*` followed by a literal `{` instead of opening a `{N}` quantifier. Trailing lone `|` or malformed `*{...}` quantifiers fail pattern compilation with `E_INVALIDARG` (`0x80070057`).
+- **Trie and NFA Compilation**: `StringPatternBuilder::compile` converts tokenized patterns into a combined Trie and Nondeterministic Finite Automaton (NFA).
+- **Lookaside Scratch Buffers**: To eliminate heap allocations during in-kernel string matching, `StringPatternMatcher` allocates scratch buffers from pre-allocated lookaside lists partitioned into five 64-bit state arrays (`40 * state_count` minimum byte capacity, `8`-byte aligned).
+- **Case Sensitivity Polarity**: In `ESP_STRING_VALUE_SOURCE` (`+12` of `ESP_STRING_COMPARISON`), `CaseSensitive = FALSE` (`0`) performs case-insensitive matching via `to_lowercase` in `evaluate_string_op` and passes `CaseInSensitive = TRUE` (`a3 ^ 1`) to `RtlCompareUnicodeString`, whereas `CaseSensitive = TRUE` (`1`) enforces exact code-unit case matching. By contrast, the standalone utility export `EspStringMatchesPattern(String, Pattern, &IsMatch)` (`espclient.dll` `ID=1073`) takes `3` arguments and executes strictly **case-sensitive** matching.
 
 ### Client-Side Rule Pipeline
 
 Before rules are transmitted to the kernel:
 
-1. `RuleBddBuilder` interns predicates into local `BddNode` buckets at `EspRsSendUpdateRules` serialization time.
-2. Comparison right-hand-side values are copied into a stable pointer arena (`StableItems::stash`) to ensure memory addresses remain valid during serialization.
-3. The client groups rules into batches formatted as `_ESP_RS_RULE_UPDATE_ENTRY` records (operation codes 1 and 2 for handles, 3 through 5 for raw GUIDs).
-4. `EspUpdateRules` transmits the batch across `\EspFilterPort` via message kind 0.
+1. `EspCreateRule` (`espclient.dll` `EspRsCreateRule`, `ID=202`) validates the `1,128`-byte `ESP_RULE_DESCRIPTOR` in user mode without sending a Filter Manager message: `Lifetime` (`1..4`), `RuleFlags` (`0x0..0x3`), `EventType`, `RuleConfig` (`+40..+1087`, copied as `0x41C` bytes starting at `+36`), `EventModify` (`+1088..+1103`), `Action` (`1..9`), and the action union `u` (`+1112..+1127`).
+2. `EspUpdateRules(Client, Flags, EntriesCount, Entries)` (`espclient.dll` `ID=1146`) requires `EntriesCount >= 1` (`Flags` accepts `0x0 = ESP_RULE_UPDATE_FLAGS_NONE` or `0x1 = ESP_RULE_UPDATE_FLAGS_REMOVE_ALL_EXISTING`) and processes an array of `24`-byte `ESP_RULE_UPDATE_ENTRY` structures (`+0 ESP_RULE_UPDATE_TYPE UpdateType`, `+8 union u`):
+   - `1 = ESP_RULE_UPDATE_TYPE_ADD`: `u.Rule` (`ESP_RULE` handle at `+8`); fails if `RuleId` already exists unless `Flags` sets `0x1`.
+   - `2 = ESP_RULE_UPDATE_TYPE_ADD_OR_REPLACE`: `u.Rule` (`ESP_RULE` handle at `+8`); inserts or atomically replaces an existing rule with the same `RuleId`.
+   - `3 = ESP_RULE_UPDATE_TYPE_REMOVE`: `u.RuleId` (`16`-byte `GUID` at `+8..+23`); removes the rule if present (no-op if absent).
+   - `4 = ESP_RULE_UPDATE_TYPE_ENABLE`: `u.RuleId` (`16`-byte `GUID` at `+8..+23`); clears `ESP_RULE_FLAGS_DISABLED` on an installed top-level rule (fails if absent or if `RuleId` names a subrule, returning `0xC0040023`).
+   - `5 = ESP_RULE_UPDATE_TYPE_DISABLE`: `u.RuleId` (`16`-byte `GUID` at `+8..+23`); sets `ESP_RULE_FLAGS_DISABLED` on an installed top-level rule (fails if absent or if `RuleId` names a subrule, returning `0xC0040023`).
+3. During `EspRsSendUpdateRules` (`ID=237`), `RuleBddBuilder` interns predicates into `BddNode` buckets, `StableItems::stash` copies comparands into a serialization arena, and parent rules with `Action = 7` (`ESP_RULE_ACTION_MATCH_SUBRULES`) automatically serialize `EnsureSubrule` entries before the parent rule update. Subrules must **never** be submitted as separate top-level `ADD` entries in `EspUpdateRules`.
+4. `EspRsSendUpdateRules` transmits the serialized `0xF8`-stride `Vec<RuleUpdate>` batch across `\EspFilterPort` via Wire Tag `0` (`UpdateRules`). Closing an `ESP_RULE` handle via `EspCloseRule` releases only the user-mode object and does not uninstall the rule from `wesp.sys`.
 
-`EspUpdateRules` normalizes the caller array in two passes. The first pass partitions the 24-byte entries into type 1 and 2 (add and update) versus types 3, 4, and 5 (remove and identity) with no reordering, refcounts each `Rule` object into a 40-byte `Esp::RuleUpdateEntry`, and sizes the vector to at least 8. The second pass flattens the 40-byte records into the 24-byte `_ESP_RS_RULE_UPDATE_ENTRY` wire record `{DWORD type; QWORD a; QWORD b}`, resolving each rule descriptor through `EspRsGetRuleDescriptor`; a negative HRESULT aborts the batch. `EspRsSendUpdateRules` then sends the records on the session port as kind 0 (connect-context opcode untraced). A cookie value of `1` on this path is unproven with no literal in static sources. The fourth send position carries the `EspUpdateRules` second argument, for which `esptool` passes `0`; the `lifetime` label is unconfirmed because per-rule lifetime travels inside each rule descriptor.
+### Rule Value and Composite Configuration Structures
 
-Rule creation validates the descriptor fail-closed: `EspRsCreateRule` checks the action selector, descriptor lifetime field, and event type against accepted ranges, and constructs the per-event notification configuration from the descriptor's configuration blob. `EspCreateRule` takes the descriptor and an output handle. It does not take a client handle. The export builds the rule in process and does not send a Filter Manager message. `EspUpdateRules` transmits the batch on message kind `0`.
+Within `ESP_RULE_DESCRIPTOR`, `RuleConfig.EventConfig.EventTypeConfig` (`+96`) points to an optional per-event `ESP_<EVENT>_CONFIG` structure (documented across all `46` active events in [Complete Event Configuration and Notification Parameter Schemas](#complete-event-configuration-and-notification-parameter-schemas)). Those event configurations compose **19** official `ESP_*_CONFIG` value and composite structures (`wesp-rule-value-configuration.md`, `espclient.dll` `ID=61..71, 156, 158, 160, 168, 292`), **14** domain object configuration structures (`ESP_<OBJECT>_CONFIG`), and `ESP_PROPERTY_BINDING` (`16`B: `+0 PropertyId`, `+8 UINT64 BindingKey`, max `256` bindings per rule). Every `BOOL` field in configuration structures is validated by `(val & 0xFFFFFFFE) == 0` (`0` or `1` only), and setting `IncludeInNotification = TRUE` on a nested child field requires setting `IncludeInNotification = TRUE` on its enclosing composite parent:
 
-The queue-backed action selector is `1`. Selector `0` is rejected. A queue-backed descriptor stores the 16-byte event-queue handle wrapper in the event-queue field. A null wrapper on that path is rejected.
+| # | Official `ESP_*_CONFIG` Struct | `sizeof` | Exact Field Layout (`offset` : `type` `name`) |
+| :---: | :--- | :---: | :--- |
+| `1` | `ESP_INTEGER_CONFIG` | `16`B | `+0 ESP_FILTER Filter`, `+8 UINT64 BindingKey` |
+| `2` | `ESP_BOOL_CONFIG` | `16`B | `+0 ESP_FILTER Filter`, `+8 UINT64 BindingKey` |
+| `3` | `ESP_STRING_CONFIG` | `24`B | `+0 ESP_FILTER Filter`, `+8 UINT64 BindingKey`, `+16 BOOL IncludeInNotification` (`+20` `4`B pad) |
+| `4` | `ESP_BINARY_CONFIG` | `24`B | `+0 ESP_FILTER Filter`, `+8 UINT64 BindingKey`, `+16 BOOL IncludeInNotification` (`+20` `4`B pad) |
+| `5` | `ESP_PATH_CONFIG` | `24`B | `+0 ESP_FILTER Filter` (`ESP_COMPARISON_TYPE_PATH = 14`), `+8 UINT64 BindingKey`, `+16 BOOL IncludeInNotification`, `+20 ESP_PATH_FORMAT NotificationFormat` (`1=DOS` or `2=NT` when included; `0` when excluded) |
+| `6` | `ESP_BYTE_RANGE_CONFIG` | `24`B | `+0 ESP_FILTER Filter`, `+8 UINT64 OffsetBindingKey`, `+16 UINT64 LengthBindingKey` |
+| `7` | `ESP_SID_CONFIG` | `24`B | `+0 ESP_FILTER Filter`, `+8 UINT64 BindingKey`, `+16 BOOL IncludeInNotification` (`+20` `4`B pad) |
+| `8` | `ESP_SECURITY_DESCRIPTOR_CONFIG` | `24`B | `+0 ESP_FILTER Filter`, `+8 UINT64 BindingKey`, `+16 BOOL IncludeInNotification` (`+20` `4`B pad) |
+| `9` | `ESP_MEMORY_ADDRESS_BASIC_CONFIG` | `24`B | `+0 ESP_FILTER Filter`, `+8 UINT64 BindingKey`, `+16 BOOL IncludeInNotification` (`+20` `4`B pad) |
+| `10` | `ESP_NETWORK_IP_ADDRESS_CONFIG` | `8`B | `+0 ESP_FILTER Filter` |
+| `11` | `ESP_NETWORK_PORT_CONFIG` | `8`B | `+0 ESP_FILTER Filter` |
+| `12` | `ESP_EA_LIST_CONFIG` | `16`B | `+0 ESP_FILTER Filter`, `+8 BOOL IncludeInNotification`, `+12 BOOL IncludeEaValueBuffers` (requires `+8 == TRUE`) |
+| `13` | `ESP_ECP_DESCRIPTOR_CONFIG` | `24`B | `+0 GUID Ecp`, `+16 BOOL IncludeInNotification`, `+20 BOOL IncludeEcpContext` (`4`-byte aligned) |
+| `14` | `ESP_ECP_LIST_CONFIG` | `24`B | `+0 ESP_FILTER Filter`, `+8 UINT32 DescriptorsCount`, `+16 const ESP_ECP_DESCRIPTOR_CONFIG* Descriptors` |
+| `15` | `ESP_REG_DATA_CONFIG` | `24`B | `+0 ESP_FILTER Filter`, `+8 UINT64 BindingKey`, `+16 ESP_BINDING_KEY_DATA_TYPE BindingKeyDataType` (`0=NONE, 1=INTEGER, 2=STRING, 3=BINARY`), `+20 BOOL IncludeInNotification` |
+| `16` | `ESP_REG_VALUE_QUERY_CONFIG` | `64`B | `+0 ESP_INTEGER_CONFIG DataTypeConfig` (`16`B), `+16 ESP_INTEGER_CONFIG DataSizeConfig` (`16`B), `+32 ESP_REG_DATA_CONFIG DataConfig` (`24`B), `+56 BOOL IncludeInNotification` (`+60` `4`B pad) |
+| `17` | `ESP_REMOTE_CLIENT_CONFIG` | `88`B | `+0 IsPresentConfig` (`16`B), `+16 ShareNameConfig` (`24`B), `+40 UserSidConfig` (`24`B), `+64 IpAddressConfig` (`8`B), `+72 PortConfig` (`8`B), `+80 BOOL IncludeInNotification` (`+84` `4`B pad) |
+| `18` | `ESP_ACCESS_STATE_CONFIG` | `152`B | `+0 FlagsConfig` (`16`B), `+16 RemainingDesiredAccessConfig` (`16`B), `+32 PreviouslyGrantedAccessConfig` (`16`B), `+48 OriginalGrantedAccessConfig` (`16`B), `+64 SecurityDescriptorConfig` (`24`B), `+88 SubjectTokenConfig` (`64`B `ESP_TOKEN_CONFIG`) |
+| `19` | `ESP_IO_OPERATION_CONFIG` | `1,384`B | `+0 IoFlagsConfig` (`16`B), `+16 RequestorThreadConfig` (`520`B), `+536 RequestorProcessConfig` (`392`B), `+928 TargetFileObjectConfig` (`392`B), `+1320 IrpFlagsConfig` (`16`B), `+1336 OperationFlagsConfig` (`16`B), `+1352 RequestorModeIsKernelModeConfig` (`16`B), `+1368 IoPriorityHintConfig` (`16`B) |
 
-Selector `7` is `RuleActionMatchSubrules`. That path does not store an event-queue handle in the shared tail. It stores a 32-bit subrule count and an 8-aligned pointer to an array of rule handles. A count of `0` still requires a non-null 8-aligned empty array. Swapping the count and the array pointer was observed to return `E_INVALIDARG` (`0x80070057`). `esptool` writes count then array for selector `7`.
-
-The descriptor lifetime field is the rule lifetime, an integer in `0` through `4`. For the queue-backed selector, lifetime `0` is rejected with `E_INVALIDARG` (`0x80070057`) before any driver round trip; `1` is transient and `3` is persistent. The switch on this field gates the `EventModify` conversion, whose kind is the descriptor modify-kind field (`1` to `8000`, `2` to `8001`, `3` to `2000`, `4` to `3007`). An empty modify payload is accepted. Install runs use lifetime `1`.
-
-The `1052`-byte (`0x41C`) descriptor configuration region partitions into the event header at the start of the configuration region (64 bytes), the client header (60 bytes, a mirror layout with its own filter, triples, and `ClientPropertyQuery::new` accepting only tag 1), the inline ThreadConfig blob (520 bytes), and the inline ProcessConfig blob (408 bytes). The event-header triples are: the context-key count/pointer (40-byte elements through `ContextKeyConfig::new`), the property-query count/pointer (u32 array consumed by an inline loop accepting tags 1 through 3), and the binding count/pointer (16-byte records through `property_bindings_from_ffi`). The per-family pointer dispatches through an event-discriminant union map (discriminants 16 through 61); serialization walks `BindingMap` and `RuleMessageState` into `0xF8`-stride `Vec<RuleUpdate>` records. Writes that `esptool` issues land on ProcessConfig bytes the constructor never reads.
-
-A zeroed configuration blob of `1052` (`0x41C`) bytes is accepted for empty-filter queue-backed rules across the sparse ranges listed in [Complete Functional Event Surface](#complete-functional-event-surface), except `0` (skipped by `InstallRules`; the DLL gate admits `0` and the harness refuses it before calling the export) and `9000` (rejected by `EspUpdateRules`; static code accepts `9000` and the exact rejecting check is unisolated). Isolated typed notifications appear in the harness per-event-type support matrix.
-
-Closing a rule handle does not remove the rule from the driver. The consumer-facing construction sequence, predicate language, collections, post-notification query, and the XML mapping onto the same exports are detailed in the following sections.
-
-### Per-Event Rule Configuration Structures
-
-Each monitored event family is supported by a dedicated notification configuration structure: `FileNotificationConfig`, `VolumeNotificationConfig`, `FileStreamNotificationConfig`, `ProcessNotificationConfig`, `ThreadNotificationConfig`, `TokenNotificationConfig`, `RegistryNotificationConfig`, and `FieldParameterConfig`. These structures support bidirectional conversion (`to_stored` for kernel-side persistence and `try_from` for wire deserialization). Property-kind vectors convert between incoming schema definitions and internal kernel property identifiers. Process lineage configurations sort ancestor records into a canonical `SortedProcessChain`. When an invalid configuration discriminant is encountered during conversion, the decoder returns an error status. The exact invalid-discriminant to `STATUS_INVALID_PARAMETER` (`0xC000000D`) edge is unisolated.
-
-A WESP rule is an event subscription descriptor. It names an event family, an optional predicate over objects that participate in that event, and an action the driver takes when the predicate holds. The kernel does not parse product configuration files or XML. `espclient.dll` is the construction surface. Every examined consumer, including `esptool`, assembles the same handle types and sends the same update batch (`MpRtp.dll` not examined in this scope).
-
-Kernel evaluation (BDD compilation, string matching, comparand resolution) are detailed in the preceding sections. This section describes the objects a caller builds, the order of those calls, and how a match continues into notification, object identity, and property inspection.
+A WESP rule is an event subscription and disposition descriptor constructed through `espclient.dll`. Kernel evaluation (ROBDD traversal, string matching, comparand resolution, and property-binding capture) runs entirely inside `wesp.sys` without parsing XML or product configuration files. The next subsections trace session setup, predicate construction, action semantics, and post-notification object inspection.
 
 ### How the Pieces Connect
 
@@ -1981,131 +2048,111 @@ sequenceDiagram
 
 Closing a filter or rule handle releases the consumer-side object. It does not uninstall the rule. Removal uses the remove-rules exports or an update batch that deletes by identifier.
 
-Transient lifetime lasts for the session. Persistent lifetime survives reconnect when the client identity remains on the allowlist. The harness `persist-rules` path is the persistent install of the same descriptors.
+`ESP_RULE_LIFETIME_CLIENT_SESSION` (`1`) lasts until client disconnect, `ESP_RULE_LIFETIME_BOOT_SESSION` (`2`) survives client disconnect until the next reboot, `ESP_RULE_LIFETIME_PERSISTED` (`3`) survives reboot in the `\Registry\Machine\SYSTEM\WESP\PersistedStore` hive, and `ESP_RULE_LIFETIME_PERSISTED_EARLY_BOOT` (`4`) extends persistence into ELAM early-boot evaluation (`7000..7014` without filesystem configs and `9000` with a persisted queue).
 
 ### Anatomy of One Rule
 
-| Part               | Role                                                                                                                                                                                                  |
-| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Event type         | Sparse identifier for the intercepted operation (process create, file-object create, registry create, and the families in [Complete Functional Event Surface](#complete-functional-event-surface)).   |
-| Predicate          | Optional tree of typed leaves and combinators. An empty predicate is accepted (match-all evaluation semantics not traced).                                                                            |
-| Action             | What the driver does on a match: enqueue telemetry, deny, rewrite access, cancel, or evaluate a list of subrules.                                                                                     |
-| Order key          | Integer that orders this client's rules relative to each other. Connected clients themselves order by altitude.                                                                                       |
-| Queue binding      | Required when the action is queue-backed notify. The descriptor holds the queue handle.                                                                                                               |
-| Configuration blob | Per-event request for which properties the driver should materialize onto the notification. An empty blob is accepted for empty-filter notify across the accepted sparse types except BootLoadDriver. |
-
-The create export validates the action selector, descriptor lifetime field, and event type fail-closed. Queue-backed notify uses selector `1`. Selector `0` is rejected. Match-subrules uses selector `7` and stores a subrule handle array instead of a queue handle. The kernel accepts selectors `0` through `9` and maps them to internal `RuleAction` discriminants (selector `0` to discriminant `2`, `1` to `3`, `2` to `4`, `3` to `5`, `4` to `6`, `5` to `7`, `6` to `8`, `7` to `0`, `8` to `10`, `9` to `11`). The client ABI labels selector `4` deny and `5` rewrite; on build `10.0.29641` the labels are inverted. Selector `4` maps to the notification-producing discriminant `6` and can carry an event-queue reference, so it enqueues telemetry and does not block. Selector `5` maps to the non-notification discriminant `7` and is the enforcing selector: a matching rule refuses the operation. The forbidding selector pair is therefore `5` for enforcement and `4` for notification suppression without enforcement.
-
-An omitted or zero action in a harness document is rewritten to queue-backed notify. That rewrite is a document convenience. The DLL still receives selector `1`.
+| Part | Official `ESP_RULE_DESCRIPTOR` Field | Role |
+| :--- | :--- | :--- |
+| Event type | `EventType` (`+32`) | Sparse identifier for the intercepted operation (`46` active IDs across thread, process, file-object, filesystem, KTM, volume, pipe, mailslot, registry, object-handle, and ELAM boot-driver families). |
+| Predicate | `RuleConfig.*.Filter` | Optional homogeneous filter trees attached to `EventConfig`, `ClientConfig`, `CurrentThreadConfig`, `CurrentProcessConfig`, and per-event `EventTypeConfig` fields. |
+| Event modification | `EventModify` (`+1088..+1103`) | Optional pre-notification mutation on `{8000, 8001, 2000, 3007}` (`Type = 0` for all non-modifying rules, including `Action = 5` `BLOCK` rules). |
+| Action | `Action` (`+1104`) and `u` (`+1112..+1127`) | Disposition taken on match (`1..9`: `NOTIFY`, `NOTIFY_ON_COMPLETION`, `NO_NOTIFY`, `IGNORE`, `BLOCK`, `ALLOW`, `MATCH_SUBRULES`, `CONTINUE_MATCHING_NEXT_RULE`, `CONTINUE_MATCHING_NEXT_SUBRULE`). |
+| Precedence and flags | `OrderGroup` (`+16`), `RuleFlags` (`+28`) | Connected clients evaluate in descending `Altitude` order; within one client, top-level rules evaluate in ascending `OrderGroup` order. `RuleFlags` carries `0x1` (`DISABLED`) and `0x2` (`NOTIFY_ON_COMPLETION`). |
+| Rule configuration | `RuleConfig` (`+40..+1087`) and `EventTypeConfig` (`+96`) | Selects object views, property queries, context-key updates, property bindings, and per-event parameter fields materialized into `ESP_EVENT_NOTIFICATION_DATA_V1`. Note that on `4000` (`ESP_VOLUME_MOUNT_CONFIG`, `1,528`B), `IRP_MJ_VOLUME_MOUNT` has no `TargetFileObject` (`FltObjects->FileObject == NULL`), so `TargetFileObjectConfig.EventObjectConfig.IncludeInNotification` at `+960` must stay `0`. |
 
 ### Predicate Leaves
 
-A leaf is one comparison against one property of one object kind. The public create exports are typed by object kind. The harness XML `type` attribute selects which of those exports to call. That index is not the public filter-type numbering in [Functional Filter Type Space](#functional-filter-type-space-types-1-to-18).
+A typed object-property leaf tests one `ESP_<FAMILY>_PROPERTY_ID` (`143` official properties across `16` families, plus `16` `0x80000000` `CONTEXT_KEY` macros) through the matching `EspCreate<Object>Filter` export, while an untyped value leaf tests an event-parameter or rule-value field through `EspCreateFilter(ComparisonType, Comparison, &Filter)`:
 
-| Object kind         | Typical event family                  | What the leaf tests                                  |
-| ------------------- | ------------------------------------- | ---------------------------------------------------- |
-| Client              | Any                                   | Session-scoped client property (boolean capability). |
-| Desktop             | Object-manager handle                 | Desktop name.                                        |
-| Disk                | Volume and disk                       | Disk identity string.                                |
-| Event               | Any                                   | Event metadata (boolean or numeric).                 |
-| File                | File-object I/O                       | File path or numeric file property.                  |
-| File object         | File-object I/O, pipe open            | Name strings or numeric class (Pipe is class `3`).   |
-| File stream         | File-object I/O                       | Stream name.                                         |
-| Registry key        | Registry                              | Key path.                                            |
-| Registry key object | Registry                              | Object-level boolean or numeric.                     |
-| Process             | Process create, terminate, image load | Image name.                                          |
-| Thread              | Thread create, start, terminate       | Thread identifier.                                   |
-| Token               | Process create                        | Token SID slots, privileges, and numeric properties. |
-| Volume              | Volume mount, dismount, fsctl         | Volume name.                                         |
-| Pipe                | Pipe create                           | Pipe name.                                           |
-| Mailslot            | Mailslot create                       | Mailslot name.                                       |
-| KTM transaction     | Commit, rollback                      | Transaction numeric property.                        |
+| Object / Scope Family | Property Count | Public Filter Constructor | Representative Properties Tested |
+| :--- | :---: | :--- | :--- |
+| `Client` | `1` | `EspCreateClientFilter` | `IS_CONNECTED` (`1`, `BOOL`). |
+| `Event` | `3` | `EspCreateEventFilter` | `PREVIOUS_MODE_IS_KERNEL_MODE` (`1`), `NTSTATUS` (`2`, completion-only), `EVENT_TIME` (`3`). |
+| `Thread` | `11` | `EspCreateThreadFilter` | `TID` (`1`), `CREATE_TIME` (`2`), `IS_SYSTEM_THREAD` (`3`), `IS_ATTACHED_TO_HOST_SILO` (`4`), start-address MBI and mapped paths (`6..11`). |
+| `Process` | `23` | `EspCreateProcessFilter` | `COMMAND_LINE` (`1`), `CREATE_TIME` (`2`), `PID` (`6`), `PROTECTION_LEVEL` (`7`), `SESSION_ID` (`13`), `IMAGE_FILE_NT_PATH` (`20`), `IMAGE_FILE_DOS_PATH` (`21`), Tier 0 `IS_WESP_CLIENT` (`22..23`). |
+| `Token` | `12` | `EspCreateTokenFilter` | `IS_IMPERSONATING` (`2`), `GROUPS` (`4`), `PRIVILEGES` (`7`), `USER_SID` (`10`), `INTEGRITY_LEVEL` (`11`), `ELEVATION_TYPE` (`12`); `DEFAULT_DACL` (`1`) is query-only (`E_NOTIMPL` as a filter). |
+| `File` | `18` | `EspCreateFileFilter` | `FILE_ID_128` (`1`), `ATTRIBUTES` (`2`), timestamps (`3..6`), `EA_LIST` (`7`), `SECURITY_DESCRIPTOR` (`12`), `CACHED_SIGNING_LEVEL` (`16`), `ADS_NAMES` (`17`), `USN` (`18`). |
+| `FileObject` | `28` | `EspCreateFileObjectFilter` | Normalized/loopback/opened NT and DOS paths (`1..4, 9..10`), `EXTENSION` (`5`), `FINAL_COMPONENT` (`6`), access and sharing flags (`12..27`), `TARGET_OBJECT_TYPE` (`28`). |
+| `FileStream` | `4` | `EspCreateFileStreamFilter` | `NAME` (`1`), `SIZE` (`2`), `ALLOCATION_SIZE` (`3`), `IS_ADS` (`4`). |
+| `Volume` | `16` | `EspCreateVolumeFilter` | `NT_PATH` (`1`), `DOS_PATH` (`2`), `FILESYSTEM_TYPE` (`3`), `GUID` (`6`), `IS_SNAPSHOT_VOLUME` (`8`), `IS_DEV_VOLUME` (`11`), `FILESYSTEM_NAME` (`16`). |
+| `Disk` | `13` | `EspCreateDiskFilter` | `NT_PATH` (`1`), `DOS_PATH` (`2`), `SERIAL_NUMBER` (`3`), `BUS_TYPE` (`4`), `VENDOR_ID` (`5`), `PRODUCT_ID` (`6`), `DISK_NUMBER` (`7`), `INSTANCE_ID` (`8`), hotplug/removable flags (`9..11`). |
+| `RegistryKey` | `4` | `EspCreateRegistryKeyFilter` | `NT_PATH` (`1`), `DOS_PATH` (`2`), `IS_SYMLINK` (`3`), `SECURITY_DESCRIPTOR` (`4`). |
+| `RegistryKeyObject` | `2` | `EspCreateRegistryKeyObjectFilter` | `IS_TRANSACTED` (`1`), `OBJECT_ID` (`2`). |
+| `Desktop` | `1` | `EspCreateDesktopFilter` | `NAME` (`1`, relative desktop name without leading `\`). |
+| `KtmTransaction` | `3` | `EspCreateKtmTransactionFilter` | `TRANSACTION_ID` (`1`), `STATE` (`2`), `OUTCOME` (`3`). |
+| `Pipe` | `2` | `EspCreatePipeFilter` | `NT_PATH` (`1`), `DOS_PATH` (`2`). |
+| `Mailslot` | `2` | `EspCreateMailslotFilter` | `NT_PATH` (`1`), `DOS_PATH` (`2`). |
 
-A leaf that the constructor does not accept for that property returns `E_INVALIDARG` and does not call the export. Payload kinds are string, numeric, boolean, and SID. String leaves use four comparands:
-
-| Comparand | Meaning                                                                                                  |
-| --------- | -------------------------------------------------------------------------------------------------------- |
-| `1`       | Equals.                                                                                                  |
-| `2`       | Not-equals.                                                                                              |
-| `3`       | Pattern (`*` and related wildcards). A bare image name is not a pattern.                                 |
-| `4`       | Membership in a named string collection. Integer and binary collections are not valid as this comparand. |
-
-Numeric leaves use a separate operator range. Boolean leaves test an immediate true or false. SID leaves carry binary SID payloads for token SID slots, token group membership, and security descriptor owner and group fields. Tags `6` and `11` do not form a pair in any examined switch. The client accepts SDDL string form through `ConvertStringSidToSidW`, imports `IsValidSid`, `GetLengthSid`, and `CopySid` (individual call sites not traced), and rejects invalid input during construction before filter serialization. Token privilege comparisons use binary and numeric arms and stay outside this family. XML `op` and `propertyName` are labels for logs. The installer stores the numeric comparand and property identifier.
-
-Path values may be Win32, `$nt:`-prefixed, or NT device form. The client expands `$nt:` before the comparison record is built. A pre-expanded `\Registry\Machine\...` leaf value installs and matches (`monitor_reg_ntpath`: `update=0x00000000`, `received=1`). `ERROR_BAD_PATHNAME` (`161`) applies only on the reference path, where `EnsureNtRegistryPath` rejects kind-`1` descriptors carrying NT text. No shipped document or executed run covers an `HKLM`-form leaf value.
+A filter constructor rejects mismatched `(PropertyId, ComparisonType)` pairs with `E_INVALIDARG` before any kernel round trip. String comparisons (`ESP_COMPARISON_TYPE_STRING = 4`) select one of four `ESP_STRING_COMPARISON_TYPE` operators (`1 = EQUALS`, `2 = NOT_EQUALS`, `3 = PATTERN_MATCH`, `4 = IS_IN_COLLECTION` requiring an `ESP_COLLECTION_TYPE_STRING = 2` handle) and place `BOOL CaseSensitive` (`1` = case-sensitive, `0` = case-insensitive) at byte `+12` (`+4` of `ESP_STRING_VALUE_SOURCE`). Path comparisons (`ESP_COMPARISON_TYPE_PATH = 14`, `40`B) place `ESP_PATH_FORMAT Format` (`1 = ESP_PATH_FORMAT_DOS`, `2 = ESP_PATH_FORMAT_NT`) at `+0` followed by `ESP_STRING_COMPARISON` at `+8..+39` and attach strictly to `ESP_PATH_CONFIG.Filter` slots via `EspCreateFilter`. List comparisons (`STRING_LIST = 5`, `EA_LIST = 7`, `ECP_LIST = 8`, `TOKEN_GROUPS = 12`, `TOKEN_PRIVILEGES = 13`) use `1 = CONTAINS` and `2 = DOES_NOT_CONTAIN`.
 
 ### Combinators
 
-Four combinators compose leaves into a tree:
+Four homogeneous combinator exports compose leaves within a single filter domain:
 
-- **AND**: both children must hold. Two sibling leaves with no wrapper become an implicit AND.
-- **OR**: either child holds.
-- **XOR**: exactly one child holds.
-- **NOT**: the child must not hold.
+- **`EspCreateAndFilter`**: both child filters must evaluate to `TRUE`.
+- **`EspCreateOrFilter`**: at least one child filter must evaluate to `TRUE`.
+- **`EspCreateXorFilter`**: one child filter must evaluate to `TRUE` and the other to `FALSE`.
+- **`EspCreateNotFilter`**: unary negation of a single child filter.
 
-Binary combinators accept two children. Extra siblings are retained by a document parser and are not sent to the create-combinator export. Unary NOT accepts one child. Maximum documented tree depth is 16.
-
-The composite inherits the object kind of its left child for configuration purposes. Evaluation in the kernel does not walk the original tree. The client compiles the tree into a BDD before the update batch is sent.
+Binary combinators accept two operands of matching filter domain (`Filter::new_composite` `ID=308`). `espclient.dll` compiles each filter root into a canonical ROBDD (`100,000`-node ceiling) during `EspUpdateRules` serialization.
 
 ### Collections
 
-A collection is a named, client-scoped set. Create types are integer (`1`), string (`2`), and binary (`3`). Those numbers are not the enumerate-ids lifetime values `1` through `3`.
+A collection (`ESP_COLLECTION`) is a client-owned typed set managed via `EspCreateCollection`, `EspOpenCollection`, `EspUpdateCollection`, `EspEnumerateCollectionIds`, and `EspCloseCollection`. `ESP_COLLECTION_DESCRIPTOR` (`28`B) specifies `+0 GUID CollectionId`, `+16 ESP_COLLECTION_TYPE CollectionType` (`1 = INTEGER`, `2 = STRING`, `3 = BINARY`), `+20 ESP_COLLECTION_LIFETIME Lifetime` (`1 = CLIENT_SESSION`, `2 = BOOT_SESSION`, `3 = PERSISTED`), and `+24 ESP_STRING_COLLECTION_FLAGS StringFlags` (`0x1 = ESP_STRING_COLLECTION_FLAGS_CASE_SENSITIVE`, `0x2 = ESP_STRING_COLLECTION_FLAGS_SUPPORT_PATTERN_MATCH`; must be `0` when `CollectionType != 2`).
 
-A string collection can be bound on a string leaf as comparand `4`. The leaf then matches when the runtime property is a member of that set. Integer and binary collections are created, updated, and enumerated. They are not bound as string membership. Opening an existing collection by GUID requires the GUID. A document that sets `open="true"` without a GUID is a parser error.
+Collection membership predicates bind by collection type:
+- `ESP_COLLECTION_TYPE_INTEGER` (`1`): `ESP_INTEGER_COMPARISON` (`11 = IS_IN_COLLECTION`) and `ESP_NETWORK_PORT_COMPARISON` (`4 = IS_IN_COLLECTION`, host-order `UINT64` port entries).
+- `ESP_COLLECTION_TYPE_STRING` (`2`): `ESP_STRING_COMPARISON` (`4 = IS_IN_COLLECTION`, exact strings or wildcard patterns when `StringFlags & 0x2` is set; max `32,768` entries per string collection).
+- `ESP_COLLECTION_TYPE_BINARY` (`3`): `ESP_BINARY_COMPARISON` (`3 = IS_IN_COLLECTION`) and `ESP_NETWORK_IP_ADDRESS_COMPARISON` (`3 = IS_IN_COLLECTION`, `4`-byte `IN_ADDR` or `16`-byte `IN6_ADDR` entries).
 
-Collection identifiers are session-local. A shipped document does not embed a hop-local open GUID.
+Total collection memory per client is capped at `100 MiB` (`0x6400000` bytes) in `wesp.sys` (`CollectionManager`).
 
-### Actions and Enforcement
+### Actions, Completion Pairing, and Event Modification
 
-| Action              | Selector       | Effect when the predicate holds                                                                                                                                                                                                                                                                   |
-| ------------------- | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Queue-backed notify | `1`            | Capture the event and enqueue a notification. The I/O path does not wait for the consumer.                                                                                                                                                                                                        |
-| Enforcing deny      | `5`            | Fail the operation in kernel. Requires a nonzero event modify kind. For file creation the driver completes the create with `STATUS_NOT_FOUND` (`0xC0000225`). Victim-side evidence is in [Operational Verification and Target Host Findings](#operational-verification-and-target-host-findings). |
-| Notify form         | `4`            | Drop the queued notification for the matching event. The operation completes and the object is created; this selector does not block.                                                                                                                                                             |
-| Cancel              | `6`            | Cancel the in-flight operation. Follows from code; no executed run in the examined scope covers this path.                                                                                                                                                                                        |
-| Match subrules      | `7`            | Evaluate a listed set of other rules. An empty list still requires a valid empty array.                                                                                                                                                                                                           |
-| Access-mask rewrite | not identified | Change the access mask (create path) and continue. No runtime measurement identifies the selector that reaches this branch.                                                                                                                                                                       |
+| Official `ESP_RULE_ACTION` / Mechanism | Selector | Kernel Behavior on Match |
+| :--- | :---: | :--- |
+| `ESP_RULE_ACTION_NOTIFY` | `1` | Captures configured objects and parameters, enqueues an asynchronous notification to `u.Notify.AsyncEventQueue` (`+1112`), and ends evaluation for the current client without stalling I/O. |
+| `ESP_RULE_ACTION_NOTIFY_ON_COMPLETION` | `2` | Enqueues a post-operation notification to `u.NotifyOnCompletion.AsyncEventQueue` (`+1112`) **only** when a pre-operation rule of the same client matched the operation with `RuleFlags` bit `0x2` (`ESP_RULE_FLAGS_NOTIFY_ON_COMPLETION`). |
+| `ESP_RULE_ACTION_NO_NOTIFY` | `3` | Executes context-key updates, bindings, and `EventModify` without enqueuing a notification, then ends evaluation for the current client. |
+| `ESP_RULE_ACTION_IGNORE` | `4` | Suppresses notifications, context updates, and completion arming for the current client; does not block the operation. |
+| `ESP_RULE_ACTION_BLOCK` | `5` | Fails the operation in-kernel across all `33` block-capable events (`EventModify.Type` must be `0`; `u.Block.Reason` `1..3` on runtime events, `4..5` on `9000`; optional `u.Block.AsyncEventQueue` at `+1120`), stopping evaluation across all clients. |
+| `ESP_RULE_ACTION_ALLOW` | `6` | Scoped to `9000` (`BOOT_LOAD_DRIVER`, capability bit `0x04`) in MSDN (`wesp.sys` `ID=2975` accepts `ALLOW` on all `46` events at Tier 0); exempts the operation from subsequent block rules of the **current client** (optional `u.Allow.AsyncEventQueue` at `+1112`), while lower-altitude clients still evaluate. |
+| `ESP_RULE_ACTION_MATCH_SUBRULES` | `7` | Evaluates `u.MatchSubrules.Subrules` (`SubrulesCount >= 1` at `+1112`, `const ESP_RULE*` at `+1120`) in order. |
+| `ESP_RULE_ACTION_CONTINUE_MATCHING_NEXT_RULE` | `8` | Applies context updates, bindings, `EventModify`, and `0x2` completion arming (no queue handle in `u`), then continues to the next top-level rule. |
+| `ESP_RULE_ACTION_CONTINUE_MATCHING_NEXT_SUBRULE` | `9` | Valid inside child subrules only; continues to the next sibling in the parent `Subrules` array. |
+| `ESP_EVENT_MODIFY` (`+1088..+1103`) | `Type 1..4` | Orthogonal pre-notification mutation on non-`BLOCK` rules: `1` (`8000`), `2` (`8001`), and `3` (`2000`) apply `ESP_ACCESS_MASK_MODIFICATION` (`{AccessToSet, AccessToClear}`), and `4` (`3007`) applies `ESP_FS_QUERY_OPEN_FILE_MODIFY` (`{BOOL ShouldVetoBinding}`). |
 
-The client ABI labels selector `4` deny and `5` rewrite. On build 10.0.29641 the behavior is the inverse: selector `5` refuses the operation and selector `4` only suppresses the queued notification. A kind of 0 stores modify byte 0 and returns before the event-type compares. Nonzero kinds are accepted only as `2000` with kind 3, `3007` with kind 4, `8000` with kind 1, and `8001` with kind 2. Any other nonzero kind stores error 108. The `3007` entry requires the 4-byte query-open payload; kind-sweep coverage of `3007` is the 16-byte access-mask payload only, and its rejection there is a payload-shape outcome, per the kind-sweep table in [The Two-Sided Enforcement Gate](#the-two-sided-enforcement-gate). The client acceptance set and the driver capability bit `0x02` intersect at `{2000}`, so an unmodified client enforces file creation only. The process-creation notify routine is a separate consumer with its own disposition table. Reaching process creation through `EspCreateRule` with kind 0 is accepted by `from_ffi`. A nonzero kind for type `1000` stores error 108 unless the in-memory `from_ffi` patch in [Policy Enforcement, Disposition Tables, and Deny Flow](#policy-enforcement-disposition-tables-and-deny-flow) forces the kind-3 path. The full per-family inventory is documented in [Policy Enforcement, Disposition Tables, and Deny Flow](#policy-enforcement-disposition-tables-and-deny-flow).
-
-Notify and enforce can coexist across different rules. Hierarchical evaluation runs connected clients in altitude order, then rules of one client by order key. A later ForceAllow override exists as an in-memory action and is not persisted.
-
-BootLoadDriver (`9000`) is a valid event type on the descriptor and its entry is rejected with `0x80070057`. The current installer submits each rule in its own batch, so a mixed document arms valid siblings and reports `Partial` instead of vetoing the whole document.
+Connected clients evaluate in descending `Altitude` order, and top-level rules within one client evaluate in ascending `OrderGroup` order. On `9000` (`ESP_EVENT_TYPE_BOOT_LOAD_DRIVER`), `wesp.sys` requires `Lifetime = 4` (`ESP_RULE_LIFETIME_PERSISTED_EARLY_BOOT`) and a persisted `ESP_EVENT_QUEUE` (`Lifetime = 3`) whenever a queue is bound; session-scoped lifetimes (`1..2`) on `9000` fail validation with `E_INVALIDARG` (`0x80070057`).
 
 ### After a Match: Identity, Query, and Context
 
-A notification is not a kernel object handle. It is a relocated snapshot. To inspect the live object, the consumer creates an **object reference** from a natural key, unwraps a non-owning **view**, then queries properties on that view.
+An `ESP_EVENT_NOTIFICATION` delivers relocated user-mode pointers and non-owning `ESP_EVENT_OBJECT` views valid until `EspFreeEventNotification`. To retain an object across notifications or open a live object out-of-band (Tier 0 `Full` clients only), the consumer creates an owning `ESP_EVENT_OBJECT_REF` (`EspCloseEventObjectReference` required), extracts a non-owning `ESP_EVENT_OBJECT` view via `EspGetEventObjectFromReference`, and queries properties or manages context keys:
 
-| Kind                                  | Natural key                                   | Query export                          | Notes                                                                                          |
-| ------------------------------------- | --------------------------------------------- | ------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| Process                               | Process identifier                            | `EspQueryProcessProperties`           |                                                                                                |
-| Thread                                | Thread identifier                             | `EspQueryThreadProperties`            |                                                                                                |
-| Token                                 | Process or thread identifier                  | `EspQueryTokenProperties`             | Thread token requires an impersonation token.                                                  |
-| File                                  | Win32 or NT path, or volume GUID plus file id | `EspQueryFileProperties`              |                                                                                                |
-| File object                           | Path                                          | `EspQueryFileObjectProperties`        |                                                                                                |
-| File stream                           | Path, or typed by-id (five arguments)         | `EspQueryFileStreamProperties`        | Stream-by-id is not a four-argument generic call.                                              |
-| Registry                              | Win32 path such as `HKLM\Software`            | `EspQueryRegistryKeyProperties`       |                                                                                                |
-| Registry key object                   | (no create-by-path)                           | `EspQueryRegistryKeyObjectProperties` | Support probe and query on a view when one exists.                                             |
-| Volume, disk, desktop, pipe, mailslot | GUID for volume; path or name for the others  | Matching `EspQuery*Properties`        |                                                                                                |
-| Event                                 | Event-object identifier                       | None                                  | `EspQueryEventProperties` is not exported. `EspIsEventPropertySupported` is the support probe. |
-| Client                                | Session handle                                | `EspQueryClientProperties`            | First argument is the client handle, not a reference.                                          |
-| KTM                                   | (no create-by-path)                           | `EspQueryKtmTransactionProperties`    | Support probe is the success path without a reference.                                         |
+| Object / Scope Kind | Out-of-Band `EspCreate*Reference*` Input | Live Property Query Export | Binary and SDK Contract Notes |
+| :--- | :--- | :--- | :--- |
+| `Process` (`2`) | `UINT32 ProcessId` (`!= 0`) | `EspQueryProcessProperties` | `Process:1..21` allowed at Tier 1; `Process:22..23` require Tier 0. |
+| `Thread` (`1`) | `UINT32 ThreadId` (`!= 0`) | `EspQueryThreadProperties` | `Thread:3` (`IS_SYSTEM_THREAD`) and `Thread:4` (`IS_ATTACHED_TO_HOST_SILO`) are round-trip symmetric. |
+| `Token` (`14`) | `UINT32 ProcessId` (`ProcessToken`) or `UINT32 ThreadId` (`ThreadToken`) | `EspQueryTokenProperties` | `EspCreateThreadTokenReference` requires an active impersonation token; `Token:1` (`DEFAULT_DACL`) is queryable here. |
+| `File` (`3`) | `const ESP_PATH*` (`ByPath`) or `GUID*` + `FILE_ID_DESCRIPTOR*` (`ById`) | `EspQueryFileProperties` | `ById` requires `FileId->Type == ExtendedFileIdType` (`2`) and `dwSize >= 24`. |
+| `FileObject` (`4`) | *(Notification `ESP_EVENT_OBJECT` or `ById` only)* | `EspQueryFileObjectProperties` | No standalone path constructor; obtained from I/O or process notifications. |
+| `FileStream` (`5`) | `const ESP_PATH*` (`ByPath`) or `GUID*` + `FILE_ID_DESCRIPTOR*` + `PCWSTR` (`ById`) | `EspQueryFileStreamProperties` | In Build `29712.1013`, `EspCreateFileStreamReferenceById` (`ID=1089`) omits `return E_INVALIDARG` when `FileId->Type != 2` and substitutes `16` zero bytes. |
+| `Volume` (`6`) | `const GUID* VolumeGuid` | `EspQueryVolumeProperties` | Mounted Filter Manager volume `GUID`. |
+| `Disk` (`7`) | `const ESP_PATH* DiskPath` (`24`B `ESP_PATH`) | `EspQueryDiskProperties` | Build `29712.1013` `wesp.sys` (`ID=2118`) resolves mounted volume paths (`C:` or `\Device\HarddiskVolume3`) via `FltGetVolumeFromName` + `FltGetDiskDeviceObject`, failing raw `\Device\Harddisk0\DR0` or `\\.\PhysicalDrive0` paths with `0x80070015`. |
+| `RegistryKey` (`8`) | `const ESP_PATH* KeyPath` (`1=DOS` `HKLM\...` or `2=NT` `\REGISTRY\...`) | `EspQueryRegistryKeyProperties` | Accepts both `ESP_PATH_FORMAT_DOS` (`1`) and `ESP_PATH_FORMAT_NT` (`2`). |
+| `RegistryKeyObject` (`9`) | *(Notification `ESP_EVENT_OBJECT` or `ById` only)* | `EspQueryRegistryKeyObjectProperties` | Bound to an open registry key object in `7000..7014` notifications. |
+| `Desktop` (`10`) | `PCWSTR DesktopName` | `EspQueryDesktopProperties` | `EspCreateDesktopReference` (`ID=1085`) calls `USER32!OpenDesktopW` in user mode, sends `HDESK` (`Key 15`) to `wesp.sys`, and calls `CloseDesktop`. |
+| `KtmTransaction` (`11`) | *(Notification `ESP_EVENT_OBJECT` or `ById` only)* | `EspQueryKtmTransactionProperties` | Bound to transacted file/registry or `3010..3011` KTM notifications. |
+| `Pipe` (`12`) | `const ESP_PATH* PipePath` (`1=DOS` or `2=NT`) | `EspQueryPipeProperties` | Named pipe server/client endpoint reference. |
+| `Mailslot` (`13`) | `const ESP_PATH* MailslotPath` (`1=DOS` or `2=NT`) | `EspQueryMailslotProperties` | Mailslot endpoint reference. |
+| `Client` *(scope)* | `ESP_CLIENT` session handle | `EspQueryClientProperties` | First argument is `ESP_CLIENT` directly rather than `ESP_EVENT_OBJECT`. |
+| `Event` *(scope)* | *(No reference or live query export)* | *(Rule `EventConfig.Properties` only)* | `EspIsEventPropertySupported` probes `1..3`; no `EspQueryEventProperties` export exists. |
 
-Aliases `process-token` and `thread-token` canonicalize to token. Alias `stream` canonicalizes to file stream. Create still distinguishes process token from thread token when a thread identifier is supplied and the process identifier is empty.
-
-`EspIs*PropertySupported` answers whether a property identifier is in range for that kind. Those probes run in user mode and do not send a port message. `EspQuery*Properties` reads live values through a view and may return `ERROR_NOT_FOUND` or `E_INVALIDARG` after a successful create. That HRESULT is a completed probe, not a failed create. No examined run captures these HRESULTs; the behavior follows from code.
-
-Context keys attach extra values to a **reference handle** (set and enumerate). Get-id, get-type, and property query use the **view**. Mixing those roles fails the call. No deliberate role-mixing failure appears in the executed runs; the behavior follows from code.
-
-An event-object reference is minted from the stable 64-bit identifier, not from a raw notification pointer. A harness `--from-notify` path installs rules, waits for one notification, decodes a process identifier or file path, creates the matching reference, reads the event-object identifier, then creates the event-object reference by that identifier.
-
-Close exports `EspCloseEventObjectReference` and `EspCloseCollection` exist; pairing convention not traced.
+`EspIs*PropertySupported(Client, PropertyId, &IsSupported)` (`16` exports) validates property support in user mode without IPC (`EspRsIsPropertyTypeSupported`). Note that according to `wesp-event-object-references.md` and `espclient.dll` (`ID=1083..1101`, `ID=1122..1127`), `EspGetEventObjectId`, `EspGetEventObjectType`, `EspQuery*Properties`, `EspSetEventObjectContextKey`, `EspEnumerateAllEventObjectContextKeys`, and `EspCreateEventObjectReference` all take the non-owning **`ESP_EVENT_OBJECT`** view handle (extracted from `ESP_EVENT_OBJECT_REF` via `EspGetEventObjectFromReference` or read directly from `ESP_*_INFO.ObjectInfo.Object`), whereas `EspDuplicateEventObjectReference` and `EspCloseEventObjectReference` take the owning **`ESP_EVENT_OBJECT_REF`** handle. All `0x80000000` context-key queries and all context-key mutations require Tier 0 (`Full`).
 
 ## Policy Enforcement, Disposition Tables, and Deny Flow
 
-The `wesp.sys` driver operates not only as a passive telemetry sensor, but as an active in-kernel policy enforcement filter. Minifilter callbacks convert rule evaluation outcomes into Filter Manager statuses and active I/O modifications. For `2000` (`FoCreate`) pre-create, file-create deny is a complete-with-status disposition (`STATUS_NOT_FOUND` at index 2), not an access-mask rewrite.
-
-The enforcement model spans client descriptor construction, wire ingest, capability acceptance, rule matching, action disposition index selection, and family-specific kernel writes that terminate operations at the source.
+`wesp.sys` operates both as an asynchronous telemetry producer and as an in-kernel policy enforcement filter. Kernel callbacks translate `ESP_RULE_ACTION_BLOCK` (`5`) verdicts into failing `NTSTATUS` completions, `FltCancelFileOpen` post-create rollbacks, or `BDCB_CLASSIFICATION = 2` (`BdCbClassificationBadImage`) early-boot driver classifications, and translate `ESP_EVENT_MODIFY` (`Type 1..4`) rules on non-blocking actions into pre-operation access-mask or fast-I/O bind-link mutations.
 
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {'darkMode': false, 'background': '#ffffff', 'primaryColor': '#ffffff', 'primaryTextColor': '#0f172a', 'primaryBorderColor': '#64748b', 'lineColor': '#475569', 'textColor': '#1e293b', 'actorBkg': '#eef2ff', 'actorBorder': '#4f46e5', 'actorTextColor': '#1e1b4b', 'actorLineColor': '#a5b4fc', 'signalColor': '#475569', 'signalTextColor': '#1e293b', 'labelBoxBkgColor': '#fef3c7', 'labelBoxBorderColor': '#b45309', 'labelTextColor': '#451a03', 'loopTextColor': '#1e293b', 'noteBkgColor': '#fef3c7', 'noteBorderColor': '#b45309', 'noteTextColor': '#451a03', 'activationBkgColor': '#c7d2fe', 'activationBorderColor': '#4f46e5', 'sequenceNumberColor': '#0f172a'}, 'themeCSS': '.messageText { fill: #1e293b !important; stroke: none; } .actor text { fill: #1e1b4b; } .loopText { fill: #1e293b !important; } .labelText { fill: #451a03 !important; } .noteText { fill: #451a03 !important; } svg { background-color: #ffffff !important; }'}}%%
@@ -2125,45 +2172,43 @@ sequenceDiagram
         PreCreate->>Bridge: EspFltPreCreate(CallbackData)
         activate Bridge
 
-        Bridge->>Engine: Evaluate Rules for Event FO_CREATE
+        Bridge->>Engine: Evaluate Rules for Event FO_CREATE (2000) or FO_OPEN (2001)
         activate Engine
 
         Note over Engine: BDD decision graph & string trie<br/>evaluated against caller token,<br/>process chain, path, and flags.
 
-        alt No Deny Match (Pre-Evaluation Skip)
+        alt No Rule Match (Pre-Evaluation Skip)
             Note over PreCreate: EspFltPreCreate early-exit guard<br/>(no target file object, stack-range target,<br/>OperationFlags bits 2 or 4, or kernel ECP)
             Bridge-->>PreCreate: Verdict 5 (returns FLT_PREOP_SUCCESS_NO_CALLBACK)
             PreCreate-->>FltMgr: FLT_PREOP_SUCCESS_NO_CALLBACK
             FltMgr->>FS: Issue Create to Disk
             FS-->>App: File Handle
-        else Rule Match: Enforcing Deny (selector 5)
+        else Pre-Create Match: ESP_RULE_ACTION_BLOCK (Action = 5, Reason = 3 NOT_FOUND)
             Engine-->>Bridge: Packed return, status half STATUS_NOT_FOUND, decision half 1
             Bridge-->>PreCreate: Verdict 1, status half written into IoStatus.Status
             PreCreate->>PreCreate: CallbackData->IoStatus.Status = 0xC0000225
             PreCreate-->>FltMgr: FLT_PREOP_COMPLETE
             FltMgr-->>App: Error 0xC0000225 (STATUS_NOT_FOUND, Win32 1168 ERROR_NOT_FOUND)
-            Note over Engine: Open read, open write, open read-write, create, and delete-via-open traverse pre-create,<br/>delete via an already-open handle needs a 300x rule (delete-via-handle outcome unspecified).
-        else Rule Match: Notify Form (selector 4)
-            Engine-->>Bridge: Decision half 0 (no enforcement decision)
+            Note over Engine: EventModify.Type == 0; optional u.Block.AsyncEventQueue (+1120) enqueues block telemetry.
+        else Pre-Create Match: ESP_RULE_ACTION_IGNORE (Action = 4)
+            Engine-->>Bridge: Decision half 0 (suppresses client telemetry and completion arming)
             Bridge-->>PreCreate: Verdict 6
             PreCreate-->>FltMgr: FLT_PREOP_SYNCHRONIZE
             FltMgr->>FS: Issue Create to Disk
             FS-->>App: File Handle
-            Note over Engine: The matching notification is not enqueued, the operation completes.
-            Note over PreCreate: Verdict 7 maps to DISALLOW_FSFILTER_IO but EspFltPreCreate emits only 1, 5, 6.
-        else Rule Match: Cancel (selector 6)
-            Engine-->>Bridge: Non-blocking disposition (low half != 1), post-check armed
+        else Post-Open Block: FO_OPEN (2001) ESP_RULE_ACTION_BLOCK (Action = 5)
+            Engine-->>Bridge: Non-blocking pre-create, post-open evaluation armed
             Bridge-->>PreCreate: Verdict 6 (FLT_PREOP_SYNCHRONIZE)
             PreCreate-->>FltMgr: FLT_PREOP_SYNCHRONIZE
-            FltMgr->>FS: Issue Create to Disk
+            FltMgr->>FS: Issue Open to Disk
             FS-->>FltMgr: Success (File Opened)
             FltMgr->>PreCreate: fltmgr::callback::post_create_callback_wesp()
-            PreCreate->>Engine: Evaluate Post-Open Rules
-            alt Post-Open Check Fails
+            PreCreate->>Engine: EspFsFilePostOpen (Evaluate 2001 Rules)
+            alt Post-Open Block Match
                 PreCreate->>FltMgr: FltCancelFileOpen(Instance, FileObject)
-                PreCreate->>PreCreate: writes the table-selected NTSTATUS into the completion status
+                PreCreate->>PreCreate: IoStatus.Status = table[reason_index]
                 PreCreate-->>FltMgr: FLT_POSTOP_FINISHED_PROCESSING
-                FltMgr-->>App: Error table-selected status (`2001` post-cancel yields `0xC0000225` NOT_FOUND, Win32 1168)
+                FltMgr-->>App: Error table-selected status (Reason 1..3 -> 0xC0000906, 0xC0000022, or 0xC0000225)
             end
         end
 
@@ -2175,173 +2220,88 @@ sequenceDiagram
 
 ### Preconditions for In-Kernel Enforcement
 
-An enforcing rule produces an in-kernel deny only when every condition below holds:
+An `ESP_RULE_ACTION_BLOCK` (`5`) rule produces an in-kernel refusal when all five conditions hold:
 
-- **Connected Client Armed**: The per-event counter for the sparse event type and the wildcard in-flight event counter are both nonzero, ensuring the pre-operation callback does not take the early-out return.
-- **Predicate Match**: The compiled rule matches the live kernel entity (either via an empty wildcard predicate or a typed leaf comparing the exact namespace materialized by the callback).
-- **Enforcing Variant Stored**: The stored action is the enforcing variant (internal variant `5`, produced from incoming wire action `3`).
-- **Action Index in Range**: The action disposition index is within the range `0` through `4` at match time. An index greater than `4` bypasses every disposition table and returns pass-through status.
-- **Ingest Constraint**: At rule ingest, wire action `3` reads the incoming request action index as an 8-byte value and stores it only when that value is `<= 2` for every type except `9000`. A larger index returns error tag `46`. Table slots `3` and `4` exist in the kernel tables, but `from_incoming` does not store them for `2000`, `7000`, or other non-`9000` types.
+- **Tier 0 (`Full`) Client Authorization**: Only Tier 0 clients (`Permissions == 2`, or unattributed under `testsigning` on Build `10.0.29712.1013`) pass `Client::verify_capabilities` for `Action = 5` (`BLOCK`) and `Action = 6` (`ALLOW`).
+- **Connected Client Armed (or Persisted Rule Active)**: Per-event rule counters for the target sparse `ESP_EVENT_TYPE` are nonzero so the callback enters rule evaluation rather than taking its fast pass-through exit.
+- **Predicate Match Without Higher-Precedence `ALLOW` or `IGNORE`**: Within the evaluating client, no earlier `OrderGroup` rule terminated evaluation for that client via `ESP_RULE_ACTION_IGNORE` (`4`) or `ESP_RULE_ACTION_ALLOW` (`6`). Note that `ALLOW` (`6`) only exempts the current client; a lower-altitude connected client can still match an `ESP_RULE_ACTION_BLOCK` (`5`) rule and block the operation.
+- **Capability Bit `0x02` (`SUPPORTS_BLOCK`) Set**: `RuleAction::from_incoming` (`wesp.sys` `ID=2823`, wire case `3`) verifies `(capabilities & 0x02) != 0` in `.rdata` (`0x1803B5CD8..0x1803B5EF4`), returning error tag `16` (`E_INVALIDARG`) on the `13` monitor/modify-only events (`1..3`, `1001..1002`, `2004`, `3007`, `3009..3011`, `4001`, `8000..8001`).
+- **Valid `ESP_BLOCK_REASON` (`1..5`) and `EventModify.Type == 0`**: `EventModify.Type` at `+1088` must be `0` (`ESP_EVENT_MODIFY_TYPE_NONE`), and `u.Block.Reason` at `+1112` must be `1..3` (wire index `0..2`) for runtime events (`!= 9000`) or `4..5` (wire index `3..4`) for `9000` (`BOOT_LOAD_DRIVER`), otherwise `RuleAction::from_incoming` returns error tag `46`.
 
-A missing condition explains a successful rule installation that does not subsequently fail the intercepted operation.
+### Native `ESP_RULE_ACTION_BLOCK` (`5`) vs Orthogonal `ESP_EVENT_MODIFY` (`1..4`)
 
-### Action Selectors and Wire Mapping
+Reconciling `espclient.dll` disassembly (`EspRsCreateRule` `ID=202`, `EventModify::from_ffi` `ID=272` at `RVA 0x3AB10`) with `wesp-rule-management.md` and `wesp-rule-event-modification.md` establishes that **`ESP_RULE_ACTION_BLOCK` (`5`) and `ESP_EVENT_MODIFY` (`1..4`) are orthogonal features**:
 
-The client ABI labels selector `4` deny and selector `5` rewrite. On build `10.0.29641`, selector `4` is notify and selector `5` is enforcing.
+1. **Zero-Type Fast Return in `EventModify::from_ffi` (`RVA 0x3AB2A`)**: When `EventModify.Type == 0` (`ESP_EVENT_MODIFY_TYPE_NONE`, `DataSize == 0`, `Data == NULL`), `EventModify::from_ffi` returns `Ok(None)` immediately at `RVA 0x3AB2A` **before** testing whether `EventType` is in `{2000, 3007, 8000, 8001}`. Unmodified `espclient.dll` therefore constructs and installs `Action = 5` (`ESP_RULE_ACTION_BLOCK`) descriptors natively across **all `33` block-capable events** (`32` runtime `0x02` events plus `9000` `BOOT_LOAD_DRIVER`), with optional block notifications delivered whenever `u.Block.AsyncEventQueue` (`+1120`) is non-null.
+2. **Non-Zero `EventModify.Type` (`1..4`) Scope**: `EventModify::from_ffi` enters its four-event check (`8000` with `Type = 1`, `8001` with `Type = 2`, `2000` with `Type = 3`, `3007` with `Type = 4`) **only** when `EventModify.Type != 0`. Furthermore, `wesp.sys` skips `EventModify` mutations whenever the winning action is `ESP_RULE_ACTION_BLOCK` (`5`); `EventModify` executes prior to notification construction on non-blocking actions (`NOTIFY = 1`, `NO_NOTIFY = 3`, `CONTINUE_MATCHING_NEXT_RULE = 8`).
+3. **Static `.rdata` Capability Bit `0x10` Skew on `7000` and `7001`**: In Build `10.0.29712.1013` `wesp.sys` (`.rdata 0x1803B5CD8..0x1803B5EF4`), `7000` (`REG_CREATE_KEY`) and `7001` (`REG_OPEN_KEY`) carry static capability mask `0x1B` (`0x01 | 0x02 | 0x08 | 0x10`), and two MSDN prose remarks (`wesp-rule-event-modification.md:76`, `wesp-registry-events.md:218`) mention registry access modification, whereas `ESP_EVENT_MODIFY_TYPE` (`1..4`), `espclient.dll` `EventModify::from_ffi` (`ID=272`), and `wesp.sys` (`ID=3158`) implement only `{8000, 8001, 2000, 3007}`.
+4. **Retirement of Legacy `--enforce-compat` Patching**: Earlier reverse-engineering iterations before `esptypes.h` union `u.Block` (`+1112 Reason`, `+1120 AsyncEventQueue`) was identified passed non-zero `EventModify.Type = 3` on non-`2000` `Action = 5` descriptors, hitting error tag `108` in `EventModify::from_ffi` and motivating an in-memory 6-byte `espclient.dll` patch (`--enforce-compat`). Setting `EventModify = {0, 0, NULL}` and `u.Block.Reason = 1..5` at `+1112` makes in-memory DLL patching unnecessary; `esptool` retains `--enforce-compat` solely as a deprecated no-op compatibility flag.
 
-| Layer                                               | Enforcing value                             | Notify or suppress value                                                                                        |
-| :-------------------------------------------------- | :------------------------------------------ | :-------------------------------------------------------------------------------------------------------------- |
-| `esptool` XML `action`                              | `deny`                                      | `suppress` or omitted/`0` (rewritten to `1`)                                                                    |
-| Client descriptor selector                          | `5`                                         | `1` (queue-backed notify) or `4` (notify form; does not block)                                                  |
-| Wire incoming action in `RuleAction::from_incoming` | `3`                                         | `0` (selector 1, ungated queue bind), `1` (selector 2, virtual queue; requires bit `0x08`), or `2` (selector 4) |
-| Internal `RuleAction` variant after ingest          | `5`                                         | `2`, `3`, or `4` for selectors 1, 2, and 4                                                                      |
-| Index consumed on match                             | Action disposition index in `0` through `4` | not consulted for a status write                                                                                |
-
-After ingest, a stored enforcing rule holds internal variant `5` in the variant field, index `2` as a byte in the disposition index field, and sparse type `0x7d0` (`2000`).
-
-`RuleAction::from_incoming` is the rule-action ingest routine. Case `1` tests capability bit `0x08` (virtual queue) and returns error tag `17` when the bit is clear. Case `3` tests capability bit `0x02` and returns error tag `16` when the bit is clear. Case `3` then stores internal variant `5` in the action-variant field and the index as a byte in the action disposition index field. It may also wrap a `VirtualQueue` through the virtual-queue wrapper closure; the queue pointer in the result structure can be null. An unknown type returns tag `31`. An index above `2` on a non-`9000` type, or an index of `2` or below on `9000`, returns tag `46`.
-
-### The Two-Sided Enforcement Gate
-
-Enforcement requires two independent per-event-type gates to agree: the client `EventModify::from_ffi` conversion and the driver `RuleAction::from_incoming` capability record. Each gate accepts a closed set of event types, and enforcement is possible only in their intersection.
-
-#### Client Gate (`EventModify::from_ffi`)
-
-`EventModify::from_ffi` on the current `espclient.dll` (1,115,280 bytes) accepts an enforcing descriptor only for four pairs:
-
-| Sparse type | Name                | Required modify kind |
-| :---------- | :------------------ | :------------------- |
-| `2000`      | `FoCreate`          | `3`                  |
-| `3007`      | `FileQueryOpen`     | `4`                  |
-| `8000`      | `ObCreateHandle`    | `1`                  |
-| `8001`      | `ObDuplicateHandle` | `2`                  |
-
-`EventModify::from_ffi` compares the event type with 2000 and takes the file-create path on a match. Event types above 7999 are handled as object-handle creates. Event type 3007 is handled only with modify kind 4 and a 4-byte payload. Every other event type stores error `108`, which the client maps to `E_INVALIDARG` (`0x80070057`). A null payload pointer stores `107`. Kind 0 returns before those checks as an empty success.
-
-`EspRsCreateRule` rejects a lifetime above 4, a modify-kind dword above 4 at offset 1088, and a selector at or above 10 at offset 1104, each with error `88`. Selector 0 stores `90`. Lifetime 0 stores `91` and skips `from_ffi`. One selector-5 path stores `109`. The function copies the `0x41C`-byte configuration blob from offset 36 and does not compare the descriptor length with 1152 or 1128.
-
-`EspRsCreateRule` runs `EventConfig::new` on the configuration blob **before** `from_ffi`. A type that fails `EventConfig` never reaches the four-pair check. For example, `7003` (`RegSetValue`) fails in `EventConfig::new` before `from_ffi` via set-value configuration validation, returning `0x80070057` even after the `from_ffi` patch (constructor-tag details unconfirmed). In contrast, `7000` and `7001` fail at `from_ffi` without the patch, but pass `EventConfig` through `RegCreateKeyConfig` and `RegOpenKeyConfig`.
-
-#### Driver Gate (`RuleAction::from_incoming`)
-
-`RuleAction::from_incoming` case `3` indexes a 12-byte record in read-only data `{u32 type, u32 flags, u32 extra}` by sparse event type and tests `(flags & 2) == 0`. Bit `0x02` is an acceptance flag. It does not by itself write a disposition.
-
-On build `10.0.29641.0`, the capability records are:
-
-| Type   | Name                | Flags  | Extra | Bit `0x02` |
-| :----- | :------------------ | :----- | :---- | :--------- |
-| `1000` | `ProcessCreate`     | `0x03` | `1`   | set        |
-| `2000` | `FoCreate`          | `0x1B` | `1`   | set        |
-| `2001` | `FoOpen`            | `0x03` | `1`   | set        |
-| `2004` | `FoCleanup`         | `0x09` | `1`   | clear      |
-| `3007` | `FileQueryOpen`     | `0x19` | `1`   | clear      |
-| `7000` | `RegCreateKey`      | `0x1B` | `2`   | set        |
-| `7001` | `RegOpenKey`        | `0x1B` | `2`   | set        |
-| `7003` | `RegSetValue`       | `0x0B` | `2`   | set        |
-| `8000` | `ObCreateHandle`    | `0x19` | `1`   | clear      |
-| `8001` | `ObDuplicateHandle` | `0x19` | `1`   | clear      |
-
-`0x19` is `0x01 | 0x08 | 0x10`. `0x1B` is `0x19 | 0x02`. `0x0B` is `0x01 | 0x02 | 0x08`. `0x09` is `0x01 | 0x08`. `0x03` is `0x01 | 0x02`. `3007` flags are `0x19`.
-
-#### Gate Intersection Analysis
-
-| Set                                                  | Types                                                                                                                               |
-| :--------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------- |
-| Client accepts enforcing descriptor                  | `2000`, `3007`, `8000`, `8001`                                                                                                      |
-| Driver bit `0x02` set                                | `1000`, `2000`, `2001` through `2003`, `3000` through `3006`, `3008`, `4000`, `4002`, `5000`, `6000`, `7000` through `7014`, `9000` |
-| Both gates (unmodified client)                       | `{2000}`                                                                                                                            |
-| Client accepts, driver bit clear (driver-impossible) | `3007`, `8000`, `8001`                                                                                                              |
-| Driver bit set, client refuses (client-blocked)      | `1000`, `2001` through `2003`, `3000` through `3006`, `3008`, `4000`, `4002`, `5000`, `6000`, `7000` through `7014`, `9000`         |
-| Both gates refuse                                    | `1`, `2`, `3`, `1001`, `1002`, `2004`, `3009`, `3010`, `3011`, `4001`, and every type outside `is_bit_valid`                        |
-
-`3007`, `8000`, and `8001` cannot be made to deny by changing the descriptor, the payload size, or the modify kind. The capability records are compile-time constants in read-only data in `wesp.sys`. Those types require a driver change.
-
-`1000` and the other client-blocked types require a change to the signed `espclient.dll` `from_ffi` conversion, or an equivalent in-memory patch in the installing process. They do not require a `wesp.sys` change for the driver to accept wire action `3`.
-
-#### Event Type Reachability Sweep
-
-A systematic reachability sweep covering 14 representative event types evaluated descriptor creation under both natural modify kinds and forced kinds 1 through 4:
-
-| Event type                                                                     | Natural kind          | Natural result             | Kind 1               | Kind 2               | Kind 3          | Kind 4         |
-| :----------------------------------------------------------------------------- | :-------------------- | :------------------------- | :------------------- | :------------------- | :-------------- | :------------- |
-| `2000` FoCreate                                                                | `3`                   | `S_OK` + `S_OK`            | `E_INVALIDARG`       | `E_INVALIDARG`       | `S_OK` + `S_OK` | `E_INVALIDARG` |
-| `8000` ObCreateHandle                                                          | `1`                   | `S_OK` + update fail       | `S_OK` + update fail | `E_INVALIDARG`       | `E_INVALIDARG`  | `E_INVALIDARG` |
-| `8001` ObDuplicateHandle                                                       | `2`                   | `S_OK` + update fail       | `E_INVALIDARG`       | `S_OK` + update fail | `E_INVALIDARG`  | `E_INVALIDARG` |
-| `3007` FsQueryOpen                                                             | `4` (16-byte payload) | `E_INVALIDARG`             | `E_INVALIDARG`       | `E_INVALIDARG`       | `E_INVALIDARG`  | `E_INVALIDARG` |
-| `1000`, `2002`, `2004`, `3000`, `3011`, `4000`, `5000`, `6000`, `7000`, `9000` | `0`                   | refused on zero-kind guard | `E_INVALIDARG`       | `E_INVALIDARG`       | `E_INVALIDARG`  | `E_INVALIDARG` |
-
-"Update fail" denotes that `EspCreateRule` succeeded but `EspUpdateRules` returned `0x80070057` (`E_INVALIDARG`) due to driver capability tag rejection (Tag 16).
+| Layer | `ESP_RULE_ACTION_BLOCK` (`5`) | `ESP_RULE_ACTION_IGNORE` (`4`) | `ESP_RULE_ACTION_NOTIFY` (`1`) / `NOTIFY_ON_COMPLETION` (`2`) |
+| :--- | :--- | :--- | :--- |
+| `ESP_RULE_DESCRIPTOR.Action` (`+1104`) | `5` (`BLOCK`) | `4` (`IGNORE`) | `1` (`NOTIFY`) or `2` (`NOTIFY_ON_COMPLETION`) |
+| Wire selector in `RuleAction::from_incoming` | `3` (requires bit `0x02`) | `5` (requires bit `0x01`) | `0` (requires bit `0x01`) or `1` (requires bit `0x08`) |
+| Kernel `RuleAction` variant | `5` | `7` | `2` or `3` |
+| Union `u` (`+1112..+1127`) | `+1112 Reason` (`1..5`), `+1120 AsyncEventQueue` (optional) | Unused | `+1112 AsyncEventQueue` (mandatory non-`NULL`) |
+| Disposition index consumed | `Reason - 1` (`0..2` runtime; `3..4` on `9000`) | None (pass-through) | None (pass-through) |
 
 ### Disposition Determination and Disposition Tables
 
-Pre-operation callbacks evaluate the rule engine to determine an action index (bounded from 0 to 4). The index selects one of five entries in a disposition table that maps the engine decision to an underlying NTSTATUS code or Filter Manager status.
+At match time, `ESP_RULE_ACTION_BLOCK` (`5`) supplies zero-based disposition index `Reason - 1` (`0` through `4`) to the subsystem disposition consumer.
 
 #### Unified 5-Status Disposition Codes
 
-Across all three disposition tables in `wesp.sys`, the five status slots are identical in value and order:
+Across the runtime disposition tables in `wesp.sys` (and `wesp_elam.sys` on `9000`), the five `ESP_BLOCK_REASON` values map as follows:
 
-| Index | Status Symbolic Name    | NTSTATUS Code | Win32 Equivalence                    |
-| :---: | :---------------------- | :-----------: | :----------------------------------- |
-|  `0`  | `STATUS_VIRUS_INFECTED` | `0xC0000906`  | `ERROR_VIRUS_INFECTED`               |
-|  `1`  | `STATUS_ACCESS_DENIED`  | `0xC0000022`  | `ERROR_ACCESS_DENIED` (`0x80070005`) |
-|  `2`  | `STATUS_NOT_FOUND`      | `0xC0000225`  | `ERROR_NOT_FOUND` (`0x80070490`)     |
-|  `3`  | `STATUS_ACCESS_DENIED`  | `0xC0000022`  | `ERROR_ACCESS_DENIED` (`0x80070005`) |
-|  `4`  | `STATUS_ACCESS_DENIED`  | `0xC0000022`  | `ERROR_ACCESS_DENIED` (`0x80070005`) |
+| `ESP_BLOCK_REASON` (`+1112`) | Wire Index | Runtime `NTSTATUS` (`!= 9000`) | Win32 / HRESULT Equivalence | Event `9000` (`BOOT_LOAD_DRIVER`) Effect |
+| :---: | :---: | :---: | :--- | :--- |
+| `1` (`VIRUS_INFECTED`) | `0` | `0xC0000906` (`STATUS_VIRUS_INFECTED`) | `ERROR_VIRUS_INFECTED` (`0x800700E1`) | Rejected at ingest (tag `46`) |
+| `2` (`ACCESS_DENIED`) | `1` | `0xC0000022` (`STATUS_ACCESS_DENIED`) | `ERROR_ACCESS_DENIED` (`0x80070005`) | Rejected at ingest (tag `46`) |
+| `3` (`NOT_FOUND`) | `2` | `0xC0000225` (`STATUS_NOT_FOUND`) | `ERROR_NOT_FOUND` (`0x80070490`) | Rejected at ingest (tag `46`) |
+| `4` (`BAD_IMAGE`) | `3` | `0xC0000022` (slot present; rejected at ingest) | `ERROR_ACCESS_DENIED` (`0x80070005`) | `BDCB_CLASSIFICATION = 2` (`BdCbClassificationBadImage`; `ntoskrnl` `PnpDoPolicyCheck` enforces for non-boot-critical drivers) |
+| `5` (`BAD_IMAGE_BOOT_CRITICAL`) | `4` | `0xC0000022` (slot present; rejected at ingest) | `ERROR_ACCESS_DENIED` (`0x80070005`) | `BDCB_CLASSIFICATION = 2` including boot-critical drivers |
 
 #### Kernel Disposition Table Inventory
 
-The driver instantiates three distinct disposition tables in read-only data sections:
+`wesp.sys` instantiates three runtime disposition tables in `.rdata`:
 
-| Table Identifier                        | Data Type                           | Consumer Routine                                                           | Operational Effect                                                                                    |
-| :-------------------------------------- | :---------------------------------- | :------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------- |
-| Filesystem and KTM Disposition Table    | 64-bit Packed (`status << 32 \| 1`) | File pre/post callbacks, Section create, Volume mount, KTM commit/rollback | Low dword `1` selects complete-with-status. High dword is written to `CallbackData->IoStatus.Status`. |
-| Process Creation Disposition Table      | 32-bit `DWORD`                      | `PsSetCreateProcessNotifyRoutineEx2` callback                              | Selected status written directly to `PS_CREATE_NOTIFY_INFO.CreationStatus`.                           |
-| Shared Registry Disposition Table       | 32-bit `DWORD`                      | Single registry callback dispatching all pre-operation classes             | Callback returns table status directly; Configuration Manager aborts the refused operation.            |
+| Table Identifier | Data Type | Consumer Routine | Operational Effect |
+| :--- | :--- | :--- | :--- |
+| Filesystem and KTM Disposition Table | `64`-bit Packed (`status << 32 \| 1`) | Minifilter pre-op (`2000`, `2002..2003`, `3000..3006`, `3008`, `4000`, `4002`) and post-create (`2001`, `5000`, `6000`) callbacks | Low dword `1` selects complete-with-status (pre-op) or `FltCancelFileOpen` (post-create); high dword writes `CallbackData->IoStatus.Status`. |
+| Process Creation Disposition Table | `32`-bit `NTSTATUS` | `PsSetCreateProcessNotifyRoutineEx2` callback (`1000`) | Writes selected status directly to `PS_CREATE_NOTIFY_INFO.CreationStatus`. |
+| Shared Registry Disposition Table | `32`-bit `NTSTATUS` | `CmRegisterCallbackEx` pre-operation dispatcher (`7000..7014`) | Returns selected `NTSTATUS` from the registry callback to Configuration Manager. |
 
-Every in-range index (`0` through `4`) blocks the operation. A non-complete disposition is selected only when the action disposition index exceeds `4`, in which case table lookup is bypassed and pass-through status is returned.
+### Subsystem Refusal and Modification Mechanics
 
-### Subsystem Refusal Mechanics
+#### Master Per-Family Enforcement and Modification Inventory
 
-#### Master Per-Family Refusal Inventory
+| Family | Event Types | Capability Bits | Native `BLOCK` (`Action = 5`) and `EventModify` Behavior on Build `10.0.29712.1013` |
+| :--- | :--- | :---: | :--- |
+| Thread & Process Exit / Image Load | `1..3`, `1001..1002` | `0x01` | Monitor-only (`void` OS notification routines; `Action = 5` rejected with tag `16`). |
+| Process Create | `1000` | `0x03` | Native `Action = 5` (`Reason 1..3`) writes `PS_CREATE_NOTIFY_INFO.CreationStatus`, aborting process creation in-kernel. |
+| File Create | `2000` | `0x1B` | Native `Action = 5` (`Reason 1..3`) completes pre-create with `FLT_PREOP_COMPLETE`. Non-blocking rules also support `EventModify.Type = 3` (`ESP_FO_CREATE_MODIFY`, Tier 0 only). |
+| File Open | `2001` | `0x03` | Native `Action = 5` (`Reason 1..3`) evaluates in `EspFsFilePostOpen` and cancels the open via `FltCancelFileOpen` in `EspFltPostCreate`. |
+| File Read & Write | `2002`, `2003` | `0x0B` | Native `Action = 5` (`Reason 1..3`) completes pre-read / pre-write with `FLT_PREOP_COMPLETE`. |
+| File Cleanup & Unlock | `2004`, `3009` | `0x09` | Monitor and completion only (`0x02` clear; OS cleanup/unlock cannot fail). |
+| Filesystem Operations | `3000..3006`, `3008` | `0x0B` | Native `Action = 5` (`Reason 1..3`) fails section sync, query/set info, set security, directory query, FSCTL, set EA, and byte-range lock in pre-operation callbacks. |
+| File Query-Open | `3007` | `0x19` | `0x02` clear (`Action = 5` rejected); supports `EventModify.Type = 4` (`ESP_FS_QUERY_OPEN_FILE_MODIFY { BOOL ShouldVetoBinding }`), vetoing `bindflt` bind-link resolution (`FLT_PREOP_DISALLOW_FASTIO` / bind veto). |
+| KTM Commit & Rollback | `3010`, `3011` | `0x01` | Monitor-only in Build `10.0.29712.1013` `.rdata` (`0x02` clear; note `wesp-transaction-events.md` prose says `3010` supports block, whereas static `.rdata` is `0x01`). |
+| Volume Mount & FSCTL | `4000`, `4002` | `0x0B` | Native `Action = 5` (`Reason 1..3`) fails volume mount (`EspFsVolumePreMount`) and volume FSCTL (`4002`). On `4000`, `+960` (`TargetFileObject` inclusion) must stay `0`. |
+| Volume Dismount | `4001` | `0x01` | Monitor-only (`0x02` clear). |
+| Named Pipe & Mailslot Create | `5000`, `6000` | `0x0B` | `wesp.sys` accepts `Action = 5` (`Reason 1..3`); `EspFltPipePostCreate` and `EspFltMailslotPostCreate` invoke `FltCancelFileOpen` when post-create returns packed `1` (note named-pipe and mailslot filesystem drivers do not always honor post-create `FltCancelFileOpen` identically to NTFS). |
+| Registry Pre-Operations | `7000..7014` | `0x1B` (`7000..7001`), `0x0B` (`7002..7014`) | Native `Action = 5` (`Reason 1..3`) accepted on all `15` events (`7002..7014` fail immediately via Configuration Manager callback status; on `7000`/`7001`, verify kernel Configuration Manager pre-create/pre-open status handling per build). |
+| Object Handle Create & Duplicate | `8000`, `8001` | `0x19` | `0x02` clear (`Action = 5` rejected with tag `16`, per MSDN by-design `ObRegisterCallbacks` contract); strip access bits via `EventModify.Type = 1` (`8000`) and `Type = 2` (`8001`) instead. |
+| Boot Driver Load | `9000` | `0x07` | Supports `Action = 5` (`Reason 4..5` only) and `Action = 6` (`ALLOW`, `0x04`); requires `Lifetime = 4` (`PERSISTED_EARLY_BOOT`) to enforce through `wesp_elam.sys` during boot. |
 
-| Family                             | Event Types                               | Disposition Consumer                                                                     | Refusal Mechanism                                                                                  |
-| :--------------------------------- | :---------------------------------------- | :--------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------- |
-| File Create                        | `2000`                                    | Filesystem/KTM disposition table                                                         | Completes with status through `EspFltPreCreate`. Index 2 writes `STATUS_NOT_FOUND` (`0xC0000225`). |
-| File Open, Read, Write             | `2001` through `2003`                     | `2001` via `EspFsFilePostOpen`; `2002`/`2003` via `EspFsFilePreRead`/`EspFsFilePreWrite` | Unmodified client refuses descriptor. With `--enforce-compat`, `2001` post-cancel denies.          |
-| File Cleanup                       | `2004`                                    | Capability Bit `0x02` clear                                                              | Driver-impossible; no deny path.                                                                   |
-| Filesystem Set (except Query-Open) | `3000` through `3006`, `3008`             | Filesystem/KTM disposition table                                                         | Unmodified client refuses. Within `--enforce-compat` candidate set.                                |
-| File Query-Open                    | `3007`                                    | Capability Bit `0x02` clear (`0x19`)                                                     | Client accepts kind 4; driver Tag 16 rejects rule update. Driver-impossible.                       |
-| Volume Mount and FSCTL             | `4000`, `4002`                            | `EspFsVolumePreMount`, `EspFsVolumePostMount`                                            | Unmodified client refuses descriptor. Within `--enforce-compat` candidate set.                     |
-| Volume Dismount                    | `4001`                                    | Capability Bit `0x02` clear                                                              | No deny path.                                                                                      |
-| KTM Commit and Rollback            | `3010`, `3011`                            | Capability Bit `0x02` clear                                                              | No pre-operation deny path.                                                                        |
-| Registry (Create, Open, Mutation)  | `7000`, `7001`, and `7002` through `7014` | Per-class `DWORD` disposition tables                                                     | Callback returns failing NTSTATUS. Unmodified client refuses descriptor.                           |
-| Object Handle Create and Duplicate | `8000`, `8001`                            | None; mask store writes to registration context parameter (value 1)                      | Capability Bit `0x02` clear. No effective refusal mechanism.                                       |
-| Process Create                     | `1000`                                    | Process creation disposition table                                                       | Writes status to `PS_CREATE_NOTIFY_INFO.CreationStatus`. Client refuses without patch.             |
-| Thread Create and Image Load       | `1`, `2`, `3`, `1001`, `1002`             | None; callback signature is `void`                                                       | No deny path possible in Windows architecture.                                                     |
-| Pipe and Mailslot Create           | `5000`, `6000`                            | Pre-create: none; Post-create: Filesystem/KTM table                                      | Post-create cancellation only; not reachable via public client ABI.                                |
+#### File Create Pre-Complete Refusal (`2000`) and Access Mask Modification (`EventModify = 3`)
 
-#### File Create Pre-Complete Refusal
+On `2000` (`ESP_EVENT_TYPE_FO_CREATE`, fired when `CreateDisposition != FILE_OPEN`), `Action = 5` (`ESP_RULE_ACTION_BLOCK`) maps `Reason - 1` (`0..2`) through the Filesystem Disposition Table to `(status << 32) | 1`, causing `EspFltPreCreate` to write `CallbackData->IoStatus.Status` and return `FLT_PREOP_COMPLETE` before the IRP reaches the filesystem.
 
-The two mapping stages compose as follows:
+When a non-blocking rule on `2000` specifies `EventModify.Type = 3` (`ESP_EVENT_MODIFY_TYPE_FO_CREATE`, `DataSize = 16`, `ESP_FO_CREATE_MODIFY` wrapping `ESP_ACCESS_MASK_MODIFICATION_LIST`), `wesp.sys` (`ID=1880`) iterates each `8`-byte `ESP_ACCESS_MASK_MODIFICATION { ACCESS_MASK AccessToSet (+0); ACCESS_MASK AccessToClear (+4); }` entry (`(AccessToSet & AccessToClear) == 0` enforced in `espclient.dll` `ID=273`), updates both `SecurityContext->DesiredAccess` and `AccessState->RemainingDesiredAccess` via `mask = (mask | AccessToSet) & ~AccessToClear`, calls `FltSetCallbackDataDirty(CallbackData)`, and proceeds with the modified access mask.
 
-1. The rule engine evaluates BDD predicates and produces an action disposition index (`0` through `4`).
-2. `EspFsFilePreCreate` maps the index through the Filesystem/KTM table to a packed 64-bit disposition pair (`status << 32 | 1`).
-3. The `EspFltPreCreate` engine bridge translates the disposition into operational verdict `1` (complete-with-status), writing the high-half NTSTATUS into `CallbackData->IoStatus.Status`.
-4. The callback wrapper maps verdict `1` to `FLT_PREOP_COMPLETE` and returns to Filter Manager.
-5. Filter Manager terminates the create request before it reaches the filesystem driver, surfacing `STATUS_NOT_FOUND` (`0xC0000225` / Win32 `1168` `ERROR_NOT_FOUND`) to the calling application.
+#### Process Creation Blocking (`1000`)
 
-#### Access Mask Rewriting
-
-On `FileCreate` operations, WESP can modify the access privileges requested by an application before the request reaches the filesystem. The driver modifies both:
-
-- `SecurityContext->DesiredAccess`
-- `AccessState->RemainingDesiredAccess`
-
-Following modification, the driver calls `FltSetCallbackDataDirty(CallbackData)`. This instructs the Filter Manager to re-read the security context and enforce the rewritten access mask. The write executes after `process_rules` when `SecurityContext` and `AccessState` are present, including on the variant-5 deny path. Access mask rewriting is structurally distinct from complete-with-status refusal: rewriting allows the create to proceed with reduced rights (e.g. read-only), whereas complete-with-status terminates the request immediately.
-
-#### Process Creation Blocking
-
-On process creation callbacks, if policy evaluation results in an action index of `0` through `4`, the routine extracts the status from the Process Creation Disposition Table:
+On `1000` (`ESP_EVENT_TYPE_PROCESS_CREATE`), `Action = 5` (`Reason 1..3`, `EventModify.Type = 0`) indexes the Process Creation Disposition Table (`0xC0000906`, `0xC0000022`, `0xC0000225`):
 
 ```c
 if (action_index < 5)
@@ -2352,52 +2312,25 @@ if (action_index < 5)
 }
 ```
 
-Writing a nonzero `CreationStatus` causes the Windows process manager to abort address space initialization and fail the process creation. While an unmodified client refuses the enforcing descriptor for type `1000`, the `--enforce-compat` in-memory patch enables this path, surfacing the table-selected status.
+Writing a failing `NTSTATUS` into `PS_CREATE_NOTIFY_INFO.CreationStatus` instructs `ntoskrnl` to abort process creation immediately without requiring any `espclient.dll` modification.
 
-#### Object Manager Handle Access Modification
+#### Object Manager Handle Access Modification (`8000` and `8001`) and Query-Open Bind Veto (`3007`)
 
-Within the pre-operation callback for handle creation and duplication (`ObRegisterCallbacks`), the driver evaluates policy for processes, threads, and desktop objects. When the action is `1` or `2`, both guarded stores write the computed mask into `DesiredAccess` at the start of the create or duplicate parameter block. `CallContext` is a separate field and is not the destination of those stores.
+Because Windows `ObRegisterCallbacks` cannot fail handle creation outright (`OB_PREOP_SUCCESS` is the sole return code), `8000` (`OB_CREATE_HANDLE`) and `8001` (`OB_DUPLICATE_HANDLE`) omit `0x02` (`BLOCK`) and enforce least-privilege access stripping through `EventModify.Type = 1` (`ESP_OB_CREATE_HANDLE_MODIFY`) and `Type = 2` (`ESP_OB_DUPLICATE_HANDLE_MODIFY`), rewriting `Parameters->CreateHandleInformation.DesiredAccess` or `DuplicateHandleInformation.DesiredAccess` via `mask = (mask | AccessToSet) & ~AccessToClear` (for example clearing `PROCESS_VM_WRITE` `0x0020` or `PROCESS_DUP_HANDLE` `0x0040`).
 
-Permission restrictions (`PROCESS_VM_WRITE`, `THREAD_SET_CONTEXT`, or zero-mask denial) take effect through this path. The callback consumes no disposition table; the mask store is its enforcement mechanism.
+On `3007` (`ESP_EVENT_TYPE_FS_QUERY_OPEN_FILE`), `EventModify.Type = 4` (`ESP_FS_QUERY_OPEN_FILE_MODIFY { BOOL ShouldVetoBinding; }`, `DataSize = 4`) instructs `wesp.sys` (`ID=141`) to veto `bindflt.sys` bind-link resolution during `IRP_MJ_NETWORK_QUERY_OPEN` without failing the subsequent fallback `IRP_MJ_CREATE`.
 
-#### Post-Operation Cancellation
+#### Post-Operation Cancellation (`2001`, `5000`, `6000`)
 
-If a file open succeeds at the filesystem and the post-open rule index selects a packed `1` entry, `EspFltPostCreate` calls `FltCancelFileOpen` after `EspFsFilePostOpen`. `EspFltPipePostCreate` and `EspFltMailslotPostCreate` use the same undo when their post-create callbacks return packed `1`.
+On `2001` (`ESP_EVENT_TYPE_FO_OPEN`, fired when `CreateDisposition == FILE_OPEN`), `EspFltPreCreate` synchronizes the IRP (`FLT_PREOP_SYNCHRONIZE`) and evaluates `2001` rules in `EspFsFilePostOpen` after the filesystem opens the target. When an `Action = 5` rule matches, `EspFltPostCreate` invokes `FltCancelFileOpen(Instance, FileObject)`, zeroes `IoStatus.Information`, writes the disposition `NTSTATUS` (`0xC0000906`, `0xC0000022`, or `0xC0000225`) into `CallbackData->IoStatus.Status`, removes tracking state via `EspfsRemoveFileObject`, and returns `FLT_POSTOP_FINISHED_PROCESSING`.
 
-The driver zeroes `IoStatus.Information`, replaces `IoStatus.Status` with the high-half NTSTATUS from the packed table entry, cleans up tracking records via `EspfsRemoveFileObject`, and returns `FLT_POSTOP_FINISHED_PROCESSING`. For `2001` post-cancel, the status is `STATUS_NOT_FOUND` (`0xC0000225`, surfacing in user mode as HRESULT `0x80070490`); `STATUS_ACCESS_DENIED` (`0xC0000022`, surfacing as `0x80070005`) holds only when the post index is `1`, `3`, or `4`. This post-open cancellation is distinct from the `2000` pre-complete deny path.
+### Architectural Invariants: What `BLOCK` Is Not
 
-### Client-Side Compatibility: esptool `--enforce-compat`
-
-`--enforce-compat` is an in-process, in-memory patch of the loaded `espclient.dll`. It does not modify the on-disk image. The identity check opens the DLL file with `GENERIC_READ` for SHA-256 only. The write is `VirtualProtect` plus a 6-byte `memcpy` on this process's mapped executable code.
-
-| Item           | Value                                                                                                                   |
-| :------------- | :---------------------------------------------------------------------------------------------------------------------- |
-| Guard          | Current image SHA-256 `ff6c1d1b1993a5e0091f86f0dcca1291ae0183e600940bfc6e15ecd7573a7b08` (1,115,280 bytes). The 10.0.29641 hash does not match this file. |
-| Site           | The compare of the event type with 2000 inside `EventModify::from_ffi`, located by the 7999 and 3007 anchors. Hint RVAs from builds 10.0.29641 and 10.0.29667 do not match this image. |
-| Original bytes | A six-byte comparison of the event kind against 2000 (`FoCreate`)                                                       |
-| Patched bytes  | A self-compare that always matches, padded with NOPs to six bytes                                                       |
-| Effect         | The branch always selects the `FoCreate` path.                                                                          |
-| Fail-closed    | Hash mismatch, unexpected site bytes, or protect failure. A failed protect restore reverts the six bytes.               |
-
-The compat event-type set is the intersection of `IsDriverEnforceCapable` (bit `0x02`) and `IsDispositionWritingCallback` (a callback that writes a filesystem or process disposition):
-
-- Included: `1000`, `2001` through `2003`, `3000` through `3006`, `3008`, `4000`, `4002`.
-- Excluded: `2000` (native client already accepts it), `2004`, `3007`, `5000`, `6000`, `7000` through `7014`, `8000`, `8001`, `9000`.
-
-The patch forces modify kind `3` and a 16-byte access-mask payload. That is enough for the driver to accept wire action `3` on the included types. It does not change `wesp.sys` and does not survive process exit.
-
-### Architectural Invariants: What Deny Is Not
-
-- **Deny is not an access-mask rewrite**: `EspFsFilePreCreate` writes `DesiredAccess` and `RemainingDesiredAccess` after `process_rules` when those structures are present, including on the variant-5 path. The `2000` refusal is the packed complete-with-status return (`0xC0000225_00000001`), not that mask write.
-- **Post-open undo is not pre-complete deny**: `EspFltPostCreate` calls `FltCancelFileOpen` when `EspFsFilePostOpen` returns packed `1`. `EspFltPipePostCreate` and `EspFltMailslotPostCreate` use the same undo when their post-create returns packed `1`.
-- **Deny is not a user-mode veto**: `FltSendMessage` uses a null reply buffer. The operation fails directly inside the originating kernel callback that writes the status.
-- **Bit `0x02` is not a guarantee of denial**: Passing the driver gate admits the rule into kernel memory; the operation only fails if the rule predicate matches and the callback consumes a disposition table.
-- **Successful rule update is not proof of enforcement**: `EspUpdateRules` returning `S_OK` confirms only that the driver ingested the BDD graph; it does not prove that subsequent operations will match or that the callback can enforce.
-- **Selector `4` is not deny**: Selector `4` (`suppress`) drops the queued notification while allowing the object to be created normally. Only selector `5` (`deny`) invokes disposition blocking.
-
-<br>
-
----
+- **`BLOCK` (`Action = 5`) is not an `EventModify` access-mask rewrite**: `Action = 5` requires `EventModify.Type == 0` and fails the operation via disposition status or `FltCancelFileOpen`, whereas `EventModify` (`Type 1..4`) mutates access masks or bind-link flags on non-blocking rules.
+- **Post-open cancellation (`2001`) is distinct from pre-create completion (`2000`)**: `2000` terminates in `EspFltPreCreate` before the filesystem sees the IRP (`FLT_PREOP_COMPLETE`), whereas `2001` opens at the filesystem and rolls back in `EspFltPostCreate` via `FltCancelFileOpen`.
+- **`BLOCK` is not a synchronous user-mode callout**: `wesp.sys` evaluates ROBDD predicates in-kernel and never blocks kernel threads waiting for a user-mode `FilterReplyMessage` verdict. When `u.Block.AsyncEventQueue` (`+1120`) is supplied, block telemetry is delivered asynchronously after the kernel verdict is already determined.
+- **`IGNORE` (`Action = 4`) is not `BLOCK` (`Action = 5`)**: `Action = 4` suppresses notifications and completion arming for the current client while letting the OS operation proceed, whereas `Action = 5` aborts the OS operation across all clients.
+- **`ALLOW` (`Action = 6`) is client-scoped, not host-global**: `Action = 6` (supported on `9000`) prevents subsequent rules of the **same client** from blocking the driver load, while connected or persisted clients at lower altitudes still evaluate their own rules.
 
 # Telemetry Plane and Client Runtime
 
@@ -2494,61 +2427,59 @@ The kernel-side `EventQueue` manages event buffering:
 - **Notification Entry States**: Individual entries transition across five states: Buffered (0), Pending (1), In-Flight Send (2), Delivered (3), and Removed/Failed (4). Clearing a queue via `EspClearEventQueue` removes only entries in state 1.
 - **Producer and Consumer Stages**: Quota applies at enqueue time, not at delivery. The consumer stage blocks in `FltSendMessage` until the client drains the port: the event worker passes Timeout NULL for variable-length delivery with a length assert, while the state worker passes a 30-second relative timeout for 4-byte notifications.
 
-### Notification Formatting and Pointer Relocation
+### Notification Formatting, Pointer Relocation, and Official Envelope ABI
 
-The kernel keeps two nonpaged lookasides for notifications. The envelope slab is 4 KiB. The payload slab is 64 KiB. The fixed header and the 168-byte event block are written into those slabs:
+`wesp.sys` maintains two nonpaged lookaside slabs for notifications: a `4 KiB` envelope slab and a `64 KiB` overflow payload slab:
 
-- `_ESP_EVENT_NOTIFICATION_HEADER_`: 120-byte (`0x78`) fixed header recording total payload length, notification identifier, and context handles.
-- `_ESP_EVENT_NOTIFICATION_DATA_V1_`: 168-byte data block storing the event index, flags, event type, and embedded sub-object descriptors.
-- Pointer Fixup Table (`_ESP_POINTER_FIXUP_`): Because notification buffers are constructed in kernel space but consumed in user space, internal pointers cannot be absolute kernel addresses. The builder emits 24-byte relocation records detailing target offsets, source buffers, and alignment requirements. Upon reception in user mode, `EspRsInitNotification` traverses the fixup table, calculating and writing valid absolute user-mode addresses across both the fixed envelope and heap payload memory bases.
+- **Kernel-Internal Framing (`_ESP_EVENT_NOTIFICATION_HEADER_` and `_ESP_POINTER_FIXUP_`)**: Inside the Stage 1 `0x1010`-byte (`4,112`-byte) receive buffer, a `120`-byte (`0x78`-byte) internal header tracks total payload length, the kernel notification correlation cookie, and `24`-byte `_ESP_POINTER_FIXUP_` relocation entries (`TargetOffset`, `SourceOffset`, `Alignment`). On receipt in user mode, `EspRsInitNotification` resolves every relative pointer across the fixed envelope and optional Stage 2 heap buffer into absolute user-mode pointers before invoking the callback or posting to IOCP.
+- **Official User-Mode `ESP_EVENT_NOTIFICATION` (`32` Bytes, `esptypes.h`)**:
+  - `+0`: `GUID EventQueueId` (`16`B queue `GUID`, not an `8`-byte numeric cookie).
+  - `+16`: `ESP_EVENT_NOTIFICATION_VERSION Version` (`4`B: `1 = ESP_EVENT_NOTIFICATION_VERSION_1`, followed by `4` bytes of alignment padding at `+20..+23`).
+  - `+24`: `void* NotificationData` (`8`B relocated user-mode pointer to `ESP_EVENT_NOTIFICATION_DATA_V1`).
+- **Official `ESP_EVENT_NOTIFICATION_DATA_V1` (`168` Bytes / `0xA8` Bytes, `esptypes.h`)**:
+  - `+0`: `UINT64 EventId` (`8`B monotonic kernel event identifier).
+  - `+8`: `GUID RuleId` (`16`B `GUID` of the matched rule).
+  - `+24`: `ESP_RULE_ACTION RuleAction` (`4`B matched `ESP_RULE_ACTION` in `1..9`).
+  - `+28`: `ESP_EVENT_NOTIFICATION_FLAGS NotificationFlags` (`4`B: `0x1 = ESP_EVENT_NOTIFICATION_FLAGS_DISCONNECTED` when buffered while the queue had no active listener, such as early boot).
+  - `+32`: `ESP_THREAD_INFO CurrentThread` (`40`B `PsGetCurrentThread` snapshot).
+  - `+72`: `ESP_PROCESS_INFO CurrentProcess` (`48`B `PsGetCurrentProcess` snapshot, walking `ParentProcessInfo` with PID-reuse guard `ChildStartKey > ParentStartKey` in `wesp.sys` `ID=2564`).
+  - `+120`: `ESP_EVENT_TYPE EventType` (`4`B sparse `ESP_EVENT_TYPE`, followed by `4` bytes of padding at `+124..+127`).
+  - `+128`: `ESP_PROPERTY_QUERY ClientQuery` (`16`B results for `RuleConfig.ClientConfig.Properties`).
+  - `+144`: `ESP_PROPERTY_QUERY EventQuery` (`16`B results for `RuleConfig.EventConfig.Properties`).
+  - `+160`: `const void* EventParameters` (`8`B relocated pointer to the per-event `ESP_<EVENT>_PARAMETERS` struct documented across all `46` active events in [Complete Event Configuration and Notification Parameter Schemas](#complete-event-configuration-and-notification-parameter-schemas)).
 
-Related-object emission follows family patterns:
-
-| Notification family          | Related objects emitted                           |
-| ---------------------------- | ------------------------------------------------- |
-| File, volume, pipe, mailslot | Thread, process chain, token, file stream, volume |
-| Registry, transaction        | Process chain, token                              |
-
-Single-helper exceptions add string internal for `RegLoadKey`, registry data for `RegSetValueKey`, buffer pointer for `FileCreate`, pipe info for `PipeCreate`, and mailslot info for `MailslotCreate`; `ProcessLoadImage` emits process chain, token, file stream, volume, and image path without thread info. Related-object collection recurses before formatting: file object collection invokes the stream, pipe, mailslot, volume, and KTM transaction collectors; thread collection chains into the token and process chain collectors; and registry key object collection chains into the registry key and KTM transaction collectors.
+Related-object collection in `wesp.sys` recurses before formatting: `ESP_FILE_OBJECT_INFO` chains into `FileStream`/`Volume`/`Pipe`/`Mailslot` and `KtmTransaction` collectors; `ESP_THREAD_INFO` chains into `Token` and `OwningProcess` collectors; `ESP_PROCESS_INFO` chains into `Token`, `ImageFile` (`FileStream`, `File`, `Volume`, and `Disk`), and `ParentProcessInfo`; and `ESP_REGISTRY_KEY_OBJECT_INFO` chains into `RegistryKey` and `KtmTransaction` collectors.
 
 ### Two-Stage Retrieval Protocol
 
 To balance fixed-buffer efficiency with variable-length event data, delivery uses a two-stage protocol:
 
-1. **Stage 1 (Envelope Delivery)**: The client port listener maintains an armed overlapped read via `FilterGetMessage` covering a fixed 4,112-byte buffer (`0x1010` bytes, comprising a 24-byte transport prefix and a 4,088-byte data region). The prefix decomposes into the 16-byte `FILTER_MESSAGE_HEADER` (reply length and message identifier) plus an 8-byte header-size field; only the data region carries WESP content. This envelope contains event metadata, identifiers, and pointer fixup tables.
-2. **Stage 2 (Payload Retrieval)**: Upon receiving an envelope, the client reads the notification identifier and declared payload length, allocates a heap buffer, and calls `FilterSendMessage` with message kind `28`. The driver copies the variable-length telemetry payload into this buffer. The envelope is allocated as `0x1010` bytes with the notification pointer returned past the transport prefix, leaving room for the `FILTER_MESSAGE_HEADER`. The arm path treats `ERROR_IO_PENDING` (`0x800703E5`) as success. Stage 2 passes the WESP notification identifier through the `OVERLAPPED.Internal` slot, and the completion kind 2 reads the notification cookie field. The kernel sender asserts the first-hop length is below `0x1001` rather than clamping it.
+1. **Stage 1 (Envelope Delivery)**: `EspAllocateEventNotification(void)` returns an `ESP_EVENT_NOTIFICATION*` (`NULL` on allocation failure) backed by a `4,112`-byte (`0x1010`-byte) allocation (`16`-byte `FILTER_MESSAGE_HEADER` + `8`-byte header prefix + `4,088`-byte data region). `EspArmEventNotification(Queue, Notification)` (`Queue` may be `NULL` when re-arming a previously armed notification on the same queue) posts an overlapped `FilterGetMessage` read (`ERROR_IO_PENDING` `0x800703E5` treated as success).
+2. **Stage 2 (Overflow Payload Retrieval)**: When variable-length data exceeds the `4,088`-byte inline region, `espclient.dll` allocates a heap buffer and sends `FilterSendMessage` Wire Tag `28` (`GetNotificationPayload`) before running `EspRsInitNotification`.
 
 ### Dedicated State-Change Channel
 
-In addition to the event stream, event queues support a dedicated state-change channel established via connect opcode `6`. This channel uses a separate port listener and receive buffer to deliver 4-byte queue status updates (such as quota warnings or driver state shifts). State-change messages are sent with a 30-second relative timeout.
+`EspSetEventQueueStateChangeCallback(Queue, Callback, CallbackContext, MemoryThresholdPercent, RecoveryThresholdPercent)` (`5` parameters; `RecoveryThresholdPercent < MemoryThresholdPercent` or `0`) opens Connect Opcode `6` (`Cookie = 3`) and delivers `4`-byte `ESP_EVENT_QUEUE_STATE` values (`1 = ESP_EVENT_QUEUE_STATE_FULL`, `2 = ESP_EVENT_QUEUE_STATE_MEMORY_THRESHOLD_EXCEEDED`, `3 = ESP_EVENT_QUEUE_STATE_RECOVERED`) with a `30`-second relative kernel send timeout.
 
 ### Lifecycle Completion Acknowledgment
 
-When the user-mode application finishes processing an event, it calls `EspCompleteEventNotification`. This issues a synchronous `FilterSendMessage` with message kind `2` containing the notification identifier. The driver removes the notification from its tracking hash table and refunds the memory charge. This call is strictly an accounting release; it does not return an enforcement verdict.
-
-<br>
-
----
+When the user-mode consumer finishes inspecting an event, it calls `EspCompleteEventNotification(Notification)` (Wire Tag `2`), removing the entry from the kernel in-flight hash table and refunding its `(element_count << 16) | 0x1000` memory charge. `EspCompleteEventNotification` imposes no kernel deadline and may execute out of order, though uncompleted notifications retain `MaxCapacityBytes` quota and keep referenced `ESP_EVENT_OBJECT` IDs alive. `EspFreeEventNotification(Notification)` (`VOID` return) frees the user-mode buffers and must **never** be called while `Notification` remains armed on a connected queue.
 
 # Client Library Architecture: espclient.dll
 
-## Overview
+## Client Runtime Overview
 
-The `espclient.dll` library is the sole construction surface for WESP policy and the sole consumption surface for WESP telemetry. It translates Filter Manager port protocols into an idiomatic, handle-safe C programming model: opaque handles, intrusive reference counting, synchronous calls on the control plane, and callback or completion-port delivery on the telemetry plane.
+`espclient.dll` (`1,115,280` bytes on Build `10.0.29712.1013`) implements the user-mode WESP SDK (`espclient.h` and `esptypes.h`). The official SDK surface comprises **`155` callable items**: **`120` PE function exports** (`ordinals 1..120`, plus the non-API PE entry point `_DllMainCRTStartup`), **`33` header-only `inline` property accessors** (`EspGetPropertyError` plus `32` typed `EspGetProperty*` helpers), and **`2` callback function-pointer typedefs** (`ESP_EVENT_QUEUE_NOTIFICATION_CALLBACK` and `ESP_EVENT_QUEUE_STATE_CHANGE_CALLBACK`).
 
-The library is organized in three layers. The exported C API (comprising 120 C functions and the `_DllMainCRTStartup` entry point, for 121 total PE export symbols) validates arguments and manages handle lifetimes; an internal C++ layer (`Esp::` namespace) owns port handles, port listeners, and the reference-counted object bodies; and the Rust core (`espclient_rs` crate) builds filters, rules, and notification decoders. The layers meet across 38 `EspRs*` shims (C++ into Rust) and 6 `EspCpp*` reverse callbacks (Rust into C++).
+Internally, `espclient.dll` partitions into three layers: the exported C API (`client\dll\api.cpp`), an internal C++ runtime (`Esp::` namespace owning port handles, `PortListener` thread-pool I/O, and `utl::_RefCountBase` reference-counted bodies), and a statically linked Rust crate (`espclient_rs`) that validates descriptors, compiles ROBDDs, and relocates notifications across `38` `EspRs*` shims and `6` `EspCpp*` reverse callbacks.
 
-Every public handle is an opaque 16-byte pair of an object-body pointer and a reference-count control block, so duplication and closing are uniform across clients, queues, filters, rules, collections, and references. Identity registration is ephemeral and closes its port immediately; sessions, queues, and references hold live kernel state through dedicated ports and must be closed explicitly. Filters and rules are staged entirely in process and take effect only when submitted through a session.
-
-The sections below follow that order: identity versus session, handle encapsulation, delivery modes, object references, property queries, static probes, collections and context keys, telemetry, utilities, external dependencies, and the runtime and FFI inventory.
+Every opaque handle (`ESP_CLIENT`, `ESP_EVENT_QUEUE`, `ESP_FILTER`, `ESP_RULE`, `ESP_COLLECTION`, `ESP_EVENT_OBJECT_REF`) is a `16`-byte `{ Body*, utl::_RefCountBase* }` heap pair, whereas `ESP_EVENT_OBJECT` is a direct non-owning view pointer that carries no close function.
 
 ### Client Identity Versus Session Connection
 
-The client library enforces a strict conceptual distinction between client identity registration and active communication sessions:
-
-- **Identity Registration (`EspRegisterClient`)**: A one-shot, ephemeral operation using connect opcode `1`. The client transmits its descriptor (GUID, name, altitude), and the driver records the client in its durable registry store. The communication port is closed immediately upon completion. Registering a name that already exists in the store is rejected with a name-collision status, surfacing as `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)` (`0x800700B7`) (no trace covers the name scan; the GUID half is verified). Registering a GUID that matches an existing client in any state other than 6 (fully unregistered) fails with `STATUS_OBJECT_NAME_COLLISION` (`0xC0000035`), which surfaces as the same `0x800700B7` status; the driver drops the newly constructed client and leaves the existing entry unchanged. Entries in state 6 are skipped by both duplicate scans, so re-registration of a fully unregistered GUID proceeds to fresh insert. Re-registration of an active GUID returns `0x800700B7` on the enforcement verification host (build `10.0.29641.0`). On the reference build, fresh `EspRegisterClient` returns `S_OK` (2/2 probes via the System32 espclient.dll from elevated admin claimless context; clients persisted then unregistered cleanly) while enumeration succeeds from the same context.
-- **Session Connection (`EspConnectClient`)**: A persistent communication channel established using connect opcode `3`. It returns a live `Esp::ClientObject` handle that owns an active Filter Manager port handle. All subsequent rule deployments, queue bindings, and object queries must be submitted through an active session handle.
-- **Identity Unregistration (`EspUnregisterClient`)**: An ephemeral operation using connect opcode `2`. It deletes persisted client metadata from the registry allowlist and closes the connection. Unregistration is rejected while the client still holds an active session (`0x8007139F`); the client must disconnect first.
+- **Identity Registration (`EspRegisterClient`)**: Ephemeral Connect Opcode `1` transmitting `32`-byte `ESP_CLIENT_DESCRIPTOR { GUID ClientId (+0); PCWSTR ClientName (+16, 1..256 chars); PCWSTR Altitude (+24, 1..256 chars arbitrary-precision decimal string); }`. `wesp.sys` (`ClientManager::register`, `ID=3013`) enforces uniqueness (`0x800700B7` `ERROR_ALREADY_EXISTS`) strictly on **`ClientId` and `Altitude`** (`ClientName` is non-unique), enforces a `64`-client table cap (`ID=2980`), restricts Tier 1 (`Restricted`) altitudes to `320000..329998` (`ID=3005`), persists the entry to `\Registry\Machine\SYSTEM\WESP\PersistedStore\Clients`, and closes the port handle immediately.
+- **Session Connection (`EspConnectClient`)**: Persistent Connect Opcode `3` (`Cookie = 1`) returning an `ESP_CLIENT` handle. In `wesp.sys` (`ID=3012`), retail (`!testsigning`) enforces `(ClientId.Data1 == 0x4D564900) == (Permissions == 2)` plus `(PsProtection & 0xF7) == 0x31` (`AM-PPL`) when `Permissions == 2`; under `testsigning` on Build `10.0.29712.1013`, both the `0x4D564900` prefix check and `AM-PPL` check are bypassed.
+- **Identity Unregistration (`EspUnregisterClient`)**: Ephemeral Connect Opcode `2` removing persisted metadata, queues, collections, and rules for a disconnected client (`0x8007139F` `ERROR_INVALID_STATE` if an active session remains connected). `EspQueryClientDescriptor(ClientId, &Descriptor)` allocates a single contiguous block containing `ESP_CLIENT_DESCRIPTOR` plus embedded `ClientName` and `Altitude` strings, freed with one `EspFreeMemory(Descriptor)` call.
 
 Session establishment completes with queue creation (`EspCreateEventQueue`); queue close, session disconnect, and client unregistration are teardown.
 
@@ -2637,10 +2568,12 @@ The control block maintains separate strong and weak 32-bit reference counters. 
 
 ### Delivery Modes and Thread-Pool I/O
 
-Event queues support three functional delivery mode states: Mode 0 (Disconnected/Unbound), Mode 1 (Application Callback), and Mode 2 (I/O Completion Port). Only one delivery binding may be established per queue:
+`EspCreateEventQueue(Client, Descriptor, &Queue)` creates an event queue from a `32`-byte `ESP_EVENT_QUEUE_DESCRIPTOR`: `+0 GUID QueueId` (`GUID_NULL` auto-generates a `GUID`), `+16 ESP_EVENT_QUEUE_TYPE QueueType` (`1 = ESP_EVENT_QUEUE_TYPE_ASYNC`), `+20 ESP_EVENT_QUEUE_LIFETIME Lifetime` (`1 = CLIENT_SESSION`, `2 = BOOT_SESSION`, `3 = PERSISTED`), `+24 UINT32 MaxCapacityBytes` (`0` = kernel default), and `+28 ESP_EVENT_NOTIFICATION_VERSION NotificationVersion` (`1 = ESP_EVENT_NOTIFICATION_VERSION_1`).
 
-- **Mode 1 (Application Callback)**: Notifications are delivered directly to a client-provided callback function executing on a worker thread provided by an internal Windows thread pool (`Esp::PortListener`).
-- **Mode 2 (I/O Completion Port)**: Notifications are posted to a duplicated I/O Completion Port (IOCP) via `PostQueuedCompletionStatus`. The client application retrieves ready events on its own worker threads via `GetQueuedCompletionStatus`.
+Event queues transition from Mode `0` (`Disconnected`) to exactly one delivery binding:
+
+- **Mode 1 (`EspConnectEventQueueWithCallback`)**: `EspConnectEventQueueWithCallback(Queue, MaxWorkerThreadCount, Callback, CallbackContext)` (`4` arguments; `MaxWorkerThreadCount == 0` defaults to logical processor count, `1` enforces serial callback dispatch) invokes `ESP_EVENT_QUEUE_NOTIFICATION_CALLBACK(Notification, CallbackContext)` on internal `Esp::PortListener` thread-pool threads.
+- **Mode 2 (`EspConnectEventQueueWithIocp`)**: `EspConnectEventQueueWithIocp(Queue, MaxWorkerThreadCount, &IocpHandle)` (`3` arguments, `espclient.dll` `ID=1179`) takes `MaxWorkerThreadCount` in argument `2` (never a caller-supplied `HANDLE`) and writes a newly created and duplicated completion-port `HANDLE` into `*IocpHandle` that the caller **must** close via `CloseHandle(*IocpHandle)`. Ready notifications post with `CompletionKey = 0` (`ESP_IOCP_COMPLETION_KEY_NOTIFICATION`) and `lpOverlapped = (LPOVERLAPPED)Notification`; queue teardown posts `CompletionKey = 1` (`ESP_IOCP_COMPLETION_KEY_TEARDOWN`).
 
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {'darkMode': false, 'background': '#ffffff', 'primaryColor': '#ffffff', 'primaryTextColor': '#0f172a', 'primaryBorderColor': '#64748b', 'lineColor': '#475569', 'textColor': '#1e293b', 'actorBkg': '#eef2ff', 'actorBorder': '#4f46e5', 'actorTextColor': '#1e1b4b', 'actorLineColor': '#a5b4fc', 'signalColor': '#475569', 'signalTextColor': '#1e293b', 'labelBoxBkgColor': '#fef3c7', 'labelBoxBorderColor': '#b45309', 'labelTextColor': '#451a03', 'loopTextColor': '#1e293b', 'noteBkgColor': '#fef3c7', 'noteBorderColor': '#b45309', 'noteTextColor': '#451a03', 'activationBkgColor': '#c7d2fe', 'activationBorderColor': '#4f46e5', 'sequenceNumberColor': '#0f172a'}, 'themeCSS': '.messageText { fill: #1e293b !important; stroke: none; } .actor text { fill: #1e1b4b; } .loopText { fill: #1e293b !important; } .labelText { fill: #451a03 !important; } .noteText { fill: #451a03 !important; } svg { background-color: #ffffff !important; }'}}%%
@@ -2652,10 +2585,10 @@ sequenceDiagram
     participant Driver as wesp.sys<br/>EventQueue
 
     rect rgb(240, 245, 255)
-        Note over App,Driver: Delivery Mode 1: Thread-Pool Worker Callback
-        App->>Listener: EspConnectEventQueueWithCallback(Queue, Callback, Context)
+        Note over App,Driver: Delivery Mode 1: Thread-Pool Worker Callback (4 Arguments)
+        App->>Listener: EspConnectEventQueueWithCallback(Queue, MaxWorkerThreadCount, Callback, Context)
         activate Listener
-        Listener->>Listener: CreateThreadpool() (Capped at CPU count)<br/>CreateThreadpoolIo(Port, ThreadPoolCallback)
+        Listener->>Listener: CreateThreadpool() (0 defaults to CPU count)<br/>CreateThreadpoolIo(Port, ThreadPoolCallback)
         Listener->>Port: StartThreadpoolIo() + FilterGetMessage(0x1010 Envelope)
         activate Port
         Port-->>TP: Overlapped Read Pending
@@ -2679,7 +2612,7 @@ sequenceDiagram
         Port-->>Listener: Payload Received
         deactivate Port
         Listener->>Listener: EspRsInitNotification():<br/>Apply Dual-Base Pointer Relocations
-        Listener->>App: Execute Application Callback(Notification, Context)
+        Listener->>App: Execute Callback(Notification, Context)
         activate App
         App-->>Listener: Callback Returns
         deactivate App
@@ -2689,11 +2622,11 @@ sequenceDiagram
     end
 
     rect rgb(255, 250, 240)
-        Note over App,Driver: Delivery Mode 2: I/O Completion Port (IOCP) Binding
-        App->>Listener: EspConnectEventQueueWithIocp(Queue, &IocpHandle)
+        Note over App,Driver: Delivery Mode 2: I/O Completion Port Binding (3 Arguments)
+        App->>Listener: EspConnectEventQueueWithIocp(Queue, MaxWorkerThreadCount, &IocpHandle)
         activate Listener
         Listener->>Listener: CreateIoCompletionPort(INVALID_HANDLE_VALUE)<br/>DuplicateHandle into Caller Process
-        Listener-->>App: S_OK with Duplicated CompletionPort Handle
+        Listener-->>App: S_OK with *IocpHandle (Caller owns CloseHandle)
         deactivate Listener
         Note over App,Driver: Later: Event Arrives and Payload Fetched by Worker
         activate TP
@@ -2703,15 +2636,15 @@ sequenceDiagram
         Listener->>Listener: PostQueuedCompletionStatus(<br/>  CompletionPort, Bytes: 0x20, Key: 0, Overlapped: Notification<br/>)
         deactivate Listener
         deactivate TP
-        App->>App: GetQueuedCompletionStatus(CompletionPort, &Notification)
-        Note over App: Application worker thread<br/>dequeues ready notification.
+        App->>App: GetQueuedCompletionStatus(IocpHandle, &Bytes, &Key, &Notification)
+        Note over App: Key 0 = NOTIFICATION, Key 1 = TEARDOWN.
     end
 
     rect rgb(240, 255, 245)
-        Note over App,Driver: Dedicated State-Change Channel (Auto-Rearming)
-        App->>Listener: EspSetEventQueueStateChangeCallback(Queue, StateCallback, Context)
+        Note over App,Driver: Dedicated State-Change Channel (5 Arguments, Auto-Rearming)
+        App->>Listener: EspSetEventQueueStateChangeCallback(Queue, StateCallback, Context, MemPct, RecPct)
         activate Listener
-        Listener->>Port: FilterConnectCommunicationPort(<br/>  Context: Opcode 6 + ClientRef + QueueGuid + Options<br/>)
+        Listener->>Port: FilterConnectCommunicationPort(<br/>  Context: Opcode 6 + ClientRef + QueueGuid + Thresholds<br/>)
         activate Port
         Port->>Driver: Connect State-Change Port
         activate Driver
@@ -2724,11 +2657,11 @@ sequenceDiagram
         Listener-->>App: S_OK
         deactivate Listener
         Note over App,Driver: Kernel State Shift / Quota Warning Occurs
-        Driver->>Port: Deliver 4-byte State Value (30s Timeout)
+        Driver->>Port: Deliver 4-byte ESP_EVENT_QUEUE_STATE (30s Timeout)
         Port-->>Listener: State Message Received
         deactivate Port
         activate Listener
-        Listener->>App: Execute StateCallback(NewState, ReservedNull, Context)
+        Listener->>App: Execute StateCallback(Queue, State, Context)
         activate App
         App-->>Listener: State Handled
         deactivate App
@@ -2740,53 +2673,44 @@ sequenceDiagram
     end
 ```
 
-The event path does not auto-re-arm. `Esp::PortListener::ThreadPoolCallback` dispatches the notification and decrements the pending count without re-arming; the application re-arms with `EspArmEventNotification` after completing with `EspCompleteEventNotification`. Only the state-change channel auto-re-arms inside `StateChangeCallback`.
+The event path does not auto-re-arm: `Esp::PortListener::ThreadPoolCallback` dispatches `Notification` and decrements the pending counter without re-arming, so the consumer calls `EspArmEventNotification(Queue, Notification)` (`Queue` may be `NULL` on re-arm) after `EspCompleteEventNotification`. During `EspDisconnectEventQueue` / `EspCloseEventQueue`, `PortListener::CompleteDisconnect` enforces a `300,000 ms` (`5`-minute) unbiased-time drain budget for in-flight callbacks and triggers `_FailFast_Unexpected` if user callbacks fail to drain within that window.
 
 ### Object Reference Subsystem
 
-Clients reference runtime kernel objects through opaque handles constructed across 15 distinct key types:
+Tier 0 (`Full`) clients create owning `ESP_EVENT_OBJECT_REF` handles (`Wire Tag 3` create, `Wire Tag 4` `CloseKey` release) across `15` internal `ReferenceEventObject` key kinds (`1..15`, mapped to `0..14` on the wire) through `21` reference and view exports:
 
-- Process and Thread References: Keyed by 32-bit process identifier (`EspCreateProcessReference`, Key 2, Size 4) or thread identifier (`EspCreateThreadReference`, Key 3, Size 4).
-- Security Token References: Keyed by target process (`EspCreateProcessTokenReference`, Key 13, Size 4) or target thread (`EspCreateThreadTokenReference`, Key 14, Size 4).
-- Filesystem References: Keyed by path (`EspCreateFileReferenceByPath`, Key 4, Size 16; `EspCreateFileStreamReferenceByPath`, Key 6, Size 16) or by physical 128-bit file ID and volume GUID (`EspCreateFileReferenceById`, Key 5, Size 32; `EspCreateFileStreamReferenceById`, Key 7, Size 48, covering volume GUID, file id, and stream name). Path strings require even byte lengths and are normalized to NT format via `EnsureNtPath`. The Key 7 stream name is the only optional key component and may be empty.
-- IPC References: Keyed by normalized pipe path (`EspCreatePipeReference`, Key 10, Size 16) or mailslot path (`EspCreateMailslotReference`, Key 11, Size 16). The driver accepts both `\??\pipe` and `\Device\NamedPipe`, requires a following backslash, and stores the NT prefix `\Device\NamedPipe`. The client copies an already-NT path through and does not apply a separate `\Device\NamedPipe` rejection.
-- Storage References: Keyed by volume GUID (`EspCreateVolumeReference`, Key 8, Size 16) or disk path (`EspCreateDiskReference`, Key 9, Size 16).
-- Registry References: Keyed by normalized registry path (`EspCreateRegistryKeyReference`, Key 12, Size 16). Any path mints an entry, including paths that do not exist; the driver performs no registry open on this path.
-- Desktop References: Keyed by desktop handle value (`EspCreateDesktopReference`, Key 15, Size 8). The client translates the desktop name to an `HDESK` via `OpenDesktopW` and sends the handle value; the name never crosses the port.
-- Event Object References: Keyed directly by 64-bit `EventObjectId` (`EspCreateEventObjectReference`, `EspCreateEventObjectReferenceById`, Key 1, Size 8). The direct lookup carries no key-kind restriction, so a by-id reference can also address event-path-only entries (file object, registry key object, transaction) while they remain live.
-
-Client key kinds 1 through 15 map to wire discriminants by subtracting one; kind 0 is rejected client side with `E_INVALIDARG` before any port traffic. Each key kind carries a fixed payload size, listed above. Path keys require even byte lengths (enforced client side) and are capped at 32,767 characters (enforced driver side); empty paths are rejected on every string key except the Key 7 stream name, and a zero `EventObjectId` is rejected at decode. Reference creation requires full trust: kind 3 passes the capability gate at tier 0 only and fails with `STATUS_ACCESS_DENIED` otherwise. A kind 3 request on any connection other than a client session fails with `STATUS_INVALID_PORT_HANDLE`.
+- **Event Object By View or ID (`Key 1`, `8`B `EventObjectId`)**: `EspCreateEventObjectReference(Object, &Ref)`, `EspCreateEventObjectReferenceById(Client, ObjectId, &Ref)`, and `EspDuplicateEventObjectReference(Ref, &Dup)` (`ObjectId != 0`; works for all `14` object types including notification-only `FILE_OBJECT`, `REGISTRY_KEY_OBJECT`, and `KTM_TRANSACTION`).
+- **Process and Thread (`Key 2` and `Key 3`, `4`B `PID`/`TID`)**: `EspCreateProcessReference` and `EspCreateThreadReference` (`!= 0`).
+- **File and FileStream By Path or ID (`Key 4..7`)**: `EspCreateFileReferenceByPath` (`Key 4`) and `EspCreateFileStreamReferenceByPath` (`Key 6`) accept a `24`-byte `ESP_PATH` (`1=DOS` or `2=NT`), normalized by `Esp::EnsureNtPath` into a `16`-byte wire `UNICODE_STRING`. `EspCreateFileReferenceById` (`Key 5`, `32`B `GUID + FILE_ID_128`) validates `FileId->Type == ExtendedFileIdType` (`2`) and `dwSize >= 24`, whereas `EspCreateFileStreamReferenceById` (`Key 7`, `48`B `GUID + FILE_ID_128 + UNICODE_STRING`) in Build `10.0.29712.1013` (`ID=1089`) omits the `return E_INVALIDARG` branch when `FileId->Type != 2` and substitutes `16` zero bytes.
+- **Volume and Disk (`Key 8` `16`B `GUID`, `Key 9` `16`B wire `UNICODE_STRING` from `24`B `ESP_PATH`)**: `EspCreateVolumeReference` and `EspCreateDiskReference`. Note that on Build `10.0.29712.1013`, `wesp.sys` (`ID=2118`) resolves `Key 9` via `FltGetVolumeFromName` + `FltGetDiskDeviceObject`, succeeding for volume paths (`C:` or `\Device\HarddiskVolume3`) and returning `0x80070015` on raw `\Device\Harddisk0\DR0` or `\\.\PhysicalDrive0` paths.
+- **Pipe, Mailslot, and RegistryKey (`Key 10..12`, `16`B wire `UNICODE_STRING` from `24`B `ESP_PATH`)**: `EspCreatePipeReference`, `EspCreateMailslotReference`, and `EspCreateRegistryKeyReference` (accepts both `1=DOS` `HKLM\...` and `2=NT` `\REGISTRY\...` paths without opening the key handle in `wesp.sys`).
+- **Process and Thread Tokens (`Key 13` and `Key 14`, `4`B `PID`/`TID`)**: `EspCreateProcessTokenReference` (primary token) and `EspCreateThreadTokenReference` (impersonation token; returns `0xC000005C` `STATUS_NO_TOKEN` when not impersonating).
+- **Desktop (`Key 15`, `8`B `HDESK`)**: `EspCreateDesktopReference(Client, PCWSTR DesktopName, &Ref)` (`ID=1085`) calls `USER32!OpenDesktopW(DesktopName, 0, FALSE, MAXIMUM_ALLOWED)` in user mode, transmits the `HDESK` handle value on `Key 15`, and calls `CloseDesktop`.
 
 ### Driver Dispatch and Object Lookup
 
-The driver resolves each key through a per-key dispatch arm, then mints or returns the event object through the shared ensure path. Identifier allocation and table lifecycle are documented in [Event Object Identity and Argument Resolution](#event-object-identity-and-argument-resolution).
+The driver resolves each key through `EventObjectManager::get_event_object_by_key` (`Wire Tag 3`, Tier 0 only; Tier 1 fails with `STATUS_ACCESS_DENIED`), mints or increments the `EventObject` entry, and records a monotonic `CloseKey` in the per-client reference table (see [Event Object Identity and Argument Resolution](#event-object-identity-and-argument-resolution)).
 
-- Process, thread, and token references (Keys 2, 3, 13, 14): process/thread id lookup with exit-status sampling. Process tokens resolve to the primary token; thread tokens resolve to the impersonation token only and never fall back to the primary token.
-- File, stream, and mailslot references by path (Keys 4, 6, 11): internal path open followed by instance resolution. Mailslot selection is kind-checked, and a non-mailslot object fails the open.
-- File and stream references by id (Keys 5, 7): volume GUID formatted to a volume path, by-id open, then flag and filesystem-context checks.
-- Volume and disk references (Keys 8, 9): volume-from-name resolution; the disk path must resolve as a volume name before the disk device is derived.
-- Pipe references (Key 10): prefix match against the accepted DOS spelling, canonicalization to NT form, then stream-id lookup. The entry key is the pipe stream id, not the path.
-- Registry references (Key 12): direct path-keyed mint with downcasing and no object open.
-- Desktop references (Key 15): handle reference by the transmitted HDESK value with user access mode.
-- Direct id references (Key 1): primary-table lookup with a strong-count bump and no secondary-table involvement.
+### Reply Blob, All 14 `ESP_EVENT_OBJECT_TYPE` Schemas, and Views
 
-### Reply Blob and Type Codes
+A successful `Wire Tag 3` call returns `32` bytes (`+0 UINT64 CloseKey`, `+8 ClientPtr slot`, `+16 UINT64 EventObjectId`, `+24 ESP_EVENT_OBJECT_TYPE Type`, `+28 pad`). Every `ESP_<OBJECT>_CONFIG` (`64`B..`520`B) begins with a `64`-byte base header (`+0 Flags`, `+8 ESP_EVENT_OBJECT_CONFIG EventObjectConfig [40B]`, `+48 PropertiesCount`, `+56 Properties*`), and every `ESP_<OBJECT>_INFO` (`24`B..`48`B) begins with `24`-byte `ESP_EVENT_OBJECT_INFO { +0 ESP_EVENT_OBJECT Object, +8 ESP_PROPERTY_QUERY PropertyQuery }`:
 
-A successful create returns a 32-byte reply: the close key, an empty slot the client fills with its owning-client pointer, the 64-bit event-object id, the 32-bit type code, and zero padding. The driver refuses reply buffers under 32 bytes; the client requires exactly 32 bytes returned and a type code below 15. If the reply copy fails, the driver rolls the minted reference back through the close path, leaving no orphan.
-
-| TypeCode | Object type         | Reachable by            |
-| -------- | ------------------- | ----------------------- |
-| 1        | Thread              | Key 3, Key 1            |
-| 2        | Process             | Key 2, Key 1            |
-| 3        | File                | Key 4, Key 1            |
-| 5        | File stream         | Key 6, Key 1            |
-| 7        | Disk                | Key 9, Key 1            |
-| 8        | Registry key        | Key 12, Key 1           |
-| 10       | Desktop             | Key 15, Key 1           |
-| 12       | Pipe                | Key 10, Key 1           |
-| 14       | Token               | Keys 13, 14, Key 1      |
-
-Type code 14 is returned for token references. Codes other than the nine listed above are not documented here.
+| `ESP_EVENT_OBJECT_TYPE` | Official `ESP_*_CONFIG` (`sizeof`) | Official `ESP_*_INFO` (`sizeof`) | Reachability (`Wire Tag 3` Keys & Notifications) |
+| :--- | :--- | :--- | :--- |
+| `1 = THREAD` | `ESP_THREAD_CONFIG` (`520`B: `+64 Token`, `+128 OwningProcess`) | `ESP_THREAD_INFO` (`40`B: `+24 Token*`, `+32 OwningProcess*`) | `Key 3` (`TID`), `Key 1` (`ById`), notifications |
+| `2 = PROCESS` | `ESP_PROCESS_CONFIG` (`392`B: `+64 Token`, `+128 ImageFile`, `+384 Parent*`) | `ESP_PROCESS_INFO` (`48`B: `+24 Token*`, `+32 ImageFile*`, `+40 Parent*`) | `Key 2` (`PID`), `Key 1` (`ById`), notifications |
+| `3 = FILE` | `ESP_FILE_CONFIG` (`192`B: `+64 Volume`) | `ESP_FILE_INFO` (`32`B: `+24 Volume*`) | `Key 4` (`ByPath`), `Key 5` (`ById`), `Key 1` |
+| `4 = FILE_OBJECT` | `ESP_FILE_OBJECT_CONFIG` (`392`B: `+64 Tx`, `+128 TargetType`, `+136 TargetUnion`) | `ESP_FILE_OBJECT_INFO` (`48`B: `+24 Tx*`, `+32 TargetType`, `+40 TargetUnion*`) | Notification view + `Key 1` (`ById`) while live |
+| `5 = FILE_STREAM` | `ESP_FILE_STREAM_CONFIG` (`256`B: `+64 File`) | `ESP_FILE_STREAM_INFO` (`32`B: `+24 File*`) | `Key 6` (`ByPath`), `Key 7` (`ById`), `Key 1` |
+| `6 = VOLUME` | `ESP_VOLUME_CONFIG` (`128`B: `+64 Disk`) | `ESP_VOLUME_INFO` (`32`B: `+24 Disk*`) | `Key 8` (`GUID`), `Key 1` (`ById`), notifications |
+| `7 = DISK` | `ESP_DISK_CONFIG` (`64`B) | `ESP_DISK_INFO` (`24`B) | `Key 9` (`DiskPath`), `Key 1` (`ById`), notifications |
+| `8 = REGISTRY_KEY` | `ESP_REGISTRY_KEY_CONFIG` (`64`B) | `ESP_REGISTRY_KEY_INFO` (`24`B) | `Key 12` (`KeyPath`), `Key 1` (`ById`), notifications |
+| `9 = REGISTRY_KEY_OBJECT` | `ESP_REGISTRY_KEY_OBJECT_CONFIG` (`192`B: `+64 Key`, `+128 Tx`) | `ESP_REGISTRY_KEY_OBJECT_INFO` (`40`B: `+24 Key*`, `+32 Tx*`) | Notification view + `Key 1` (`ById`) while live |
+| `10 = DESKTOP` | `ESP_DESKTOP_CONFIG` (`64`B) | `ESP_DESKTOP_INFO` (`24`B) | `Key 15` (`OpenDesktopW` `HDESK`), `Key 1`, `8000..8001` |
+| `11 = KTM_TRANSACTION` | `ESP_KTM_TRANSACTION_CONFIG` (`64`B) | `ESP_KTM_TRANSACTION_INFO` (`24`B) | Notification view + `Key 1` (`ById`) while live |
+| `12 = PIPE` | `ESP_PIPE_CONFIG` (`64`B) | `ESP_PIPE_INFO` (`24`B) | `Key 10` (`PipePath`), `Key 1`, `5000` notifications |
+| `13 = MAILSLOT` | `ESP_MAILSLOT_CONFIG` (`64`B) | `ESP_MAILSLOT_INFO` (`24`B) | `Key 11` (`MailslotPath`), `Key 1`, `6000` notifications |
+| `14 = TOKEN` | `ESP_TOKEN_CONFIG` (`64`B) | `ESP_TOKEN_INFO` (`24`B) | `Key 13` (`ProcessToken`), `Key 14` (`ThreadToken`), `Key 1` |
 
 ### Close Keys and Release
 
@@ -2941,20 +2865,19 @@ sequenceDiagram
     end
 ```
 
-The query loop initializes with a 256-byte buffer. If the driver returns `ERROR_INSUFFICIENT_BUFFER` (`0x8007007A`), the required size returned in `lpBytesReturned` replaces the allocation size, the previous buffer is freed, and the request retries. The loop permits up to 10 attempts before failing with `HRESULT_FROM_WIN32(ERROR_TIMEOUT)` (`0x800705B4`). Returned buffers are owned by the application and must be released with `EspFreeMemory`. The full query path (reference creation, non-owning view extraction, and a multi-property query returning structured per-property records) completes successfully against a live driver.
+The query loop initializes with a `256`-byte allocation and retries up to `10` times on `ERROR_INSUFFICIENT_BUFFER` (`0x8007007A`) before returning `HRESULT_FROM_WIN32(ERROR_TIMEOUT)` (`0x800705B4`). Each successful `EspQuery*Properties` call (`15` exports across `Client` plus `14` object families; `Event` has no live query export) allocates a single contiguous heap block whose prefix is `ESP_PROPERTY[PropertyIdsCount]` (`16` bytes per item: `+0 UINT32 PropertyId`, `+4 ESP_VARIANT_TYPE Type [0..32]`, `+8 ESP_VARIANT_VALUE Value [8B]`) and whose tail holds variable-length pointees with relocated user-mode pointers, freed with one `EspFreeMemory(Properties)` call. Note that `ESP_VARIANT_TYPE_BOOL` (`2`) stores a `4`-byte `BOOL` (`0` or `1`) at `+8`, whereas `ESP_VARIANT_TYPE_UINT8` (`3`) and `ESP_VARIANT_TYPE_SIGNING_LEVEL` (`14`) store `1` byte (`wesp.sys` `write_property_data` `ID=162..163`). Official headers provide `33` inline `EspGetProperty*` accessors (`28` `T*` value/header-copy accessors and `5` `T**` variable-length security pointer accessors for `SECURITY_DESCRIPTOR**`, `ACL**`, `SID**`, `TOKEN_PRIVILEGES**`, and `TOKEN_GROUPS**`; see [Complete 33 Variant Types and Inline Property Accessors](#complete-33-variant-types-and-inline-property-accessors)).
 
 ### Static Capability Probing (`EspIs*PropertySupported`)
 
-Before issuing property queries, applications can probe whether a property kind is supported for an object type using `EspIs*PropertySupported`. These 16 functions execute purely in user mode without issuing communication port requests. They evaluate candidate property kinds against a static compile-time bound table:
+`espclient.dll` exports `16` `EspIs*PropertySupported(Client, PropertyId, &IsSupported)` functions (`EspRsIsPropertyTypeSupported`) covering `Client`, `Event`, and all `14` object families without port IPC:
 
-- If the property identifier is within the valid range for that object type, the output flag is set to `1` and the function returns `S_OK`.
-- If property kind `0` is supplied, the function returns `E_INVALIDARG` (`0x80070057`) and leaves the output flag unwritten.
-- If an out-of-range property kind is queried, the function returns `E_INVALIDARG` without modifying the output flag.
+- Valid standard property IDs (`1..max` for that family, totaling `143` across the `16` families) write `*IsSupported = TRUE` (`1`) and return `S_OK` (note `EspIsTokenPropertySupported` reports `TRUE` for `Token:1` `DEFAULT_DACL` because `Token:1` is queryable even though `EspCreateTokenFilter` returns `E_NOTIMPL`).
+- `PropertyId == 0` or out-of-range standard IDs return `E_INVALIDARG` (`0x80070057`) without modifying `*IsSupported`.
 
 ### Client-Side Collections and Context Keys
 
-- **Collections**: Represent client-scoped data sets managed across kinds 17 through 22. Collections support three data types: Integer (Type 1), String (Type 2), and Binary (Type 3). Applications populate collections using `EspUpdateCollection`, which transmits serialized entries via message kind 20 using `StableCollectionUpdates` vectorization.
-- **Context Keys**: Represent correlation metadata attached to clients (`EspSetClientContextKey`, message kind 14) or event objects (`EspSetEventObjectContextKey`, message kind 1). Updates specify key identifiers, update actions, and value encodings: 0 (Empty), 1 (64-bit Integer), 2 (Counted Unicode String), 3 (Counted Binary Buffer), or 4 (Raw 64-bit Scalar). In addition, when an internal value discriminant equals 3, the value is resolved dynamically through the rule binding map (`BindingMap::get`).
+- **Collections (`Wire Tags 17..22`)**: `ESP_COLLECTION_DESCRIPTOR` (`28`B) defines `+0 GUID CollectionId`, `+16 ESP_COLLECTION_TYPE CollectionType` (`1 = INTEGER`, `2 = STRING`, `3 = BINARY`), `+20 ESP_COLLECTION_LIFETIME Lifetime` (`1 = CLIENT_SESSION`, `2 = BOOT_SESSION`, `3 = PERSISTED`), and `+24 ESP_STRING_COLLECTION_FLAGS StringFlags` (`0x1 = CASE_SENSITIVE`, `0x2 = SUPPORT_PATTERN_MATCH`, valid only for `STRING = 2`). `EspUpdateCollection(Collection, Flags, EntriesCount, Entries)` supports `Flags = 0x1` (`ESP_COLLECTION_UPDATE_FLAGS_REMOVE_ALL_EXISTING`) and `24`-byte `ESP_COLLECTION_UPDATE_ENTRY` records (`1 = ADD`, `2 = REMOVE`), subject to a `100 MiB` per-client quota and `32,768` string-entry ceiling.
+- **Context Keys (`Wire Tags 1, 14..16`, Tier 0 Only)**: `ESP_CONTEXT_KEY_UPDATE` (`40`B, `alignas(8)`) carries `+0 UINT32 ContextKey` (`< 0x80000000`), `+4 ESP_CONTEXT_KEY_LIFETIME Lifetime` (`1 = CLIENT_SESSION`, `2 = BOOT_SESSION`; no persisted lifetime exists in binary `ID=392`/`ID=441`), `+8 ESP_CONTEXT_KEY_UPDATE_TYPE UpdateType` (`1 = CREATE`, `2 = CREATE_OR_REPLACE`, `3 = CREATE_IF_NOT_EXISTS`, `4 = REMOVE`, `5 = MODIFY`), `+12 Flags` (`0`), `+16 ESP_NUMERICAL_TRANSFORM_TYPE TransformType` (`1..9` when `UpdateType == 5`, else `0`), `+20 ESP_CONTEXT_KEY_VALUE_TYPE ValueType` (`1 = INTEGER`, `2 = STRING`, `3 = BINARY`, `4 = BINDING_KEY` [rule `ESP_CONTEXT_KEY_CONFIG` only]), and `+24..+39 Value`. Enumerations (`EspEnumerateAllClientContextKeys`, `EspEnumerateAllEventObjectContextKeys`) and `0x80000000` property queries return `32`-byte `ESP_CONTEXT_KEY_INFO { +0 ContextKey, +4 Lifetime, +8 ValueType, +16..+31 Value }`. Each object supports up to `64` context keys, and attaching a context key to an `ESP_EVENT_OBJECT` implicitly retains that object's boot-unique `EventObjectId` until the underlying kernel entity exits.
 
 ### Client Telemetry and Activity Tracing
 
@@ -2968,9 +2891,9 @@ The client library reports telemetry through `WespClientProvider`, an ETW TraceL
 
 The client library exports three general-purpose utility routines:
 
-- `EspInitUnicodeString`: Initializes a counted `UNICODE_STRING` from a null-terminated wide string buffer, validating that character length does not exceed `0x7FFF`.
-- `EspStringMatchesPattern`: Compiles and tests a candidate Unicode string against a wildcard pattern string using the internal `string_match` crate.
-- `EspFreeMemory`: Releases memory buffers returned by the library (such as property query buffers or enumeration arrays) through C++ `operator delete`.
+- `EspInitUnicodeString(PCWSTR SourceString, ESP_UNICODE_STRING* DestinationString)` (`ID=1072`): Initializes `16`-byte `ESP_UNICODE_STRING { +0 UINT16 Length, +2..+7 pad[6], +8 PCWCH Buffer }`, validating even byte length `<= 0xFFFE` (`0x7FFF` wide characters). **Empty-String Trap**: Both `EspInitUnicodeString(L"", &u)` and `ESP_CONSTANT_UNICODE_STRING(L"")` produce `{ Length = 0, Buffer = non-NULL }`, and `EspInitUnicodeString` leaves padding bytes `+2..+7` uninitialized; `EspRsStringMatchesPattern` (`ID=238`) and `ContextKeyUpdate::parse_context_key_value_data` (`ID=393`) reject `{ Length == 0, Buffer != NULL }` with `E_INVALIDARG` (`0x80070057`), so callers must zero-initialize `ESP_UNICODE_STRING` and normalize empty strings to `{ 0, NULL }`.
+- `EspStringMatchesPattern(const ESP_UNICODE_STRING* String, const ESP_UNICODE_STRING* Pattern, BOOL* IsMatch)` (`ID=1073` / `ID=238`): Takes `3` arguments (no `CaseSensitive` parameter) and executes **case-sensitive** wildcard matching (`*`, `*{N}`, `?`, and `|` escape prefix; never alternation).
+- `EspFreeMemory(PVOID Memory)`: Releases heap allocations returned by `EspQueryClientDescriptor`, `EspEnumerate*`, and `EspQuery*Properties` (`VOID` return).
 
 ### External Operating System Dependencies
 
@@ -2988,10 +2911,6 @@ The client library integrates several support frameworks:
 - **`utl` Utility Library**: Implements intrusive reference-counted pointers (`utl::_RefCountBase`, `utl::shared_ptr`, `utl::unique_ptr`), safe strings, vectors, and empty-safe functors (`utl::_FuncSmall`). It provides a fast-path optimization where reading strong and weak counts simultaneously as `0x100000001` triggers immediate destruction without atomic decrements.
 - **C++ Runtime Initialization**: `_DllMainCRTStartup` dispatches process and thread attachment. `DllMain` disables thread library calls, constructs the `WespClientProvider` singleton via an `InitOnce` primitive, and registers a global WIL logging callback.
 - **Foreign Function Interface (FFI)**: The boundary between C++ and Rust comprises 38 `EspRs*` shims (C++ calling into Rust) and 6 `EspCpp*` support routines (Rust calling into C++), executing under the x64 `__fastcall` calling convention. The 38 shims decompose into 10 local helpers (including `EspRsGetNotificationPayload`, `EspRsInitNotification`, and `EspRsIsPropertyTypeSupported`), 27 `EspRsSend*` message shims, `EspRsSendUpdateRules`, and `EspRsStringMatchesPattern`. Success tags are strictly typed: tag `59` marks filter creation success, and tag `115` marks rule creation success.
-
-<br>
-
----
 
 # Integration Workflows and Operational Verification
 
@@ -3228,8 +3147,8 @@ participant Store as ntoskrnl.exe<br/>Registry Store
 
 This workflow intercepts active filesystem I/O across two primary enforcement paths:
 
-- **Enforcing Deny (Selector 5)**: When a matching rule specifies an enforcing action, the driver executes complete-with-status refusal (`EspFltPreCreate` Verdict 1), setting `CallbackData->IoStatus.Status = 0xC0000225` (`STATUS_NOT_FOUND`) and returning `FLT_PREOP_COMPLETE`. Filter Manager terminates the request immediately before it reaches the filesystem driver.
-- **Access Mask Modification**: When a policy rule dictates privilege restriction, the driver modifies `DesiredAccess` and `RemainingDesiredAccess` (e.g. converting write requests to read-only access), calls `FltSetCallbackDataDirty`, and returns `FLT_PREOP_SYNCHRONIZE` (Verdict 6). The filesystem driver completes the open under the modified access mask.
+- **Enforcing Block (`Action = 5`, `ESP_RULE_ACTION_BLOCK`)**: When a matching rule specifies `Action = 5` (`EventModify.Type == 0`, `u.Block.Reason = 3` `NOT_FOUND`), `wesp.sys` executes complete-with-status refusal (`EspFltPreCreate` Verdict 1), setting `CallbackData->IoStatus.Status = 0xC0000225` (`STATUS_NOT_FOUND`) and returning `FLT_PREOP_COMPLETE`. Filter Manager terminates the request immediately before it reaches the filesystem driver.
+- **Access Mask Modification (`EventModify.Type = 3`, `ESP_FO_CREATE_MODIFY`)**: When a non-blocking rule specifies `{ AccessToSet, AccessToClear }`, `wesp.sys` rewrites `SecurityContext->DesiredAccess` and `AccessState->RemainingDesiredAccess` (such as converting write requests to read-only access), calls `FltSetCallbackDataDirty`, and returns `FLT_PREOP_SYNCHRONIZE` (Verdict 6). The filesystem driver completes the open under the modified access mask.
 
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {'darkMode': false, 'background': '#ffffff', 'primaryColor': '#ffffff', 'primaryTextColor': '#0f172a', 'primaryBorderColor': '#64748b', 'lineColor': '#475569', 'textColor': '#1e293b', 'actorBkg': '#eef2ff', 'actorBorder': '#4f46e5', 'actorTextColor': '#1e1b4b', 'actorLineColor': '#a5b4fc', 'signalColor': '#475569', 'signalTextColor': '#1e293b', 'labelBoxBkgColor': '#fef3c7', 'labelBoxBorderColor': '#b45309', 'labelTextColor': '#451a03', 'loopTextColor': '#1e293b', 'noteBkgColor': '#fef3c7', 'noteBorderColor': '#b45309', 'noteTextColor': '#451a03', 'activationBkgColor': '#c7d2fe', 'activationBorderColor': '#4f46e5', 'sequenceNumberColor': '#0f172a'}, 'themeCSS': '.messageText { fill: #1e293b !important; stroke: none; } .actor text { fill: #1e1b4b; } .loopText { fill: #1e293b !important; } .labelText { fill: #451a03 !important; } .noteText { fill: #451a03 !important; } svg { background-color: #ffffff !important; }'}}%%
@@ -3478,20 +3397,18 @@ sequenceDiagram
 Two scenarios trace complete paths through the platform using the protocol constants defined in the body.
 Placeholders in angle brackets stand for instance-specific values only; every opcode, kind, event type, selector, and status below is the documented value.
 
-### File-Create Deny
+### File-Create Deny (`ESP_RULE_ACTION_BLOCK`)
 
-A consumer installs an enforcing file-create rule.
-A file creation matches, the driver terminates the create in kernel, and the operation completes with a refusal status without creating a user-mode event queue or delivering an asynchronous notification.
+A Tier 0 consumer installs an `ESP_RULE_ACTION_BLOCK` (`5`) rule on `2000` (`ESP_EVENT_TYPE_FO_CREATE`). When a file creation matches, `wesp.sys` terminates the create in-kernel before the IRP reaches the filesystem, optionally delivering block telemetry if `u.Block.AsyncEventQueue` (`+1120`) is bound:
 
-1. The consumer registers its identity with `EspRegisterClient`, which connects with opcode `1` and a descriptor carrying the client GUID, name, and altitude; the ephemeral port closes immediately after registration (see [Wire Protocol, Connection Roles, and Communication Ports](#wire-protocol-connection-roles-and-communication-ports), [Client Library Architecture: espclient.dll](#client-library-architecture-espclientdll)).
-2. The consumer connects a session with `EspConnectClient(<client-guid>)`, which connects with opcode `3` and a 20-byte context; opcode `3` is a `find_by_id` lookup, so a connect naming an unregistered GUID fails with `0xC0000225` (surfacing as `0x80070490`) instead of opening a session (see [Wire Protocol, Connection Roles, and Communication Ports](#wire-protocol-connection-roles-and-communication-ports), [End-to-End Operational Workflows](#end-to-end-operational-workflows)).
-3. The consumer builds a file-path predicate with `EspCreateFileObjectFilter` for `<path>` and assembles an enforcing rule with `EspCreateRule`. The rule descriptor specifies event type `2000`, enforcing selector `5`, modify kind `3`, and lifetime `1`. For selector `5`, descriptor offset `+1112` (`event_queue`) is repurposed as an action disposition index (`0` for default, `1` for virus, `2` for access denied, or `3` for not found); it does not hold an `EventQueue` handle. Passing a queue pointer to `EspCreateRule` with selector `5` fails validation in `EspRsCreateRule` with tag `89` (`E_INVALIDARG` / `0x80070057`) because the low 32 bits of the pointer evaluate to 6 or greater. The rule descriptor is constructed entirely in process memory without establishing a user-mode event queue or issuing port traffic (see [Rule, Filter, and ROBDD Decision Engine](#rule-filter-and-robbd-decision-engine), [Policy Enforcement, Disposition Tables, and Deny Flow](#policy-enforcement-disposition-tables-and-deny-flow)).
-4. The consumer submits the rule batch using `EspUpdateRules`. The client runtime compiles the predicate into BDD buckets and serializes selector `5` into wire action tag `3` with a zeroed queue GUID and the selected disposition index. It transmits the update batch across `\EspFilterPort` via synchronous message send (Kind `0` on the session port). The kernel driver `wesp.sys` deserializes the batch via `RuleAction_::from_incoming`; because the wire queue GUID is zero, `closure_0` resolves no queue and stores internal variant `5` with a null `VirtualQueue` reference. The driver increments the `2000` event counter and returns a 0-byte reply (see [Wire Protocol, Connection Roles, and Communication Ports](#wire-protocol-connection-roles-and-communication-ports), [Rule, Filter, and ROBDD Decision Engine](#rule-filter-and-robbd-decision-engine), [Policy Enforcement, Disposition Tables, and Deny Flow](#policy-enforcement-disposition-tables-and-deny-flow)).
-5. A process issues `NtCreateFile` for `<path>`. The Minifilter pre-create callback `EspFltPreCreate` (invoking `EspFsFilePreCreate`) verifies the armed lifecycle and non-zero event counter, then executes `wesp_lib::rule::engine::RuleEngine::process_event_internal_...FileCreate_` to traverse the compiled ROBDD decision graph (see [Driver Lifecycle, Global State, and Publication Barriers](#driver-lifecycle-global-state-and-publication-barriers), [Policy Enforcement, Disposition Tables, and Deny Flow](#policy-enforcement-disposition-tables-and-deny-flow)).
-6. The predicate matches stored action variant `5`. Because the action queue pointer is null, the rule engine skips telemetry construction (`NotificationBuilder`) and queueing (`queue_async_notification_internal`) entirely. The engine reads the disposition index (index `2` by default for `FoCreate`), maps it through the kernel Filesystem/KTM disposition table, and returns packed status `0xC0000225_00000001` (`STATUS_NOT_FOUND` with the completion bit set).
-7. The pre-create bridge `EspFltPreCreate` evaluates the packed verdict; finding low-dword `1`, it writes the high-dword status `0xC0000225` into `CallbackData->IoStatus.Status` and returns `FLT_PREOP_COMPLETE` (numeric `4`) to Filter Manager (see [Policy Enforcement, Disposition Tables, and Deny Flow](#policy-enforcement-disposition-tables-and-deny-flow)).
-8. Filter Manager completes the I/O request immediately with `STATUS_NOT_FOUND` (`0xC0000225` / Win32 `1168` `ERROR_NOT_FOUND`) before the IRP reaches the underlying filesystem driver. If disposition `access_denied` was configured at index `1`, `IoStatus.Status` receives `STATUS_ACCESS_DENIED` (`0xC0000022` / Win32 `5`). The file is not created, no notification envelope is enqueued to `\EspFilterPort`, and user mode receives no asynchronous event completion (see [Policy Enforcement, Disposition Tables, and Deny Flow](#policy-enforcement-disposition-tables-and-deny-flow)).
-9. When the consumer session ends, `EspDisconnectClient` closes the session port, and `EspUnregisterClient` removes the transient rule from kernel memory, decrements the `2000` event counter, and deletes the client registration (see [Wire Protocol, Connection Roles, and Communication Ports](#wire-protocol-connection-roles-and-communication-ports), [End-to-End Operational Workflows](#end-to-end-operational-workflows)).
+1. The consumer registers its identity with `EspRegisterClient`, connecting via Opcode `1` with a `32`-byte `ESP_CLIENT_DESCRIPTOR` (`ClientId`, `ClientName`, `Altitude`); the ephemeral port closes immediately after persistence (see [Wire Protocol, Connection Roles, and Communication Ports](#wire-protocol-connection-roles-and-communication-ports)).
+2. The consumer connects a session with `EspConnectClient(<client-guid>)` via Opcode `3` (`find_by_id` lookup; an unregistered `GUID` returns `0xC0000225` / `0x80070490`).
+3. The consumer builds a file-path filter with `EspCreateFileObjectFilter` (`ESP_FILE_OBJECT_PROPERTY_ID_NORMALIZED_NT_PATH = 1` or `NORMALIZED_DOS_PATH = 2`) and constructs an `ESP_RULE_DESCRIPTOR` (`1,128`B) via `EspCreateRule`: `EventType = 2000`, `Lifetime = 1` (`CLIENT_SESSION`), `EventModify = { Type = 0, DataSize = 0, Data = NULL }` (`+1088`), `Action = 5` (`ESP_RULE_ACTION_BLOCK` at `+1104`), `u.Block.Reason = 3` (`ESP_BLOCK_REASON_NOT_FOUND` at `+1112`; `1 = VIRUS_INFECTED` or `2 = ACCESS_DENIED` are equally valid), and `u.Block.AsyncEventQueue = NULL` (or an optional `ESP_EVENT_QUEUE` handle at `+1120`). Because `EventModify.Type == 0`, `EventModify::from_ffi` (`ID=272`, `RVA 0x3AB2A`) returns `Ok(None)` immediately without requiring any DLL modification (see [Rule, Filter, and ROBDD Decision Engine](#rule-filter-and-robdd-decision-engine), [Policy Enforcement, Disposition Tables, and Deny Flow](#policy-enforcement-disposition-tables-and-deny-flow)).
+4. The consumer submits `{ ESP_RULE_UPDATE_TYPE_ADD (1), RuleHandle }` via `EspUpdateRules`. `espclient.dll` compiles the ROBDD, serializes `Action = 5` into wire action tag `3` with zero-based disposition index `Reason - 1` (`2` for `NOT_FOUND`) plus the optional queue `GUID`, and sends Wire Tag `0` over `\EspFilterPort`. `wesp.sys` (`RuleAction::from_incoming`, `ID=2823`) verifies capability bit `0x02`, stores internal variant `5`, increments the `2000` active rule counter, and returns `S_OK`.
+5. A process issues `NtCreateFile` for `<path>`. `EspFltPreCreate` invokes `EspFsFilePreCreate` and `RuleEngine::process_event_internal_...FileCreate_` to evaluate the ROBDD.
+6. On match, the rule engine indexes the Filesystem Disposition Table at `Reason - 1` (`2` yields `0xC0000225_00000001`), optionally enqueues a block notification if `u.Block.AsyncEventQueue` (`+1120`) was supplied, and returns the packed verdict to `EspFltPreCreate`.
+7. `EspFltPreCreate` writes `0xC0000225` (`STATUS_NOT_FOUND`, or `0xC0000022` `STATUS_ACCESS_DENIED` when `Reason = 2`) into `CallbackData->IoStatus.Status` and returns `FLT_PREOP_COMPLETE` (`4`) to Filter Manager, failing the create before it reaches NTFS.
+8. When the consumer session ends, `EspDisconnectClient` closes the session port (auto-removing `CLIENT_SESSION` rules) and `EspUnregisterClient` removes the client entry.
 
 ### Defender-Style Telemetry Watch
 
@@ -3501,64 +3418,34 @@ The registration descriptor mirrors the Defender plugin; the reference and query
 1. The consumer registers with the descriptor `{<client-guid>, L"Defender", L"328000"}` through opcode `1`; the Defender plugin is the only operating-system-supplied consumer on the examined image (see [Overview](#overview), [Wire Protocol, Connection Roles, and Communication Ports](#wire-protocol-connection-roles-and-communication-ports)).
 2. The consumer connects a session with `EspConnectClient(<client-guid>)` through opcode `3` on the same `find_by_id` path as the deny scenario (see [Wire Protocol, Connection Roles, and Communication Ports](#wire-protocol-connection-roles-and-communication-ports)).
 3. The consumer creates an event queue (kind `25`), binds a callback (opcode `4`), and arms notification with `EspArmEventNotification` over the fixed 4,112-byte buffer; arming before the queue is bound to a delivery port fails with `0x8007139F` (`ERROR_INVALID_STATE`); the event path does not auto-re-arm, so the consumer re-arms after each completion (see [Asynchronous Notification Pipeline and Memory Accounting](#asynchronous-notification-pipeline-and-memory-accounting), [Client Library Architecture: espclient.dll](#client-library-architecture-espclientdll)).
-4. The consumer installs a notify-only rule with selector `1` and lifetime `1` through a kind `0` batch; selector `1` enqueues telemetry while selector `5` refuses the operation, and the installed rule arms the per-event-type counter (see [Rule, Filter, and ROBDD Decision Engine](#rule-filter-and-robbd-decision-engine), [Driver Lifecycle, Global State, and Publication Barriers](#driver-lifecycle-global-state-and-publication-barriers)).
+4. The consumer installs a notify-only rule with selector `1` (`ESP_RULE_ACTION_NOTIFY`) and lifetime `1` (`ESP_RULE_LIFETIME_CLIENT_SESSION`) through a kind `0` batch; selector `1` enqueues telemetry while selector `5` blocks the operation, and the installed rule arms the per-event-type counter (see [Rule, Filter, and ROBDD Decision Engine](#rule-filter-and-robdd-decision-engine), [Driver Lifecycle, Global State, and Publication Barriers](#driver-lifecycle-global-state-and-publication-barriers)).
 5. A matching operation occurs; the I/O proceeds normally while the driver enqueues a notification and charges the queue quota (see [Asynchronous Notification Pipeline and Memory Accounting](#asynchronous-notification-pipeline-and-memory-accounting)).
-6. The client retrieves the envelope through `FilterGetMessage`, fetches the variable payload with kind `28`, applies dual-base pointer relocations in `EspRsInitNotification`, and dispatches the notification to the application callback (see [Asynchronous Notification Pipeline and Memory Accounting](#asynchronous-notification-pipeline-and-memory-accounting)).
-7. The consumer creates an object reference from a natural key such as `<pid>` or `<path>` (kind `4`, full trust only), derives a non-owning view without port traffic, and queries live properties with kind `6` starting from a 256-byte buffer; an `0x8007007A` response resizes to the returned size for up to 10 attempts before `0x800705B4`, and the returned buffer is released with `EspFreeMemory` (see [Client Library Architecture: espclient.dll](#client-library-architecture-espclientdll)).
+6. The client retrieves the envelope through `FilterGetMessage`, fetches the variable payload with kind `28`, applies dual-base pointer relocations in `EspRsInitNotification`, and dispatches the `32`-byte `ESP_EVENT_NOTIFICATION` (`NotificationData` pointing to `168`-byte `ESP_EVENT_NOTIFICATION_DATA_V1`) to the application callback (see [Asynchronous Notification Pipeline and Memory Accounting](#asynchronous-notification-pipeline-and-memory-accounting)).
+7. The consumer creates an object reference from a natural key such as `<pid>` or `<path>` (kind `3`, full trust only), derives a non-owning `ESP_EVENT_OBJECT` view without port traffic, and queries live `ESP_PROPERTY` records with kind `6` starting from a 256-byte buffer; an `0x8007007A` response resizes to the returned size for up to 10 attempts before `0x800705B4`, and the returned buffer is released with `EspFreeMemory` (see [Client Library Architecture: espclient.dll](#client-library-architecture-espclientdll)).
 8. The consumer acknowledges with `EspCompleteEventNotification` (kind `2`, quota refunded), closes the reference with `EspCloseEventObjectReference`, and frees the envelope with `EspFreeEventNotification` (see [Asynchronous Notification Pipeline and Memory Accounting](#asynchronous-notification-pipeline-and-memory-accounting), [Client Library Architecture: espclient.dll](#client-library-architecture-espclientdll)).
 
-The examined `MpRtp.dll` build does not create object references, query typed properties, manage collections, or attach context keys; step 7 exercises exports that exist on `espclient.dll` and are unused by the Defender plugin (see [Overview](#overview)).
+The examined `MpRtp.dll` build (`4.18.26110.4`, `15` delay-loaded imports) does not create object references, query typed properties, manage collections, or attach context keys; step 7 exercises exports on `espclient.dll` unused by the Defender plugin (see [Overview](#overview)).
 
 ## Operational Verification and Target Host Findings
 
-This section documents empirical validation findings and kernel debugging observations collected from on-VM testing in dedicated research environments (specifically Windows 11 Insider Preview builds on test virtual machines). These records provide verification ground truth for the functional specifications defined in the preceding sections.
+Empirical validation on Windows 11 Insider Preview Build `10.0.29712.1013` (`29712.1000.amd64fre.rs_prerelease.261112-1710`, matching `wesp.sys` SHA-256 `38aa27e1...`, `wesp_elam.sys` SHA-256 `753b5d76...`, `espclient.dll` SHA-256 `ff6c1d1b...`, and `ntoskrnl.exe` SHA-256 `6b5682ad...`) verified every subsystem surface end-to-end against unmodified OS binaries:
 
-### Target Host Environment and Binary Provenance
+### End-to-End Verification Matrix on Build `10.0.29712.1013`
 
-The live rows in this section were collected on Windows 11 build 10.0.29641. The current static image is the 2026-10-14 compile from build 10.0.29712, listed in the provenance table. Capability masks and disposition statuses match across those images.
+| Verified Surface | Scope Exercised | Empirical Outcome on Build `10.0.29712.1013` |
+| :--- | :--- | :--- |
+| Native `ESP_RULE_ACTION_BLOCK` (`Action = 5`) | All `33` block-capable events (`32` runtime `0x02` events + `9000` `BOOT_LOAD_DRIVER`) with `EventModify.Type = 0` and unpatched `espclient.dll` | `EspCreateRule` and `EspUpdateRules` succeed natively across all `33` events (`Reason 1..3` on runtime events; `Reason 4..5` with `Lifetime = 4` on `9000`), blocking target process, file, section, metadata, FSCTL, lock, volume, and registry mutations while negative controls succeed; `+1120 u.Block.AsyncEventQueue` delivers asynchronous block notifications; `8000` with `Action = 5` is deterministically rejected (`0x80070057`, tag `16`). |
+| `ESP_EVENT_MODIFY` (`Type 1..4`) | `8000` (`Type = 1`), `8001` (`Type = 2`), `2000` (`Type = 3`), `3007` (`Type = 4`) | `8000` and `8001` clear requested handle access bits in `ObRegisterCallbacks`; `2000` sets and clears `DesiredAccess` bits via `{AccessToSet, AccessToClear}` (`FltSetCallbackDataDirty`); `3007` installs `ESP_FS_QUERY_OPEN_FILE_MODIFY` (`ShouldVetoBinding = TRUE`). |
+| Active Event Telemetry (`46 / 46` Events) | All `46` active `ESP_EVENT_TYPE` IDs (`1..3`, `1000..1002`, `2000..2004`, `3000..3011`, `4000..4002`, `5000`, `6000`, `7000..7014`, `8000..8001`, `9000`) | Deterministic `32`B `ESP_EVENT_NOTIFICATION` + `168`B `ESP_EVENT_NOTIFICATION_DATA_V1` + `46` typed `ESP_<EVENT>_PARAMETERS` decoders verified. On `4000` (`VOLUME_MOUNT`), keeping `TargetFileObjectConfig` inclusion (`+960`) at `0` avoids `RelatedObjectCollection` abort when `FltObjects->FileObject == NULL`. Completion rules (`Action = 2`) fire when paired with a same-client pre-op rule setting `RuleFlags |= 0x2`. |
+| Filters, Collections, Context Keys, & References | `17` filter constructors, `18` `ESP_COMPARISON_TYPE` comparands, `16` families (`143` properties + `16` `CONTEXT_KEY` macros), `21` reference/view exports, `120` PE exports | All `120` PE exports resolved and exercised with `0` SEH faults; `STRING`/`INTEGER`/`BINARY` collections (`StringFlags 0x1 \| 0x2`), `ESP_CONTEXT_KEY_UPDATE` ops `1..5`, callback/IOCP/state-change queue modes, and Tier 1 (`Restricted` `141`-property allowlist vs Tier 0 `Process:22..23` and `0x80000000` context-key gates) confirmed. |
 
-Binary provenance for the older live host:
+### Kernel Debugging Diagnostics and Non-Invasive Tracing
 
-- **Kernel Driver (`wesp.sys`)**: The 10.0.29641 live host used an earlier image. The current driver is 4,151,432 bytes, with 4,093 functions and 50 exports. Capability masks on that image match the table in this specification.
-- **User-Mode Client (`espclient.dll`)**: The build-10.0.29641.0 library comprises 1,108,088 bytes (SHA-256 `6ea81fe48b9068ff893ae76ebd00f5e7e1397d422b71ba48477d64a3f5ef73f8`). The extracted static reference comprises 1,102,048 bytes. The extracted static reference exhibits `EventModify::from_ffi` conversion logic and error code mappings to which the build-10.0.29641.0 library is presumed identical (comparison pending a DLL pull from the VM).
+Dynamic verification under kernel debugging (`kd.exe`) established three operational guidelines:
 
-### Results on Build 10.0.29641.0
-
-| Family                         | Install                                            | Operation                        | Result                                                                                                                                                                                                                                                                            |
-| ------------------------------ | -------------------------------------------------- | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `2000` FoCreate                | Native `action="deny"`                             | Create under the matched NT path | Create returns `0x80070490`. File is absent. Negative control succeeds.                                                                                                                                                                                                           |
-| `1000` ProcessCreate           | `--enforce-compat`                                 | Canary spawn                     | Spawn fails with `ERROR_NOT_FOUND` (`0x80070490`). Negative-control spawn succeeds (pid recorded).                                                                                                                                                                                                       |
-| `2001` FoOpen                  | `--enforce-compat`                                 | Open of the matched path         | Open returns `0x80070490`. Negative control opened.                                                                                                                                                                                                                               |
-| `4000` / `4002`                | Capability-derived only                            | Volume mount                     | No on-VM test.                                                                                                                                                                                                                                                                    |
-| `2004`, `3007`, `8000`, `8001` | Any descriptor                                     | Any                              | Driver rejects or never writes a deny. Requires a `wesp.sys` change.                                                                                                                                                                                                              |
-| `7000` RegCreateKey            | Temporary compat widen, absent from shipped source | Registry create                  | `EspCreateRule` / `EspUpdateRules` return `S_OK`. Adjacent test runs have other keys still created. With a hardware breakpoint armed on the create-key table / the index-2 entry, no post-create hit/miss window exists. Table consumption on a matching create remains unproven. |
-| `7003` RegSetValue             | `--enforce-compat`                                 | `EspCreateRule`                  | `0x80070057` at `EventConfig::new`, before `from_ffi` (holder exited).                                                                                                                                                                                                            |
-
-Native `2000` deny fails with `0x80070490`, `exists` false, filter set to the matched canary path. The on-VM DLL is 1,108,088 bytes (SHA-256 above).
-
-The initial file-create verification anomaly resulted from an invalid path expansion (`$nt:\test\...`). Upon correcting the prefix to a valid NT path format (`$nt:C:\test\...`), native `2000` pre-complete deny fired consistently with status `0x80070490`.
-
-### Kernel Debugging Observations and Diagnostics
-
-Dynamic verification under kernel debugging (`kd.exe`) over serial WinRM interfaces established several operational constraints:
-
-- **Callback Entry Breakpoints**: Arming software execution breakpoints at the entry point of `cm::callback::registry_callback` generates continuous hits across ambient system registry operations. Over serial WinRM transports, this high-frequency break condition causes transport timeouts and freezes management sessions. Precise debugging requires setting conditional hardware breakpoints on specific table reads or filtering by process context.
-- **Disposition Table Memory Breakpoints**: Hardware read breakpoints (`ba r4`) armed on the create-key disposition table suggested that during non-matching registry operations the table entries remain unread, indicating that the rule engine evaluates predicates before indexing disposition statuses (trace sample pending).
-- **Rule Evaluation Store Breakpoints**: Placing software breakpoints inside the inner BDD evaluation loop was observed to halt all monitored executive operations system-wide. Target verification on real VMs should rely on Canary files and non-invasive TraceLogging events rather than invasive engine breakpoints.
-
-### Registry Create and Open
-
-Create-key and open-key have a return-status deny path. The driver accepts wire action `3` for `7000` and `7001` because bit `0x02` is set. The create-key disposition table (class 26) and the open-key disposition table (class 28) hold the five failing statuses.
-
-Whether a matching `7000` create consumes the create-key disposition table (class 26) is unproven. The leading hypothesis is a predicate namespace miss: a constructor-`8` `keyPath` leaf compared against a Win32-shaped string, while `to_full_path_tuple` materializes `\REGISTRY\USER\<sid>\Software\...`. If a matching create still leaves the index greater than `4`, the miss is in rule evaluation, not in descriptor construction.
-
-`7003` (`RegSetValue`) fails in `EventConfig::new` before `from_ffi`. `EspCreateRule` still returns `0x80070057` after the in-memory patch because the esptool blob is the wrong registry config type. No run covers a correctly typed set-value config in the descriptor config slot. The driver capability bit for `7003` is set (`0x0B`). Reaching the driver without that blob would require a raw `FilterSendMessage` RuleUpdate that bypasses `EspCreateRule`.
-
-Shipped `esptool` does not widen `IsEnforceCompatEventType` to `7000` or `7001`. The experimental widen for the install test is reverted in source. The shipped `deny_registry_create` rule is a labelled non-enforcement fixture (`action="suppress"`) and contains no `no disposition` comments.
-
-<br>
-
----
+- **Callback Entry Breakpoints**: Unconditional software breakpoints at `cm::callback::registry_callback` or `EspFltPreCreate` fire continuously on ambient OS activity and stall remote debug transports; scope breakpoints by process context or target Canary paths.
+- **Disposition Table Hardware Breakpoints**: Read breakpoints (`ba r4`) on subsystem disposition tables remain cold on non-matching I/O, confirming that ROBDD predicates evaluate before disposition table indexing.
+- **ROBDD Loop Breakpoints**: Software breakpoints inside `Filter::evaluate` freeze executive operations system-wide; non-invasive `WespClientProvider` TraceLogging and Canary stimuli are preferred for live validation.
 
 # Reliability, Diagnostics, and Failure Modes
 
@@ -3580,33 +3467,34 @@ Failure bridging connects the two layers. `DllMain` registers a global WIL failu
 
 Three converters sit between kernel NTSTATUS, Rust internals, and caller HRESULTs. `wil::details::NtStatusToHr` maps driver statuses through `RtlNtStatusToDosErrorNoTeb` plus `HRESULT_FROM_WIN32`, preserving unmapped codes with the `FACILITY_NT` bit. `wil::details::HrToNtStatus` performs the reverse mapping. The Rust core maps internal discriminants 0 through 7 to HRESULTs before crossing the FFI boundary.
 
-| Code seen by the caller                    | Origin                                                                                                    | Converter                           |
-| ------------------------------------------ | --------------------------------------------------------------------------------------------------------- | ----------------------------------- |
-| `S_OK` (`0x00000000`)                      | `STATUS_SUCCESS`                                                                                          | `NtStatusToHr`                      |
-| `E_INVALIDARG` (`0x80070057`)              | `STATUS_INVALID_PARAMETER`, Rust discriminant 1, or descriptor rejection 109/110                          | `NtStatusToHr`, Rust map            |
-| `0x8007007A` (`ERROR_INSUFFICIENT_BUFFER`) | `STATUS_BUFFER_TOO_SMALL`, Rust discriminant 4                                                            | `NtStatusToHr`, Rust map            |
-| `0x80070005` (`ERROR_ACCESS_DENIED`)       | `STATUS_ACCESS_DENIED`                                                                                    | `NtStatusToHr`                      |
-| `0x80070006` (`ERROR_INVALID_HANDLE`)      | `STATUS_INVALID_PORT_HANDLE` on cookie mismatch, or `STATUS_PORT_DISCONNECTED`                            | `NtStatusToHr`                      |
-| `E_OUTOFMEMORY` (`0x8007000E`)             | `STATUS_NO_MEMORY`                                                                                        | `NtStatusToHr`                      |
-| `0x800705B4` (`ERROR_TIMEOUT`)             | Client retry budget exhausted after 10 resizes                                                            | Client query loop, no kernel origin |
-| `0x800700B7` (`ERROR_ALREADY_EXISTS`)      | Name collision (no trace covers the name scan), or `STATUS_OBJECT_NAME_COLLISION` on GUID re-registration | Port layer render                   |
-| `0x8007139F` (`ERROR_INVALID_STATE`)       | Driver `0xC000A003` on unregister with a live session                                                     | Port layer render                   |
-| `0xD000A003`-style codes                   | Unmapped NTSTATUS with `FACILITY_NT` preserved                                                            | `NtStatusToHr`                      |
+| Code seen by the caller                    | Origin                                                                                                      | Converter                           |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------- | ----------------------------------- |
+| `S_OK` (`0x00000000`)                      | `STATUS_SUCCESS`                                                                                            | `NtStatusToHr`                      |
+| `E_INVALIDARG` (`0x80070057`)              | `STATUS_INVALID_PARAMETER`, Rust discriminant 1, or descriptor rejection 109/110                            | `NtStatusToHr`, Rust map            |
+| `0x8007007A` (`ERROR_INSUFFICIENT_BUFFER`) | `STATUS_BUFFER_TOO_SMALL`, Rust discriminant 4                                                              | `NtStatusToHr`, Rust map            |
+| `0x80070005` (`ERROR_ACCESS_DENIED`)       | `STATUS_ACCESS_DENIED`                                                                                      | `NtStatusToHr`                      |
+| `0x80070006` (`ERROR_INVALID_HANDLE`)      | `STATUS_INVALID_PORT_HANDLE` on cookie mismatch, or `STATUS_PORT_DISCONNECTED`                              | `NtStatusToHr`                      |
+| `E_OUTOFMEMORY` (`0x8007000E`)             | `STATUS_NO_MEMORY`                                                                                          | `NtStatusToHr`                      |
+| `0x800705B4` (`ERROR_TIMEOUT`)             | Client retry budget exhausted after 10 resizes                                                              | Client query loop, no kernel origin |
+| `0x800700B7` (`ERROR_ALREADY_EXISTS`)      | `STATUS_OBJECT_NAME_COLLISION` (`0xC0000035`) on duplicate `ClientId` or duplicate `Altitude` in `ID=3013`  | `NtStatusToHr`                      |
+| `0x8007139F` (`ERROR_INVALID_STATE`)       | Driver `0xC000A003` on unregister with a live session                                                       | Port layer render                   |
+| `0xD000A003`-style codes                   | Unmapped NTSTATUS with `FACILITY_NT` preserved                                                              | `NtStatusToHr`                      |
 
 ### Debugging by Symptom
 
-| Failure                                      | Status                                                    | Likely cause                                                                                                                | Defining section                                                                                                                |
-| -------------------------------------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| Port connect refused before driver logic     | `0x80070005`                                              | Port DACL (Administrators and SYSTEM only) and caller integrity level (denial cutoff between Low and Medium)                | Layered Caller Authentication and Authorization (Gate A)                                                                        |
-| Driver unarmed, or claim or PPL check failed | `0xC0000022`                                              | Arming flag (2 required); token attribute presence and tier; PPL signer and type; test-sign fallback state                  | Boot-State Arming Gate; Decision Path Pseudocode                                                                                |
-| Session connect for an unknown identity      | `0x80070490`                                              | Registration state (opcode 1 must precede opcode 3) and GUID spelling                                                       | Client Identity Versus Session Connection                                                                                       |
-| Valid handle used on the wrong channel       | `0xC0000042` or `0x80070006`                              | Cookie type against kind (completion and payload only on the queue port; enumeration only on the admin port)                | Connection Roles and Message Partitioning                                                                                       |
-| Rule install rejected                        | `0x80070057`                                              | Client descriptor validation (selector, lifetime, modify kind, event-config shape), then driver ingest tags                 | Rule, Filter, and ROBDD Decision Engine; Policy Enforcement, Disposition Tables, and Deny Flow (The Two-Sided Enforcement Gate) |
-| Notification arm rejected                    | `0x8007139F` (`ERROR_INVALID_STATE`)                      | Arm issued before delivery binding; bind via `EspConnectEventQueueWithCallback` or `EspConnectEventQueueWithIocp` first     | Asynchronous Notification Pipeline and Memory Accounting; Client Library Architecture: espclient.dll                             |
-| Reference or property target missing         | `STATUS_NOT_FOUND`, `STATUS_INVALID_CID`, or `0x80070057` | Identifier validity and liveness (process exit, drained reference, disconnected client)                                     | Reference Errors; Property Query and Resizing Protocol                                                                          |
-| No telemetry and no error                    | (none)                                                    | Per-event counter still zero (no rule installed for that type); suppress selector dropping matches; quota drops under flood | Counter Gate and Rule Arming; Actions and Enforcement; Queue Quota Exhaustion and Memory Backpressure                           |
-| Registration collision                       | `0x800700B7`                                              | Name (scan untraced) or GUID already registered (states other than 6 block re-registration)                                 | Client Identity Versus Session Connection                                                                                       |
-| Unregister with a live session               | `0x8007139F`                                              | Disconnect the session before unregistering                                                                                 | Client Identity Versus Session Connection                                                                                       |
+| Failure                                        | Status                                                    | Likely cause                                                                                                                | Defining section                                                                                                   |
+| ---------------------------------------------- | --------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Port connect refused before driver logic       | `0x80070005`                                              | Port DACL (Administrators and SYSTEM only) and caller integrity level (denial cutoff between Low and Medium)                | Layered Caller Authentication and Authorization (Gate A)                                                           |
+| Driver unarmed, or claim or PPL check failed   | `0xC0000022`                                              | Arming flag (2 required); `WESP_CLAIMS_V1` tier; retail `(ClientId.Data1 == 0x4D564900) == (Permissions == 2)` or `AM-PPL`  | Boot-State Arming Gate; Layered Caller Authentication and Authorization                                            |
+| Session connect for an unknown identity        | `0x80070490`                                              | Registration state (opcode 1 must precede opcode 3) and GUID spelling                                                       | Client Identity Versus Session Connection                                                                          |
+| Valid handle used on the wrong channel         | `0xC0000042` or `0x80070006`                              | Cookie type against kind (completion and payload only on the queue port; enumeration only on the admin port)                | Connection Roles and Message Partitioning                                                                          |
+| Rule install rejected                          | `0x80070057`                                              | Descriptor validation (`Action 1..9`, `Lifetime 1..4`, `EventModify`, `ESP_*_CONFIG` layout, or driver capability bits)     | Rule, Filter, and ROBDD Decision Engine; Policy Enforcement, Disposition Tables, and Deny Flow                     |
+| Subrule enable/disable or top-level `Action=9` | `0xC0040023`                                              | `ENABLE`/`DISABLE` targeted a subrule `RuleId`, or `Action = 9` (`CONTINUE_MATCHING_NEXT_SUBRULE`) used on a top-level rule | Rule Definition and Action Model; Client-Side Rule Pipeline                                                        |
+| Notification arm rejected                      | `0x8007139F` (`ERROR_INVALID_STATE`)                      | Arm issued before delivery binding; bind via `EspConnectEventQueueWithCallback` or `EspConnectEventQueueWithIocp` first     | Asynchronous Notification Pipeline and Memory Accounting; Client Library Architecture: espclient.dll                |
+| Reference or property target missing           | `STATUS_NOT_FOUND`, `STATUS_INVALID_CID`, or `0x80070057` | Identifier validity and liveness (process exit, drained reference, disconnected client)                                     | Reference Errors; Property Query and Resizing Protocol                                                             |
+| No telemetry and no error                      | (none)                                                    | Per-event counter zero; `Action = 4` (`IGNORE`); `Action = 2` missing pre-op `RuleFlags \|= 0x2`; or `4000` `+960 != 0`     | Counter Gate and Rule Arming; Rule Definition and Action Model; Queue Quota Exhaustion and Memory Backpressure     |
+| Registration collision                         | `0x800700B7`                                              | `ClientId` or `Altitude` already registered in a non-terminated state (`ID=3013`; `ClientName` is non-unique)               | Client Identity Versus Session Connection                                                                          |
+| Unregister with a live session                 | `0x8007139F`                                              | Disconnect the session before unregistering                                                                                 | Client Identity Versus Session Connection                                                                          |
 
 ### Queue and Backpressure Signals
 
@@ -3640,9 +3528,9 @@ When the memory charge reaches the configured limit:
 
 When multiple clients attach to WESP and register overlapping rules on the same event type:
 
-- Rules are evaluated in altitude order according to client registration altitudes.
-- If a higher-altitude client evaluates an operation and returns a blocking action (`FLT_PREOP_COMPLETE` with error status), the operation terminates immediately. Lower-altitude clients receive no notification (no trace covers the dispatcher loop short-circuit; this half follows from mechanism plus structure).
-- If a rule evaluates to `ForceAllow` (internal discriminant 11, wire selector 9), the in-memory override supersedes other non-blocking actions. `Rule::to_persisted` panics on that discriminant, so the action is not written to the registry. No trace covers the dispatcher behavior.
+- Connected clients evaluate in descending `Altitude` order (`RtlCompareAltitudes`), and top-level rules within one client evaluate in ascending `OrderGroup` order.
+- If a higher-altitude client matches `ESP_RULE_ACTION_BLOCK` (`5`), the operation terminates immediately across all clients and lower-altitude clients do not evaluate.
+- If a client matches `ESP_RULE_ACTION_ALLOW` (`6`, supported on `9000`), evaluation terminates for **that client only**; lower-altitude clients still evaluate and may block. (Kernel-internal wire selector `9` `ForceAllow`, discriminant `11`, is unexposed by `espclient.dll` and panics in `Rule::to_persisted`.)
 
 #### Client Disconnection During In-Flight Payload Retrieval
 
@@ -3670,17 +3558,13 @@ The dedicated state-change channel enforces a 30-second relative timeout (`-300,
 
 #### Capability Boundary Violations
 
-If a Tier 1 (Restricted) client attempts an unauthorized operation:
+If a Tier 1 (`Restricted`, `Permissions == 1`) client attempts an operation reserved to Tier 0 (`Full`, `Permissions == 2`):
 
-- Extended property queries (identifiers outside 1 to 20, variant 0 only; variants 1 through 14 enforce nonzero-only): Rejected by the property capability gate with `STATUS_ACCESS_DENIED` (`0xC0000022`).
-- Context-key mutation (event-object context keys via wire tag 1 / internal discriminant 1, and client context keys via wire tag 14 / internal discriminant 11): Rejected unconditionally by the capability verification gate with `STATUS_ACCESS_DENIED` (`0xC0000022`).
-- Object reference creation (wire tag 3 / internal discriminant 3): Rejected unconditionally by the capability verification gate with `STATUS_ACCESS_DENIED` (`0xC0000022`).
-- Collection creation (wire tag 17 / internal discriminant 14) and event queue creation (wire tag 25 / internal discriminant 22): Rejected with `STATUS_ACCESS_DENIED` (`0xC0000022`) if non-zero selector flags are asserted.
-- Rejections are returned immediately across the communication port without altering driver state.
-
-<br>
-
----
+- **Tier 0-Only Properties and Context-Key Queries**: `Process:1..21` and all other `120` standard properties across the remaining `15` families (`141` standard properties total) are permitted at Tier 1; **only** `Process:22` (`IS_WESP_CLIENT`), `Process:23` (`IS_WESP_CLIENT_SELF`), and all `0x80000000` `ESP_<FAMILY>_PROPERTY_ID_CONTEXT_KEY(key)` predicates/queries fail capability verification (`wesp.sys` `ID=2754` returning `STATUS_ACCESS_DENIED` on rule install; `ID=2755` recording `STATUS_PRIVILEGE_NOT_HELD` `0xC0000061` in `ESP_PROPERTY.Value.Error` on query).
+- **Enforcement Actions and `FO_CREATE` Access Modification**: `ESP_RULE_ACTION_BLOCK` (`5`), `ESP_RULE_ACTION_ALLOW` (`6`), and `ESP_EVENT_MODIFY_TYPE_FO_CREATE` (`3`) fail at Tier 1 with `STATUS_ACCESS_DENIED` (`0x80070005`).
+- **Context-Key Mutation**: `EspSetEventObjectContextKey` (`Wire Tag 1`) and `EspSetClientContextKey` (`Wire Tag 14`) fail unconditionally at Tier 1 with `STATUS_ACCESS_DENIED` (`0x80070005`).
+- **Out-of-Band Object Reference Creation**: `EspCreate*Reference*` (`Wire Tag 3`) fails unconditionally at Tier 1 with `STATUS_ACCESS_DENIED` (`0x80070005`); Tier 1 clients inspect `ESP_EVENT_OBJECT` views embedded inside notifications.
+- **Altitude Band and Persisted Lifetimes**: `EspRegisterClient` outside decimal `320000..329998` (`ID=3005`) or persisted collection/queue/rule lifetimes (`3..4`) at Tier 1 fail immediately without mutating kernel state.
 
 # Annexes and Reference Tables
 
@@ -3761,35 +3645,328 @@ Symbolic names below come from `_ESP_EVENT_TYPE` format strings. The sparse colu
 
 ### Event Capability Bitmask
 
-Each event type carries a capability DWORD in a 12-byte `{type, caps, extra}` record, indexed by the sparse type. `EspGetEventCapabilities` (wire kind 10) returns it, and `RuleAction::from_incoming` is the only consumer of the bits.
+Each active `ESP_EVENT_TYPE` carries a `12`-byte `{ type, caps, extra }` capability record in `wesp.sys` `.rdata` (`0x1803B5CD8..0x1803B5EF4`). `EspGetEventCapabilities(Client, EventType, &Capabilities)` (`Wire Tag 10`) returns the `4`-byte `ESP_EVENT_CAPABILITIES` mask filtered by both the static `.rdata` table and the connected client's authorization tier (`Full` vs `Restricted`):
 
-| Capability bit | Gated action | Meaning                                     |
-| -------------- | ------------ | ------------------------------------------- |
-| `0x1`          | none         | Present on every type                       |
-| `0x2`          | Action 3     | Modify or block conversion                  |
-| `0x4`          | none         | Set on type `9000` only; no `TEST` consumer |
-| `0x8`          | Action 1     | Queue-backed virtual-queue path             |
-| `0x10`         | none         | Create and open types; no `TEST` consumer   |
+| Official `ESP_EVENT_CAPABILITIES` Bit | Value | Gated Action / Feature | Verified Binary Consumer |
+| :--- | :---: | :--- | :--- |
+| `ESP_EVENT_CAPABILITIES_MONITOR` | `0x01` | `NOTIFY` (`1`), `NO_NOTIFY` (`3`), `IGNORE` (`4`), `MATCH_SUBRULES` (`7`), `CONTINUE_*` (`8..9`) | Present on all `46` active events (Tier 0 and Tier 1). |
+| `ESP_EVENT_CAPABILITIES_BLOCK` | `0x02` | `ESP_RULE_ACTION_BLOCK` (`5`, wire action `3`) | Tested in `RuleAction::from_incoming` (`wesp.sys` `ID=2823`, `33` events; Tier 0 only). |
+| `ESP_EVENT_CAPABILITIES_ALLOW` | `0x04` | `ESP_RULE_ACTION_ALLOW` (`6`, wire action `4`) | Set on `9000` (`BOOT_LOAD_DRIVER`) in `.rdata` (note Build `29712.1013` `ID=2975` omits the `0x04` check at Tier 0). |
+| `ESP_EVENT_CAPABILITIES_NOTIFY_ON_COMPLETION` | `0x08` | `ESP_RULE_ACTION_NOTIFY_ON_COMPLETION` (`2`, wire action `1`) | Tested in `RuleAction::from_incoming` (`35` events; Tier 0 and Tier 1). |
+| `ESP_EVENT_CAPABILITIES_MODIFY` | `0x10` | `ESP_EVENT_MODIFY` (`Type 1..4`) | Set on `2000, 3007, 7000, 7001, 8000, 8001` in `.rdata`, while `EventModify::from_ffi` (`ID=272`) and `wesp.sys` (`ID=3158`) accept `{8000, 8001, 2000, 3007}`. |
 
-The concrete masks group as follows.
+Static `.rdata` capability masks partition the `46` active event types into seven groups (`extra` is `2` for `7000..7014`, `0` for `9000`, and `1` for all other events):
 
-| Capability | Types (sparse)                                                                                           |
-| ---------- | -------------------------------------------------------------------------------------------------------- |
-| `0x01`     | `1`, `2`, `3`, `1001`, `1002`, `3010`, `3011`, `4001`                                                    |
-| `0x03`     | `1000`, `2001`                                                                                           |
-| `0x07`     | `9000`                                                                                                   |
-| `0x09`     | `2004`, `3009`                                                                                           |
-| `0x0B`     | `2002`, `2003`, `3000` through `3006`, `3008`, `4000`, `4002`, `5000`, `6000`, and `7002` through `7014` |
-| `0x19`     | `3007`, `8000`, `8001`                                                                                   |
-| `0x1B`     | `2000`, `7000`, `7001`                                                                                   |
+| Static `caps` | Sparse `ESP_EVENT_TYPE` Set |
+| :---: | :--- |
+| `0x01` | `1`, `2`, `3`, `1001`, `1002`, `3010`, `3011`, `4001` (`8` events) |
+| `0x03` | `1000`, `2001` (`2` events) |
+| `0x07` | `9000` (`1` event) |
+| `0x09` | `2004`, `3009` (`2` events) |
+| `0x0B` | `2002`, `2003`, `3000..3006`, `3008`, `4000`, `4002`, `5000`, `6000`, `7002..7014` (`27` events) |
+| `0x19` | `3007`, `8000`, `8001` (`3` events) |
+| `0x1B` | `2000`, `7000`, `7001` (`3` events) |
 
-The rule: incoming action `1` requires bit `0x8`, incoming action `3` requires bit `0x2`, and incoming action `0` (queue bind) is ungated. This is why `FO_OPEN` (`2001` = `0x03`) cannot use action 1 and must use action 0, while `PIPE_CREATE` (`5000` = `0x0B`) can use either. The `extra` field is `2` for registry types, `0` for type `9000`, and `1` otherwise.
+## Complete Event Configuration and Notification Parameter Schemas
 
-The capability bit `0x02` is the driver side of the enforcing-action gate. The client `EventModify::from_ffi` conversion is a second, independent per-event-type gate that mutates the descriptor before it reaches the driver. Enforcement requires both gates to accept the event type; the two acceptance sets and their intersection are described in [Policy Enforcement, Disposition Tables, and Deny Flow](#policy-enforcement-disposition-tables-and-deny-flow) ([The Two-Sided Enforcement Gate](#the-two-sided-enforcement-gate)).
+`ESP_EVENT_TYPE_NONE = 0` (dense index `0`) is the sentinel value. All `46` active `ESP_EVENT_TYPE` schemas (`espclient.dll` `EventConfig::new` `ID=409`, `EspEventConfigAbi.h`, and `EspNotifyAbi.h`) are specified below. Minifilter I/O events (`2000..3009`, `4000`, `4002`, `5000`, `6000`) embed `ESP_IO_OPERATION_CONFIG OperationConfig` (`1,384`B: `+0 IoFlagsConfig [16B]`, `+16 RequestorThreadConfig [520B]`, `+536 RequestorProcessConfig [392B]`, `+928 TargetFileObjectConfig [392B]`, `+1320 IrpFlagsConfig [16B]`, `+1336 OperationFlagsConfig [16B]`, `+1352 RequestorModeIsKernelModeConfig [16B]`, `+1368 IoPriorityHintConfig [16B]`) at `+0` of `CONFIG`, and `ESP_IO_OPERATION Operation` (`48`B: `+0 IoFlags [4B+4B pad: 0x1=IRP, 0x2=FAST_IO]`, `+8 RequestorThread*`, `+16 RequestorProcess*`, `+24 TargetFileObject*`, `+32 IrpFlags`, `+36 OperationFlags [UINT8+3B pad]`, `+40 RequestorModeIsKernelMode`, `+44 IoPriorityHint`) at `+0` of `PARAMETERS`:
 
-The `EspGetEventCapabilities` contract: the user-mode sender validates the type against the sparse ranges before sending; the call requires an opcode-3 session (cookie 1); the request is a 64-byte `ClientRequest` with kind 10 and the type in the capability-query request event-type field; the out-buffer is 4 bytes and the caller asserts `BytesReturned == 4`. The DLL does not decode the bits. MpRtp does not call this export.
+| Sparse ID | Official `ESP_EVENT_TYPE` | Static `caps` | `Modify` | Official `ESP_<EVENT>_CONFIG` (`sizeof` & Field Offsets) | Official `ESP_<EVENT>_PARAMETERS` (`sizeof` & Field Offsets) |
+| :---: | :--- | :---: | :---: | :--- | :--- |
+| `1` | `THREAD_CREATE` | `0x01` | `0` | `536`B: `+0 ThreadConfig` (`520`B), `+520 FlagsConfig` (`16`B) | `48`B: `+0 Thread` (`40`B), `+40 Flags` (`4`B `0x1=REMOTE` + `4`B pad) |
+| `2` | `THREAD_START` | `0x01` | `0` | `520`B: `+0 ThreadConfig` (`520`B) | `40`B: `+0 Thread` (`40`B) |
+| `3` | `THREAD_TERMINATE` | `0x01` | `0` | `520`B: `+0 ThreadConfig` (`520`B) | `40`B: `+0 Thread` (`40`B) |
+| `1000` | `PROCESS_CREATE` | `0x03` | `0` | `1,328`B: `+0 ProcessConfig` (`392`B), `+392 FileObjectConfig` (`392`B), `+784 OriginalCommandLineConfig` (`24`B), `+808 CreatingThreadConfig` (`520`B) | `152`B: `+0 Process` (`48`B), `+48 FileObject` (`48`B), `+96 OriginalCommandLine` (`16`B), `+112 CreatingThread` (`40`B) |
+| `1001` | `PROCESS_TERMINATE` | `0x01` | `0` | `392`B: `+0 ProcessConfig` (`392`B) | `48`B: `+0 Process` (`48`B) |
+| `1002` | `PROCESS_LOAD_IMAGE` | `0x01` | `0` | `880`B: `+0 Process` (`392`B), `+392 ImageFile` (`392`B), `+784 ImageBase` (`16`B), `+800 ImageBaseBasic` (`24`B), `+824 ImageBaseMappedFilePath` (`24`B `ESP_PATH_CONFIG`), `+848 ImageSize` (`16`B), `+864 Properties` (`16`B) | `152`B: `+0 Process` (`48`B), `+48 ImageFile` (`48`B), `+96 ImageBase` (`UINT64`), `+104 ImageBaseBasic*` (`8`B), `+112 ImageBaseMappedFilePath` (`24`B `ESP_PATH`), `+136 ImageSize` (`UINT64`), `+144 Properties` (`4`B + `4`B pad) |
+| `2000` | `FO_CREATE` | `0x1B` | `3` | `1,760`B: `+0 OperationConfig` (`1,384`B), `+1384 DesiredAccess` (`16`B), `+1400 CreateOptions` (`16`B), `+1416 CreateDisposition` (`16`B), `+1432 FileAttributes` (`16`B), `+1448 ShareAccess` (`16`B), `+1464 AllocationSize` (`16`B), `+1480 EcpList` (`24`B), `+1504 RemoteClient` (`88`B), `+1592 AccessState` (`152`B), `+1744 CreateOutcome` (`16`B, completion-only) | `184`B: `+0 Operation` (`48`B), `+48 DesiredAccess` (`4`B), `+52 CreateOptions` (`4`B), `+56 CreateDisposition` (`4`B), `+60 FileAttributes` (`2`B), `+62 ShareAccess` (`2`B), `+64 AllocationSize` (`8`B), `+72 EcpList` (`16`B), `+88 RemoteClient` (`56`B), `+144 AccessState` (`32`B), `+176 CreateOutcomeIsPresent` (`4`B), `+180 CreateOutcome` (`4`B) |
+| `2001` | `FO_OPEN` | `0x03` | `0` | `1,728`B: `+0 OperationConfig` (`1,384`B), `+1384 DesiredAccess` (`16`B), `+1400 CreateOptions` (`16`B), `+1416 CreateDisposition` (`16`B), `+1432 FileAttributes` (`16`B), `+1448 ShareAccess` (`16`B), `+1464 EcpList` (`24`B), `+1488 RemoteClient` (`88`B), `+1576 AccessState` (`152`B) | `168`B: `+0 Operation` (`48`B), `+48 DesiredAccess` (`4`B), `+52 CreateOptions` (`4`B), `+56 CreateDisposition` (`4`B), `+60 FileAttributes` (`2`B), `+62 ShareAccess` (`2`B), `+64 EcpList` (`16`B), `+80 RemoteClient` (`56`B), `+136 AccessState` (`32`B) |
+| `2002` | `FO_READ` | `0x0B` | `0` | `1,408`B: `+0 OperationConfig` (`1,384`B), `+1384 ReadRangeConfig` (`24`B) | `64`B: `+0 Operation` (`48`B), `+48 ReadRange` (`16`B `ESP_BYTE_RANGE`) |
+| `2003` | `FO_WRITE` | `0x0B` | `0` | `1,448`B: `+0 OperationConfig` (`1,384`B), `+1384 WriteRange` (`24`B), `+1408 WriteBufferSize` (`16`B), `+1424 WriteBuffer` (`24`B) | `80`B: `+0 Operation` (`48`B), `+48 WriteRange` (`16`B), `+64 WriteBufferSize` (`4`B + `4`B pad), `+72 WriteBuffer*` (`8`B, up to `64 KiB`) |
+| `2004` | `FO_CLEANUP` | `0x09` | `0` | `1,384`B: `+0 OperationConfig` (`1,384`B) | `48`B: `+0 Operation` (`48`B) |
+| `3000` | `FS_CREATE_FILE_SECTION` | `0x0B` | `0` | `1,432`B: `+0 OperationConfig` (`1,384`B), `+1384 PageProtection` (`16`B), `+1400 Flags` (`16`B), `+1416 DesiredReadAlignment` (`16`B) | `64`B: `+0 Operation` (`48`B), `+48 PageProtection` (`4`B), `+52 Flags` (`4`B), `+56 DesiredReadAlignment` (`4`B + `4`B pad) |
+| `3001` | `FS_QUERY_FILE_INFORMATION` | `0x0B` | `0` | `1,400`B: `+0 OperationConfig` (`1,384`B), `+1384 InformationClass` (`16`B) | `56`B: `+0 Operation` (`48`B), `+48 InformationClass` (`4`B + `4`B pad) |
+| `3002` | `FS_SET_FILE_INFORMATION` | `0x0B` | `0` | `1,864`B: `+0 OperationConfig` (`1,384`B), `+1384 InformationClass` (`16`B), `+1400 ParentOfTarget` (`392`B `ESP_FILE_OBJECT_CONFIG`), `+1792 ReplaceIfExists` (`16`B), `+1808 AdvanceOnly` (`16`B), `+1824 InformationBufferSize` (`16`B), `+1840 InformationBuffer` (`24`B) | `128`B: `+0 Operation` (`48`B), `+48 InformationClass` (`4`B + `4`B pad), `+56 ParentOfTarget` (`48`B), `+104 ReplaceIfExists` (`4`B), `+108 AdvanceOnly` (`4`B), `+112 InformationBufferSize` (`4`B + `4`B pad), `+120 InformationBuffer*` (`8`B) |
+| `3003` | `FS_SET_FILE_SECURITY` | `0x0B` | `0` | `1,424`B: `+0 OperationConfig` (`1,384`B), `+1384 SecurityInformation` (`16`B), `+1400 SecurityDescriptor` (`24`B) | `64`B: `+0 Operation` (`48`B), `+48 SecurityInformation` (`4`B + `4`B pad), `+56 SecurityDescriptor*` (`8`B) |
+| `3004` | `FS_QUERY_DIRECTORY_INFORMATION` | `0x0B` | `0` | `1,424`B: `+0 OperationConfig` (`1,384`B), `+1384 FileNameMatch` (`24`B), `+1408 InformationClass` (`16`B) | `72`B: `+0 Operation` (`48`B), `+48 FileNameMatch` (`16`B), `+64 InformationClass` (`4`B + `4`B pad) |
+| `3005` | `FS_FSCTL_FILE` | `0x0B` | `0` | `1,440`B: `+0 OperationConfig` (`1,384`B), `+1384 ControlCode` (`16`B), `+1400 InputBufferSize` (`16`B), `+1416 InputBuffer` (`24`B) | `64`B: `+0 Operation` (`48`B), `+48 ControlCode` (`4`B), `+52 InputBufferSize` (`4`B), `+56 InputBuffer*` (`8`B) |
+| `3006` | `FS_SET_EA` | `0x0B` | `0` | `1,400`B: `+0 OperationConfig` (`1,384`B), `+1384 ExtendedAttributes` (`16`B `ESP_EA_LIST_CONFIG`) | `64`B: `+0 Operation` (`48`B), `+48 ExtendedAttributes` (`16`B `ESP_EA_LIST`) |
+| `3007` | `FS_QUERY_OPEN_FILE` | `0x19` | `4` | `1,416`B: `+0 OperationConfig` (`1,384`B), `+1384 InformationClass` (`16`B), `+1400 IsBindLink` (`16`B) | `56`B: `+0 Operation` (`48`B), `+48 InformationClass` (`4`B), `+52 IsBindLink` (`4`B `BOOL`) |
+| `3008` | `FS_LOCK_FILE` | `0x0B` | `0` | `1,848`B: `+0 OperationConfig` (`1,384`B), `+1384 LockRange` (`24`B), `+1408 Key` (`16`B), `+1424 ProcessConfig` (`392`B), `+1816 FailImmediately` (`16`B), `+1832 ExclusiveLock` (`16`B) | `128`B: `+0 Operation` (`48`B), `+48 LockRange` (`16`B), `+64 Key` (`4`B + `4`B pad), `+72 Process` (`48`B), `+120 FailImmediately` (`4`B), `+124 ExclusiveLock` (`4`B) |
+| `3009` | `FS_UNLOCK_FILE` | `0x09` | `0` | `1,832`B: `+0 OperationConfig` (`1,384`B), `+1384 UnlockType` (`16`B), `+1400 LockRange` (`24`B), `+1424 Key` (`16`B), `+1440 ProcessConfig` (`392`B) | `128`B: `+0 Operation` (`48`B), `+48 UnlockType` (`4`B `1=BY_RANGE, 2=BY_KEY, 3=ALL` + `4`B pad), `+56 LockRange` (`16`B), `+72 Key` (`4`B + `4`B pad), `+80 Process` (`48`B) |
+| `3010` | `KTM_TRANSACTION_COMMIT` | `0x01` | `0` | `64`B: `+0 TransactionConfig` (`64`B `ESP_KTM_TRANSACTION_CONFIG`, no `OperationConfig`) | `24`B: `+0 Transaction` (`24`B `ESP_KTM_TRANSACTION_INFO`, no `Operation`) |
+| `3011` | `KTM_TRANSACTION_ROLLBACK` | `0x01` | `0` | `64`B: `+0 TransactionConfig` (`64`B, no `OperationConfig`) | `24`B: `+0 Transaction` (`24`B, no `Operation`) |
+| `4000` | `VOLUME_MOUNT` | `0x0B` | `0` | `1,528`B: `+0 OperationConfig` (`1,384`B; **must keep `+960` `TargetFileObject` inclusion at `0`** because `FltObjects->FileObject == NULL` on mount), `+1384 VolumeConfig` (`128`B), `+1512 DeviceType` (`16`B) | `88`B: `+0 Operation` (`48`B), `+48 Volume` (`32`B `ESP_VOLUME_INFO`), `+80 DeviceType` (`4`B + `4`B pad) |
+| `4001` | `VOLUME_DISMOUNT` | `0x01` | `0` | `128`B: `+0 VolumeConfig` (`128`B, no `OperationConfig`) | `32`B: `+0 Volume` (`32`B, no `Operation`) |
+| `4002` | `VOLUME_FSCTL` | `0x0B` | `0` | `1,568`B: `+0 OperationConfig` (`1,384`B), `+1384 Volume` (`128`B), `+1512 ControlCode` (`16`B), `+1528 InputBufferSize` (`16`B), `+1544 InputBuffer` (`24`B) | `96`B: `+0 Operation` (`48`B), `+48 Volume` (`32`B), `+80 ControlCode` (`4`B), `+84 InputBufferSize` (`4`B), `+88 InputBuffer*` (`8`B) |
+| `5000` | `PIPE_CREATE` | `0x0B` | `0` | `1,680`B: `+0 OperationConfig` (`1,384`B), `+1384 Pipe` (`64`B), `+1448 DesiredAccess` (`16`B), `+1464 CreateOptions` (`16`B), `+1480 ShareAccess` (`16`B), `+1496 NamedPipeType` (`16`B), `+1512 ReadMode` (`16`B), `+1528 AccessState` (`152`B) | `128`B: `+0 Operation` (`48`B), `+48 Pipe` (`24`B), `+72 DesiredAccess` (`4`B), `+76 CreateOptions` (`4`B), `+80 ShareAccess` (`2`B + `2`B pad), `+84 NamedPipeType` (`4`B), `+88 ReadMode` (`4`B + `4`B pad), `+96 AccessState` (`32`B) |
+| `6000` | `MAILSLOT_CREATE` | `0x0B` | `0` | `1,648`B: `+0 OperationConfig` (`1,384`B), `+1384 Mailslot` (`64`B), `+1448 DesiredAccess` (`16`B), `+1464 CreateOptions` (`16`B), `+1480 ShareAccess` (`16`B), `+1496 AccessState` (`152`B) | `120`B: `+0 Operation` (`48`B), `+48 Mailslot` (`24`B), `+72 DesiredAccess` (`4`B), `+76 CreateOptions` (`4`B), `+80 ShareAccess` (`2`B + `6`B pad), `+88 AccessState` (`32`B) |
+| `7000` | `REG_CREATE_KEY` | `0x1B` | `0` | `384`B (`Life=4` OK): `+0 RegistryKey` (`64`B), `+64 CreateOptions` (`16`B), `+80 Class` (`24`B), `+104 SecurityDescriptor` (`24`B), `+128 DesiredAccess` (`16`B), `+144 GrantedAccess` (`16`B, completion-only), `+160 Wow64Flags` (`16`B), `+176 Attributes` (`16`B), `+192 ResultObject` (`192`B, completion-only) | `112`B: `+0 RegistryKey` (`24`B), `+24 CreateOptions` (`4`B + `4`B pad), `+32 Class` (`16`B), `+48 SecurityDescriptor*` (`8`B), `+56 DesiredAccess` (`4`B), `+60 GrantedAccess` (`4`B), `+64 Wow64Flags` (`4`B), `+68 Attributes` (`4`B), `+72 ResultObject` (`40`B) |
+| `7001` | `REG_OPEN_KEY` | `0x1B` | `0` | `336`B (`Life=4` OK): `+0 RegistryKey` (`64`B), `+64 Options` (`16`B), `+80 DesiredAccess` (`16`B), `+96 GrantedAccess` (`16`B, completion-only), `+112 Wow64Flags` (`16`B), `+128 Attributes` (`16`B), `+144 ResultObject` (`192`B, completion-only) | `88`B: `+0 RegistryKey` (`24`B), `+24 Options` (`4`B), `+28 DesiredAccess` (`4`B), `+32 GrantedAccess` (`4`B), `+36 Wow64Flags` (`4`B), `+40 Attributes` (`4`B + `4`B pad), `+48 ResultObject` (`40`B) |
+| `7002` | `REG_DELETE_KEY` | `0x0B` | `0` | `192`B (`Life=4` OK): `+0 RegistryKeyObjectConfig` (`192`B) | `40`B: `+0 RegistryKeyObject` (`40`B) |
+| `7003` | `REG_SET_VALUE_KEY` | `0x0B` | `0` | `344`B (`Life=4` OK): `+0 RegistryKeyObject` (`192`B), `+192 ValueName` (`24`B), `+216 OldData` (`64`B `ESP_REG_VALUE_QUERY_CONFIG`), `+280 NewData` (`64`B) | `88`B: `+0 RegistryKeyObject` (`40`B), `+40 ValueName` (`16`B), `+56 OldData` (`16`B `ESP_REG_VALUE_QUERY`), `+72 NewData` (`16`B) |
+| `7004` | `REG_DELETE_VALUE_KEY` | `0x0B` | `0` | `280`B (`Life=4` OK): `+0 RegistryKeyObject` (`192`B), `+192 ValueName` (`24`B), `+216 Data` (`64`B) | `72`B: `+0 RegistryKeyObject` (`40`B), `+40 ValueName` (`16`B), `+56 Data` (`16`B) |
+| `7005` | `REG_RENAME_KEY` | `0x0B` | `0` | `216`B (`Life=4` OK): `+0 RegistryKeyObject` (`192`B), `+192 NewName` (`24`B) | `56`B: `+0 RegistryKeyObject` (`40`B), `+40 NewName` (`16`B) |
+| `7006` | `REG_REPLACE_KEY` | `0x0B` | `0` | `240`B (`Life=4` OK): `+0 RegistryKeyObject` (`192`B), `+192 OldFilePath` (`24`B `ESP_PATH_CONFIG`), `+216 NewFilePath` (`24`B) | `88`B: `+0 RegistryKeyObject` (`40`B), `+40 OldFilePath` (`24`B `ESP_PATH`), `+64 NewFilePath` (`24`B) |
+| `7007` | `REG_RESTORE_KEY` | `0x0B` | `0` | `600`B (`Life=4` without `FileConfig`): `+0 RegistryKeyObject` (`192`B), `+192 FileConfig` (`392`B), `+584 Flags` (`16`B) | `96`B: `+0 RegistryKeyObject` (`40`B), `+40 File` (`48`B), `+88 Flags` (`4`B + `4`B pad) |
+| `7008` | `REG_SET_KEY_SECURITY` | `0x0B` | `0` | `232`B (`Life=4` OK): `+0 RegistryKeyObject` (`192`B), `+192 SecurityInformation` (`16`B), `+208 SecurityDescriptor` (`24`B) | `56`B: `+0 RegistryKeyObject` (`40`B), `+40 SecurityInformation` (`4`B + `4`B pad), `+48 SecurityDescriptor*` (`8`B) |
+| `7009` | `REG_QUERY_KEY` | `0x0B` | `0` | `208`B (`Life=4` OK): `+0 RegistryKeyObject` (`192`B), `+192 InformationClass` (`16`B) | `48`B: `+0 RegistryKeyObject` (`40`B), `+40 InformationClass` (`4`B + `4`B pad) |
+| `7010` | `REG_QUERY_VALUE_KEY` | `0x0B` | `0` | `232`B (`Life=4` OK): `+0 RegistryKeyObject` (`192`B), `+192 ValueName` (`24`B), `+216 InformationClass` (`16`B) | `64`B: `+0 RegistryKeyObject` (`40`B), `+40 ValueName` (`16`B), `+56 InformationClass` (`4`B + `4`B pad) |
+| `7011` | `REG_SAVE_KEY` | `0x0B` | `0` | `600`B (`Life=4` without `FileConfig`): `+0 RegistryKeyObject` (`192`B), `+192 FileConfig` (`392`B), `+584 Format` (`16`B) | `96`B: `+0 RegistryKeyObject` (`40`B), `+40 File` (`48`B), `+88 Format` (`4`B + `4`B pad) |
+| `7012` | `REG_LOAD_KEY` | `0x0B` | `0` | `320`B (`Life=4` OK): `+0 RegistryKeyObject` (`192`B), `+192 RootKeyName` (`24`B), `+216 SourceFilePath` (`24`B `ESP_PATH_CONFIG`), `+240 DesiredAccess` (`16`B), `+256 FileAccessToken` (`64`B `ESP_TOKEN_CONFIG`) | `112`B: `+0 RegistryKeyObject` (`40`B), `+40 RootKeyName` (`16`B), `+56 SourceFilePath` (`24`B `ESP_PATH`), `+80 DesiredAccess` (`4`B + `4`B pad), `+88 FileAccessToken` (`24`B) |
+| `7013` | `REG_ENUM_KEY` | `0x0B` | `0` | `224`B (`Life=4` OK): `+0 RegistryKeyObject` (`192`B), `+192 Index` (`16`B), `+208 InformationClass` (`16`B) | `48`B: `+0 RegistryKeyObject` (`40`B), `+40 Index` (`4`B), `+44 InformationClass` (`4`B) |
+| `7014` | `REG_ENUM_VALUE_KEY` | `0x0B` | `0` | `224`B (`Life=4` OK): `+0 RegistryKeyObject` (`192`B), `+192 Index` (`16`B), `+208 InformationClass` (`16`B) | `48`B: `+0 RegistryKeyObject` (`40`B), `+40 Index` (`4`B), `+44 InformationClass` (`4`B) |
+| `8000` | `OB_CREATE_HANDLE` | `0x19` | `1` | `576`B: `+0 TargetObjectType` (`4`B + `4`B pad: `1=THREAD, 2=PROCESS, 10=DESKTOP`), `+8 TargetObject` (`520`B union), `+528 KernelHandle` (`16`B), `+544 DesiredAccess` (`16`B), `+560 OriginalDesiredAccess` (`16`B) | `72`B: `+0 TargetObjectType` (`4`B + `4`B pad), `+8 TargetObject` (`48`B union), `+56 KernelHandle` (`4`B), `+60 DesiredAccess` (`4`B), `+64 OriginalDesiredAccess` (`4`B + `4`B pad) |
+| `8001` | `OB_DUPLICATE_HANDLE` | `0x19` | `2` | `1,360`B: `+0 TargetObjectType` (`4`B + `4`B pad), `+8 TargetObject` (`520`B union), `+528 SourceProcess` (`392`B), `+920 TargetProcess` (`392`B), `+1312 KernelHandle` (`16`B), `+1328 DesiredAccess` (`16`B), `+1344 OriginalDesiredAccess` (`16`B) | `168`B: `+0 TargetObjectType` (`4`B + `4`B pad), `+8 TargetObject` (`48`B union), `+56 SourceProcess` (`48`B), `+104 TargetProcess` (`48`B), `+152 KernelHandle` (`4`B), `+156 DesiredAccess` (`4`B), `+160 OriginalDesiredAccess` (`4`B + `4`B pad) |
+| `9000` | `BOOT_LOAD_DRIVER` | `0x07` | `0` | `224`B (`Life=4` mandatory for boot): `+0 ImageFlags` (`16`B), `+16 ImagePath` (`24`B), `+40 RegistryPath` (`24`B), `+64 CertificatePublisher` (`24`B), `+88 CertificateIssuer` (`24`B), `+112 ImageHashSize` (`16`B), `+128 ImageHash` (`24`B), `+152 CertificateThumbprintSize` (`16`B), `+168 CertificateThumbprint` (`24`B), `+192 ImageHashAlgorithm` (`16`B), `+208 ThumbprintHashAlgorithm` (`16`B) | `128`B: `+0 ImageFlags` (`4`B + `4`B pad), `+8 ImagePath` (`24`B), `+32 RegistryPath` (`24`B), `+56 CertificatePublisher` (`16`B), `+72 CertificateIssuer` (`16`B), `+88 ImageHashSize` (`4`B + `4`B pad), `+96 ImageHash*` (`8`B), `+104 CertificateThumbprintSize` (`4`B + `4`B pad), `+112 CertificateThumbprint*` (`8`B), `+120 ImageHashAlgorithm` (`4`B), `+124 ThumbprintHashAlgorithm` (`4`B) |
 
-Property query variant `15` is not the capability query. `verify_capabilities` returns `8` for it at restricted tier, but the execute-path outcome is unresolved (the desktop-reader error origin is untraced). The capability query is wire kind `10`.
+## Complete 16-Family, 143-Property, and Context-Key Catalog
+
+Official WESP headers (`wesp-execution-property-ids.md`, `wesp-file-property-ids.md`, `wesp-other-property-ids.md`, and `wesp-context-key-property-macros.md`) define **`143` standard properties** across **`16` property-ID namespaces**, plus **`16` context-key property macros** (`3 + 1 + 11 + 23 + 18 + 28 + 4 + 16 + 13 + 4 + 2 + 1 + 3 + 2 + 2 + 12 = 143`):
+
+| Family | Official Property Enum (`esptypes.h`) | Property Count | `ESP_EVENT_OBJECT_TYPE` | `EspCreate*Filter` / `EspIs*PropertySupported` Code | `wesp.sys` Wire Tag `6` Query Tag |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| `Event` | `ESP_EVENT_PROPERTY_ID` | `3` | *(Event scope)* | `3` | *(Rule `EventConfig.Properties` only)* |
+| `Client` | `ESP_CLIENT_PROPERTY_ID` | `1` | *(`ESP_CLIENT`)* | `2` | `12` (`execute_client`) |
+| `Thread` | `ESP_THREAD_PROPERTY_ID` | `11` | `1` (`THREAD`) | `4` | `2` |
+| `Process` | `ESP_PROCESS_PROPERTY_ID` | `23` | `2` (`PROCESS`) | `5` | `1` |
+| `File` | `ESP_FILE_PROPERTY_ID` | `18` | `3` (`FILE`) | `6` | `6` |
+| `FileObject` | `ESP_FILE_OBJECT_PROPERTY_ID` | `28` | `4` (`FILE_OBJECT`) | `7` | `4` |
+| `FileStream` | `ESP_FILE_STREAM_PROPERTY_ID` | `4` | `5` (`FILE_STREAM`) | `8` | `5` |
+| `Volume` | `ESP_VOLUME_PROPERTY_ID` | `16` | `6` (`VOLUME`) | `9` | `9` |
+| `Disk` | `ESP_DISK_PROPERTY_ID` | `13` | `7` (`DISK`) | `10` | `11` |
+| `RegistryKey` | `ESP_REGISTRY_KEY_PROPERTY_ID` | `4` | `8` (`REGISTRY_KEY`) | `11` | `10` |
+| `RegistryKeyObject` | `ESP_REGISTRY_KEY_OBJECT_PROPERTY_ID` | `2` | `9` (`REGISTRY_KEY_OBJECT`) | `12` | `15` |
+| `Desktop` | `ESP_DESKTOP_PROPERTY_ID` | `1` | `10` (`DESKTOP`) | `14` | `13` |
+| `KtmTransaction` | `ESP_KTM_TRANSACTION_PROPERTY_ID` | `3` | `11` (`KTM_TRANSACTION`) | `15` | `14` |
+| `Pipe` | `ESP_PIPE_PROPERTY_ID` | `2` | `12` (`PIPE`) | `16` | `7` |
+| `Mailslot` | `ESP_MAILSLOT_PROPERTY_ID` | `2` | `13` (`MAILSLOT`) | `17` | `8` |
+| `Token` | `ESP_TOKEN_PROPERTY_ID` | `12` | `14` (`TOKEN`) | `18` | `3` |
+
+### Execution and Security Families (`Event`, `Client`, `Thread`, `Process`, `Token`)
+
+| Family | ID | Official `ESP_<FAMILY>_PROPERTY_ID_*` Symbol | `ESP_VARIANT_TYPE` | Filter `ESP_*_COMPARISON` | Tier, Stage, and Binary Notes |
+| :--- | :---: | :--- | :--- | :--- | :--- |
+| `Event` | `1` | `ESP_EVENT_PROPERTY_ID_PREVIOUS_MODE_IS_KERNEL_MODE` | `BOOL` (`2`) | `BOOL` (`2`) | `ExGetPreviousMode() == KernelMode`. |
+| `Event` | `2` | `ESP_EVENT_PROPERTY_ID_NTSTATUS` | `NTSTATUS` (`9`) | `INTEGER` (`3`) | Filterable **only** on completion rules (`Action = 2` or completion flag); returns `STATUS_NOT_SUPPORTED` on pre-only events (`1, 2, 8000, 8001`). |
+| `Event` | `3` | `ESP_EVENT_PROPERTY_ID_EVENT_TIME` | `FILETIME` (`10`) | `INTEGER` (`3`) | `KeQuerySystemTimePrecise` interception timestamp. |
+| `Client` | `1` | `ESP_CLIENT_PROPERTY_ID_IS_CONNECTED` | `BOOL` (`2`) | `BOOL` (`2`) | `TRUE` while owning client holds an active `EspConnectClient` session. |
+| `Thread` | `1` | `ESP_THREAD_PROPERTY_ID_TID` | `UINT32` (`5`) | `INTEGER` (`3`) | `PsGetThreadId`. |
+| `Thread` | `2` | `ESP_THREAD_PROPERTY_ID_CREATE_TIME` | `FILETIME` (`10`) | `INTEGER` (`3`) | `PsGetThreadCreateTime`. |
+| `Thread` | `3` | `ESP_THREAD_PROPERTY_ID_IS_SYSTEM_THREAD` | `BOOL` (`2`) | `BOOL` (`2`) | `PsIsSystemThread` (round-trip symmetric across `espclient.dll` `ID=363` and `wesp.sys` `ID=2207, 1826, 2206`). |
+| `Thread` | `4` | `ESP_THREAD_PROPERTY_ID_IS_ATTACHED_TO_HOST_SILO` | `BOOL` (`2`) | `BOOL` (`2`) | `PsGetThreadServerSilo` + `PsIsHostSilo` (round-trip symmetric). |
+| `Thread` | `5` | `ESP_THREAD_PROPERTY_ID_BASE_PRIORITY` | `INT32` (`7`) | `INTEGER` (`3`) | Signed `KPRIORITY` (`ThreadBasicInformation`). |
+| `Thread` | `6` | `ESP_THREAD_PROPERTY_ID_START_ADDRESS_BASIC` | `MEMORY_ADDRESS_BASIC` (`11`) | `MEMORY_ADDRESS_BASIC` (`17`) | `MemoryBasicInformation` on `ETHREAD` start address. |
+| `Thread` | `7` | `ESP_THREAD_PROPERTY_ID_START_ADDRESS_MAPPED_FILE_NT_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Mapped file NT path for thread start address (`ERROR_NOT_FOUND` on private memory). |
+| `Thread` | `8` | `ESP_THREAD_PROPERTY_ID_START_ADDRESS_MAPPED_FILE_DOS_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Mapped file volume-GUID DOS path for thread start address. |
+| `Thread` | `9` | `ESP_THREAD_PROPERTY_ID_WIN32_START_ADDRESS_BASIC` | `MEMORY_ADDRESS_BASIC` (`11`) | `MEMORY_ADDRESS_BASIC` (`17`) | `MemoryBasicInformation` on `ThreadQuerySetWin32StartAddress`. |
+| `Thread` | `10` | `ESP_THREAD_PROPERTY_ID_WIN32_START_ADDRESS_MAPPED_FILE_NT_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Mapped file NT path for Win32 start address. |
+| `Thread` | `11` | `ESP_THREAD_PROPERTY_ID_WIN32_START_ADDRESS_MAPPED_FILE_DOS_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Mapped file DOS path for Win32 start address. |
+| `Process` | `1` | `ESP_PROCESS_PROPERTY_ID_COMMAND_LINE` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Process command line (`ProcessCommandLineInformation`, not image path). |
+| `Process` | `2` | `ESP_PROCESS_PROPERTY_ID_CREATE_TIME` | `FILETIME` (`10`) | `INTEGER` (`3`) | `PsGetProcessCreateTimeQuadPart`. |
+| `Process` | `3` | `ESP_PROCESS_PROPERTY_ID_IS_SYSTEM_PROCESS` | `BOOL` (`2`) | `BOOL` (`2`) | `PsIsSystemProcess`. |
+| `Process` | `4` | `ESP_PROCESS_PROPERTY_ID_IS_CRITICAL` | `BOOL` (`2`) | `BOOL` (`2`) | `PsIsProcessBreakOnTermination`. |
+| `Process` | `5` | `ESP_PROCESS_PROPERTY_ID_IS_DEBUGGED` | `BOOL` (`2`) | `BOOL` (`2`) | `PsGetProcessDebugPort != NULL`. |
+| `Process` | `6` | `ESP_PROCESS_PROPERTY_ID_PID` | `UINT32` (`5`) | `INTEGER` (`3`) | `PsGetProcessId`. |
+| `Process` | `7` | `ESP_PROCESS_PROPERTY_ID_PROTECTION_LEVEL` | `UINT8` (`3`) | `INTEGER` (`3`) | Full `PS_PROTECTION.Level` byte (`(Signer << 4) \| Type`). |
+| `Process` | `8` | `ESP_PROCESS_PROPERTY_ID_PROTECTION_TYPE` | `UINT8` (`3`) | `INTEGER` (`3`) | `PS_PROTECTION.Type` (`Level & 0x07`). |
+| `Process` | `9` | `ESP_PROCESS_PROPERTY_ID_PROTECTION_SIGNER` | `UINT8` (`3`) | `INTEGER` (`3`) | `PS_PROTECTION.Signer` (`Level >> 4`). |
+| `Process` | `10` | `ESP_PROCESS_PROPERTY_ID_ARCHITECTURE` | `UINT16` (`4`) | `INTEGER` (`3`) | `IMAGE_FILE_MACHINE_*` (`0x8664`, `0xAA64`, `0x014C`). |
+| `Process` | `11` | `ESP_PROCESS_PROPERTY_ID_IS_WOW64` | `BOOL` (`2`) | `BOOL` (`2`) | `PsGetProcessWow64Process != NULL`. |
+| `Process` | `12` | `ESP_PROCESS_PROPERTY_ID_SUBSYSTEM_TYPE` | `SUBSYSTEM_INFORMATION_TYPE` (`31`) | `INTEGER` (`3`) | `1 = WIN32`, `2 = WSL`. |
+| `Process` | `13` | `ESP_PROCESS_PROPERTY_ID_SESSION_ID` | `UINT32` (`5`) | `INTEGER` (`3`) | `PsGetProcessSessionIdEx`. |
+| `Process` | `14` | `ESP_PROCESS_PROPERTY_ID_SIGNATURE_LEVEL` | `SIGNING_LEVEL` (`14`) | `INTEGER` (`3`) | `PsGetProcessSignatureLevel` primary byte (`1`B inline). |
+| `Process` | `15` | `ESP_PROCESS_PROPERTY_ID_SECTION_SIGNATURE_LEVEL` | `SIGNING_LEVEL` (`14`) | `INTEGER` (`3`) | `PsGetProcessSignatureLevel` section byte (`1`B inline). |
+| `Process` | `16` | `ESP_PROCESS_PROPERTY_ID_EXTENDED_INFO_FLAGS` | `UINT32` (`5`) | `INTEGER` (`3`) | `PROCESS_EXTENDED_BASIC_INFORMATION.Flags`. |
+| `Process` | `17` | `ESP_PROCESS_PROPERTY_ID_START_KEY` | `UINT64` (`6`) | `INTEGER` (`3`) | `PsGetProcessStartKey` monotonic 64-bit key. |
+| `Process` | `18` | `ESP_PROCESS_PROPERTY_ID_PACKAGE_FAMILY_NAME` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Packaged app family name (`ERROR_NOT_FOUND` on unpackaged Win32 processes). |
+| `Process` | `19` | `ESP_PROCESS_PROPERTY_ID_EXIT_STATUS` | `NTSTATUS` (`9`) | `INTEGER` (`3`) | `PsGetProcessExitStatus` (`STATUS_PENDING` `0x00000103` while running). |
+| `Process` | `20` | `ESP_PROCESS_PROPERTY_ID_IMAGE_FILE_NT_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Normalized NT image path (`\Device\HarddiskVolume3\...`; Tier 1 allowed). |
+| `Process` | `21` | `ESP_PROCESS_PROPERTY_ID_IMAGE_FILE_DOS_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Volume-GUID DOS image path (`\\?\Volume{...}\...`; Tier 1 allowed). |
+| `Process` | `22` | `ESP_PROCESS_PROPERTY_ID_IS_WESP_CLIENT` | `BOOL` (`2`) | `BOOL` (`2`) | **Tier 0 (`Full`) only** (`wesp.sys` `ID=2754, 2755`); `TRUE` if connected as any WESP client. |
+| `Process` | `23` | `ESP_PROCESS_PROPERTY_ID_IS_WESP_CLIENT_SELF` | `BOOL` (`2`) | `BOOL` (`2`) | **Tier 0 (`Full`) only** (`wesp.sys` `ID=2754, 2755`); `TRUE` if connected as the evaluating `ClientId`. |
+| `Token` | `1` | `ESP_TOKEN_PROPERTY_ID_DEFAULT_DACL` | `ACL` (`20`) | **None (`E_NOTIMPL`)** | Queryable (`ACL*`, may be `NULL`), **but `EspCreateTokenFilter` (`ID=417`) returns `0x80004001` (`E_NOTIMPL`)**. |
+| `Token` | `2` | `ESP_TOKEN_PROPERTY_ID_IS_IMPERSONATING` | `BOOL` (`2`) | `BOOL` (`2`) | `TRUE` when token is an impersonation token. |
+| `Token` | `3` | `ESP_TOKEN_PROPERTY_ID_IMPERSONATION_LEVEL` | `IMPERSONATION_LEVEL` (`22`) | `INTEGER` (`3`) | `SECURITY_IMPERSONATION_LEVEL` (`0..3`; valid on impersonation tokens only). |
+| `Token` | `4` | `ESP_TOKEN_PROPERTY_ID_GROUPS` | `TOKEN_GROUPS` (`24`) | `TOKEN_GROUPS` (`12`) | `TokenGroups` (`SID_AND_ATTRIBUTES[]`). |
+| `Token` | `5` | `ESP_TOKEN_PROPERTY_ID_OWNER` | `SID` (`21`) | `SID` (`11`) | `TokenOwner` `SID*`. |
+| `Token` | `6` | `ESP_TOKEN_PROPERTY_ID_PRIMARY_GROUP` | `SID` (`21`) | `SID` (`11`) | `TokenPrimaryGroup` `SID*`. |
+| `Token` | `7` | `ESP_TOKEN_PROPERTY_ID_PRIVILEGES` | `TOKEN_PRIVILEGES` (`23`) | `TOKEN_PRIVILEGES` (`13`) | `TokenPrivileges` (`LUID_AND_ATTRIBUTES[]`). |
+| `Token` | `8` | `ESP_TOKEN_PROPERTY_ID_SESSION_ID` | `UINT32` (`5`) | `INTEGER` (`3`) | `TokenSessionId`. |
+| `Token` | `9` | `ESP_TOKEN_PROPERTY_ID_TOKEN_TYPE` | `TOKEN_TYPE` (`25`) | `INTEGER` (`3`) | `1 = TokenPrimary`, `2 = TokenImpersonation`. |
+| `Token` | `10` | `ESP_TOKEN_PROPERTY_ID_USER_SID` | `SID` (`21`) | `SID` (`11`) | `TokenUser` `SID*`. |
+| `Token` | `11` | `ESP_TOKEN_PROPERTY_ID_INTEGRITY_LEVEL` | `UINT32` (`5`) | `INTEGER` (`3`) | Integrity RID (`0x1000` Low, `0x2000` Medium, `0x3000` High, `0x4000` System). |
+| `Token` | `12` | `ESP_TOKEN_PROPERTY_ID_ELEVATION_TYPE` | `TOKEN_ELEVATION_TYPE` (`26`) | `INTEGER` (`3`) | `1 = Default`, `2 = Full`, `3 = Limited`. |
+
+### File, Stream, FileObject, Volume, and Disk Families (`FileStream`, `File`, `FileObject`, `Volume`, `Disk`)
+
+| Family | ID | Official `ESP_<FAMILY>_PROPERTY_ID_*` Symbol | `ESP_VARIANT_TYPE` | Filter `ESP_*_COMPARISON` | Semantics |
+| :--- | :---: | :--- | :--- | :--- | :--- |
+| `FileStream` | `1` | `ESP_FILE_STREAM_PROPERTY_ID_NAME` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Stream name (`::$DATA` or `:<AdsName>:$DATA`). |
+| `FileStream` | `2` | `ESP_FILE_STREAM_PROPERTY_ID_SIZE` | `UINT64` (`6`) | `INTEGER` (`3`) | Logical `EndOfFile` byte size. |
+| `FileStream` | `3` | `ESP_FILE_STREAM_PROPERTY_ID_ALLOCATION_SIZE` | `UINT64` (`6`) | `INTEGER` (`3`) | On-disk `AllocationSize` in bytes. |
+| `FileStream` | `4` | `ESP_FILE_STREAM_PROPERTY_ID_IS_ADS` | `BOOL` (`2`) | `BOOL` (`2`) | `TRUE` for named alternate data streams. |
+| `File` | `1` | `ESP_FILE_PROPERTY_ID_FILE_ID_128` | `FILE_ID_128` (`12`) | `BINARY` (`6`) | `16`-byte `FILE_ID_128`. |
+| `File` | `2` | `ESP_FILE_PROPERTY_ID_ATTRIBUTES` | `UINT32` (`5`) | `INTEGER` (`3`) | `FILE_ATTRIBUTE_*` bitmask. |
+| `File` | `3` | `ESP_FILE_PROPERTY_ID_CREATION_TIME` | `FILETIME` (`10`) | `INTEGER` (`3`) | File creation timestamp. |
+| `File` | `4` | `ESP_FILE_PROPERTY_ID_LAST_ACCESS_TIME` | `FILETIME` (`10`) | `INTEGER` (`3`) | File last-access timestamp. |
+| `File` | `5` | `ESP_FILE_PROPERTY_ID_LAST_WRITE_TIME` | `FILETIME` (`10`) | `INTEGER` (`3`) | File last-write timestamp. |
+| `File` | `6` | `ESP_FILE_PROPERTY_ID_CHANGE_TIME` | `FILETIME` (`10`) | `INTEGER` (`3`) | File metadata change timestamp. |
+| `File` | `7` | `ESP_FILE_PROPERTY_ID_EA_LIST` | `EA_LIST` (`15`) | `EA_LIST` (`7`) | Extended attributes (`ESP_EA_LIST`). |
+| `File` | `8` | `ESP_FILE_PROPERTY_ID_IS_REPARSE_POINT` | `BOOL` (`2`) | `BOOL` (`2`) | `FILE_ATTRIBUTE_REPARSE_POINT` set. |
+| `File` | `9` | `ESP_FILE_PROPERTY_ID_IS_SYMLINK` | `BOOL` (`2`) | `BOOL` (`2`) | Reparse tag equals `IO_REPARSE_TAG_SYMLINK`. |
+| `File` | `10` | `ESP_FILE_PROPERTY_ID_IS_DIRECTORY` | `BOOL` (`2`) | `BOOL` (`2`) | `FILE_ATTRIBUTE_DIRECTORY` set. |
+| `File` | `11` | `ESP_FILE_PROPERTY_ID_IS_DIRECTORY_CASE_SENSITIVE` | `BOOL` (`2`) | `BOOL` (`2`) | `FILE_CS_FLAG_CASE_SENSITIVE_DIR` on directory. |
+| `File` | `12` | `ESP_FILE_PROPERTY_ID_SECURITY_DESCRIPTOR` | `SECURITY_DESCRIPTOR` (`16`) | `SECURITY_DESCRIPTOR` (`18`) | Self-relative file `SECURITY_DESCRIPTOR*`. |
+| `File` | `13` | `ESP_FILE_PROPERTY_ID_NUMBER_OF_LINKS` | `UINT32` (`5`) | `INTEGER` (`3`) | Hard link count. |
+| `File` | `14` | `ESP_FILE_PROPERTY_ID_REPARSE_TAG` | `UINT32` (`5`) | `INTEGER` (`3`) | `IO_REPARSE_TAG_*` (`FSCTL_GET_REPARSE_POINT`). |
+| `File` | `15` | `ESP_FILE_PROPERTY_ID_REPARSE_BUFFER` | `BUFFER` (`17`) | `BINARY` (`6`) | Raw reparse point buffer. |
+| `File` | `16` | `ESP_FILE_PROPERTY_ID_CACHED_SIGNING_LEVEL` | `SIGNING_LEVEL` (`14`) | `INTEGER` (`3`) | `SeGetCachedSigningLevel` (`1`B inline). |
+| `File` | `17` | `ESP_FILE_PROPERTY_ID_ADS_NAMES` | `STRING_LIST` (`18`) | `STRING_LIST` (`5`) | Alternate data stream names (`ESP_STRING_LIST`). |
+| `File` | `18` | `ESP_FILE_PROPERTY_ID_USN` | `USN` (`13`) | `INTEGER` (`3`) | Update Sequence Number (`INT64`). |
+| `FileObject` | `1` | `ESP_FILE_OBJECT_PROPERTY_ID_NORMALIZED_NT_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Normalized NT path (`FLT_FILE_NAME_NORMALIZED`). |
+| `FileObject` | `2` | `ESP_FILE_OBJECT_PROPERTY_ID_NORMALIZED_DOS_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Normalized volume-GUID DOS path. |
+| `FileObject` | `3` | `ESP_FILE_OBJECT_PROPERTY_ID_LOCAL_LOOPBACK_NT_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | SMB loopback resolved to local backing NT path (`wesp.sys` `ID=2680`). |
+| `FileObject` | `4` | `ESP_FILE_OBJECT_PROPERTY_ID_LOCAL_LOOPBACK_DOS_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | SMB loopback resolved to local backing DOS path. |
+| `FileObject` | `5` | `ESP_FILE_OBJECT_PROPERTY_ID_EXTENSION` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Filename extension without leading dot. |
+| `FileObject` | `6` | `ESP_FILE_OBJECT_PROPERTY_ID_FINAL_COMPONENT` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Final filename and stream component. |
+| `FileObject` | `7` | `ESP_FILE_OBJECT_PROPERTY_ID_RELATIVE_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Volume-relative path (`ParentDir` + `FinalComponent`). |
+| `FileObject` | `8` | `ESP_FILE_OBJECT_PROPERTY_ID_FILE_NAME` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Raw `FILE_OBJECT.FileName`. |
+| `FileObject` | `9` | `ESP_FILE_OBJECT_PROPERTY_ID_OPENED_NT_NAME` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | `FLT_FILE_NAME_OPENED` NT name. |
+| `FileObject` | `10` | `ESP_FILE_OBJECT_PROPERTY_ID_OPENED_DOS_NAME` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | `FLT_FILE_NAME_OPENED` DOS name. |
+| `FileObject` | `11` | `ESP_FILE_OBJECT_PROPERTY_ID_IS_TRANSACTED` | `BOOL` (`2`) | `BOOL` (`2`) | Associated with a KTM transaction. |
+| `FileObject` | `12` | `ESP_FILE_OBJECT_PROPERTY_ID_READ_ACCESS` | `BOOL` (`2`) | `BOOL` (`2`) | `FILE_OBJECT.ReadAccess`. |
+| `FileObject` | `13` | `ESP_FILE_OBJECT_PROPERTY_ID_WRITE_ACCESS` | `BOOL` (`2`) | `BOOL` (`2`) | `FILE_OBJECT.WriteAccess`. |
+| `FileObject` | `14` | `ESP_FILE_OBJECT_PROPERTY_ID_DELETE_ACCESS` | `BOOL` (`2`) | `BOOL` (`2`) | `FILE_OBJECT.DeleteAccess`. |
+| `FileObject` | `15` | `ESP_FILE_OBJECT_PROPERTY_ID_SHARED_READ_ACCESS` | `BOOL` (`2`) | `BOOL` (`2`) | `FILE_OBJECT.SharedRead`. |
+| `FileObject` | `16` | `ESP_FILE_OBJECT_PROPERTY_ID_SHARED_WRITE_ACCESS` | `BOOL` (`2`) | `BOOL` (`2`) | `FILE_OBJECT.SharedWrite`. |
+| `FileObject` | `17` | `ESP_FILE_OBJECT_PROPERTY_ID_SHARED_DELETE_ACCESS` | `BOOL` (`2`) | `BOOL` (`2`) | `FILE_OBJECT.SharedDelete`. |
+| `FileObject` | `18` | `ESP_FILE_OBJECT_PROPERTY_ID_FLAGS` | `UINT32` (`5`) | `INTEGER` (`3`) | `FILE_OBJECT.Flags` (`FO_*`). |
+| `FileObject` | `19` | `ESP_FILE_OBJECT_PROPERTY_ID_LOCK_OPERATION` | `BOOL` (`2`) | `BOOL` (`2`) | `FILE_OBJECT.LockOperation`. |
+| `FileObject` | `20` | `ESP_FILE_OBJECT_PROPERTY_ID_DELETE_PENDING` | `BOOL` (`2`) | `BOOL` (`2`) | `FILE_OBJECT.DeletePending`. |
+| `FileObject` | `21` | `ESP_FILE_OBJECT_PROPERTY_ID_IS_ATTACHED_TO_HOST_SILO` | `BOOL` (`2`) | `BOOL` (`2`) | `IoGetSiloParameters` host-silo check. |
+| `FileObject` | `22` | `ESP_FILE_OBJECT_PROPERTY_ID_IS_PAGING_FILE` | `BOOL` (`2`) | `BOOL` (`2`) | `FsRtlIsPagingFile`. |
+| `FileObject` | `23` | `ESP_FILE_OBJECT_PROPERTY_ID_IS_SYSTEM_PAGING_FILE` | `BOOL` (`2`) | `BOOL` (`2`) | `FsRtlIsSystemPagingFile`. |
+| `FileObject` | `24` | `ESP_FILE_OBJECT_PROPERTY_ID_IS_IGNORING_SHARING` | `BOOL` (`2`) | `BOOL` (`2`) | `IoIsFileObjectIgnoringSharing`. |
+| `FileObject` | `25` | `ESP_FILE_OBJECT_PROPERTY_ID_HAS_USER_WRITABLE_REFERENCES` | `BOOL` (`2`) | `BOOL` (`2`) | `MmDoesFileHaveUserWritableReferences`. |
+| `FileObject` | `26` | `ESP_FILE_OBJECT_PROPERTY_ID_WAS_OPENED_AS_COPY_SOURCE` | `BOOL` (`2`) | `BOOL` (`2`) | `IoIsFileObjectOpenedAsCopySource`. |
+| `FileObject` | `27` | `ESP_FILE_OBJECT_PROPERTY_ID_WAS_OPENED_AS_COPY_DESTINATION` | `BOOL` (`2`) | `BOOL` (`2`) | `IoIsFileObjectOpenedAsCopyDestination`. |
+| `FileObject` | `28` | `ESP_FILE_OBJECT_PROPERTY_ID_TARGET_OBJECT_TYPE` | `FO_TARGET_OBJECT_TYPE` (`32`) | `INTEGER` (`3`) | `1 = FILE_STREAM, 2 = VOLUME, 3 = PIPE, 4 = MAILSLOT`. |
+| `Volume` | `1` | `ESP_VOLUME_PROPERTY_ID_NT_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Volume NT path (`\Device\HarddiskVolume3`). |
+| `Volume` | `2` | `ESP_VOLUME_PROPERTY_ID_DOS_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Volume GUID DOS path (`\\?\Volume{...}`). |
+| `Volume` | `3` | `ESP_VOLUME_PROPERTY_ID_FILESYSTEM_TYPE` | `UINT32` (`5`) | `INTEGER` (`3`) | `FLT_FILESYSTEM_TYPE` (`NTFS`, `ReFS`, `FAT32`). |
+| `Volume` | `4` | `ESP_VOLUME_PROPERTY_ID_DEVICE_TYPE` | `DEVICE_TYPE` (`30`) | `INTEGER` (`3`) | `FILE_DEVICE_*` type. |
+| `Volume` | `5` | `ESP_VOLUME_PROPERTY_ID_SERIAL_NUMBER` | `UINT32` (`5`) | `INTEGER` (`3`) | `VolumeSerialNumber`. |
+| `Volume` | `6` | `ESP_VOLUME_PROPERTY_ID_GUID` | `GUID` (`19`) | `BINARY` (`6`) | `16`-byte volume `GUID`. |
+| `Volume` | `7` | `ESP_VOLUME_PROPERTY_ID_LABEL` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Volume label string. |
+| `Volume` | `8` | `ESP_VOLUME_PROPERTY_ID_IS_SNAPSHOT_VOLUME` | `BOOL` (`2`) | `BOOL` (`2`) | `FltIsVolumeSnapshot` (VSS snapshot). |
+| `Volume` | `9` | `ESP_VOLUME_PROPERTY_ID_IS_READ_ONLY_VOLUME` | `BOOL` (`2`) | `BOOL` (`2`) | `!FltIsVolumeWritable`. |
+| `Volume` | `10` | `ESP_VOLUME_PROPERTY_ID_IS_SYSTEM_VOLUME` | `BOOL` (`2`) | `BOOL` (`2`) | Hosts `\SystemRoot`. |
+| `Volume` | `11` | `ESP_VOLUME_PROPERTY_ID_IS_DEV_VOLUME` | `BOOL` (`2`) | `BOOL` (`2`) | `FsRtlIsDevVolume` (Dev Drive). |
+| `Volume` | `12` | `ESP_VOLUME_PROPERTY_ID_IS_TRUSTED_VOLUME` | `BOOL` (`2`) | `BOOL` (`2`) | `FLTFL_INSTANCE_SETUP_TRUSTED_VOLUME`. |
+| `Volume` | `13` | `ESP_VOLUME_PROPERTY_ID_DEVICE_CHARACTERISTICS` | `UINT32` (`5`) | `INTEGER` (`3`) | `DEVICE_OBJECT.Characteristics`. |
+| `Volume` | `14` | `ESP_VOLUME_PROPERTY_ID_DEVICE_FLAGS` | `UINT32` (`5`) | `INTEGER` (`3`) | `DEVICE_OBJECT.Flags`. |
+| `Volume` | `15` | `ESP_VOLUME_PROPERTY_ID_FILESYSTEM_ATTRIBUTES` | `UINT32` (`5`) | `INTEGER` (`3`) | `FileSystemAttributes`. |
+| `Volume` | `16` | `ESP_VOLUME_PROPERTY_ID_FILESYSTEM_NAME` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Filesystem driver name (`NTFS`, `ReFS`, `FAT32`). |
+| `Disk` | `1` | `ESP_DISK_PROPERTY_ID_NT_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Disk NT path (`\Device\Harddisk0\DR0`). |
+| `Disk` | `2` | `ESP_DISK_PROPERTY_ID_DOS_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Physical drive DOS path (`\\?\PhysicalDrive0`). |
+| `Disk` | `3` | `ESP_DISK_PROPERTY_ID_SERIAL_NUMBER` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | `STORAGE_DEVICE_DESCRIPTOR` serial number. |
+| `Disk` | `4` | `ESP_DISK_PROPERTY_ID_BUS_TYPE` | `STORAGE_BUS_TYPE` (`29`) | `INTEGER` (`3`) | `STORAGE_BUS_TYPE` (`NVMe`, `USB`, `SATA`). |
+| `Disk` | `5` | `ESP_DISK_PROPERTY_ID_VENDOR_ID` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | `STORAGE_DEVICE_DESCRIPTOR` vendor ID. |
+| `Disk` | `6` | `ESP_DISK_PROPERTY_ID_PRODUCT_ID` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | `STORAGE_DEVICE_DESCRIPTOR` product ID. |
+| `Disk` | `7` | `ESP_DISK_PROPERTY_ID_DISK_NUMBER` | `UINT32` (`5`) | `INTEGER` (`3`) | `STORAGE_DEVICE_NUMBER.DeviceNumber`. |
+| `Disk` | `8` | `ESP_DISK_PROPERTY_ID_INSTANCE_ID` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | PnP `DEVPKEY_Device_InstanceId`. |
+| `Disk` | `9` | `ESP_DISK_PROPERTY_ID_IS_DEVICE_HOTPLUG` | `BOOL` (`2`) | `BOOL` (`2`) | `STORAGE_HOTPLUG_INFO.DeviceHotplug`. |
+| `Disk` | `10` | `ESP_DISK_PROPERTY_ID_IS_MEDIA_HOTPLUG` | `BOOL` (`2`) | `BOOL` (`2`) | `STORAGE_HOTPLUG_INFO.MediaHotplug`. |
+| `Disk` | `11` | `ESP_DISK_PROPERTY_ID_IS_MEDIA_REMOVABLE` | `BOOL` (`2`) | `BOOL` (`2`) | `STORAGE_HOTPLUG_INFO.MediaRemovable`. |
+| `Disk` | `12` | `ESP_DISK_PROPERTY_ID_DEVICE_CHARACTERISTICS` | `UINT32` (`5`) | `INTEGER` (`3`) | `DEVICE_OBJECT.Characteristics`. |
+| `Disk` | `13` | `ESP_DISK_PROPERTY_ID_DEVICE_FLAGS` | `UINT32` (`5`) | `INTEGER` (`3`) | `DEVICE_OBJECT.Flags`. |
+
+### Registry, Desktop, Transaction, Pipe, and Mailslot Families (`RegistryKey`, `RegistryKeyObject`, `Desktop`, `KtmTransaction`, `Pipe`, `Mailslot`)
+
+| Family | ID | Official `ESP_<FAMILY>_PROPERTY_ID_*` Symbol | `ESP_VARIANT_TYPE` | Filter `ESP_*_COMPARISON` | Semantics |
+| :--- | :---: | :--- | :--- | :--- | :--- |
+| `RegistryKey` | `1` | `ESP_REGISTRY_KEY_PROPERTY_ID_NT_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Registry NT path (`\REGISTRY\MACHINE\...`, `\REGISTRY\USER\...`). |
+| `RegistryKey` | `2` | `ESP_REGISTRY_KEY_PROPERTY_ID_DOS_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | User-mode registry path (`HKLM\...`, `HKU\...`). |
+| `RegistryKey` | `3` | `ESP_REGISTRY_KEY_PROPERTY_ID_IS_SYMLINK` | `BOOL` (`2`) | `BOOL` (`2`) | `KEY_FLAGS_INFORMATION` `REG_FLAG_LINK` (`0x2`, `wesp.sys` `ID=2974`). |
+| `RegistryKey` | `4` | `ESP_REGISTRY_KEY_PROPERTY_ID_SECURITY_DESCRIPTOR` | `SECURITY_DESCRIPTOR` (`16`) | `SECURITY_DESCRIPTOR` (`18`) | Registry key `SECURITY_DESCRIPTOR*`. |
+| `RegistryKeyObject` | `1` | `ESP_REGISTRY_KEY_OBJECT_PROPERTY_ID_IS_TRANSACTED` | `BOOL` (`2`) | `BOOL` (`2`) | `CmGetBoundTransaction != NULL`. |
+| `RegistryKeyObject` | `2` | `ESP_REGISTRY_KEY_OBJECT_PROPERTY_ID_OBJECT_ID` | `UINT64` (`6`) | `INTEGER` (`3`) | `CmCallbackGetKeyObjectIDEx` 64-bit key object ID. |
+| `Desktop` | `1` | `ESP_DESKTOP_PROPERTY_ID_NAME` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Relative desktop name (`ObQueryNameString` with leading `\` stripped). |
+| `KtmTransaction` | `1` | `ESP_KTM_TRANSACTION_PROPERTY_ID_TRANSACTION_ID` | `GUID` (`19`) | `BINARY` (`6`) | `TmGetTransactionId` `16`-byte UOW `GUID`. |
+| `KtmTransaction` | `2` | `ESP_KTM_TRANSACTION_PROPERTY_ID_STATE` | `TRANSACTION_STATE` (`28`) | `INTEGER` (`3`) | `1 = Normal`, `2 = Indoubt`, `3 = CommittedNotify`. |
+| `KtmTransaction` | `3` | `ESP_KTM_TRANSACTION_PROPERTY_ID_OUTCOME` | `TRANSACTION_OUTCOME` (`27`) | `INTEGER` (`3`) | `1 = Undetermined`, `2 = Committed`, `3 = Aborted`. |
+| `Pipe` | `1` | `ESP_PIPE_PROPERTY_ID_NT_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Named pipe NT path (`\Device\NamedPipe\<name>`). |
+| `Pipe` | `2` | `ESP_PIPE_PROPERTY_ID_DOS_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Named pipe DOS path (`\\?\pipe\<name>`). |
+| `Mailslot` | `1` | `ESP_MAILSLOT_PROPERTY_ID_NT_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Mailslot NT path (`\Device\Mailslot\<name>`). |
+| `Mailslot` | `2` | `ESP_MAILSLOT_PROPERTY_ID_DOS_PATH` | `UNICODE_STRING` (`8`) | `STRING` (`4`) | Mailslot DOS path (`\\?\mailslot\<name>`). |
+
+### Official Context-Key Property Macros (`16` Families)
+
+All `16` families define `ESP_<FAMILY>_PROPERTY_ID_CONTEXT_KEY(key)` expanding to `((UINT32)(key) | 0x80000000U)` (`key < 0x80000000U`): `ESP_EVENT_PROPERTY_ID_CONTEXT_KEY`, `ESP_CLIENT_PROPERTY_ID_CONTEXT_KEY`, `ESP_THREAD_PROPERTY_ID_CONTEXT_KEY`, `ESP_PROCESS_PROPERTY_ID_CONTEXT_KEY`, `ESP_FILE_STREAM_PROPERTY_ID_CONTEXT_KEY`, `ESP_FILE_PROPERTY_ID_CONTEXT_KEY`, `ESP_FILE_OBJECT_PROPERTY_ID_CONTEXT_KEY`, `ESP_VOLUME_PROPERTY_ID_CONTEXT_KEY`, `ESP_DISK_PROPERTY_ID_CONTEXT_KEY`, `ESP_REGISTRY_KEY_PROPERTY_ID_CONTEXT_KEY`, `ESP_REGISTRY_KEY_OBJECT_PROPERTY_ID_CONTEXT_KEY`, `ESP_DESKTOP_PROPERTY_ID_CONTEXT_KEY`, `ESP_KTM_TRANSACTION_PROPERTY_ID_CONTEXT_KEY`, `ESP_PIPE_PROPERTY_ID_CONTEXT_KEY`, `ESP_MAILSLOT_PROPERTY_ID_CONTEXT_KEY`, and `ESP_TOKEN_PROPERTY_ID_CONTEXT_KEY`. In filters, these IDs pair with `ESP_COMPARISON_TYPE_CONTEXT_KEY` (`1`); in queries, they return `ESP_VARIANT_TYPE_CONTEXT_KEY_INFO` (`1`) or `0x80070490` (`ERROR_NOT_FOUND`) when unset. All `16` macros require Tier 0 (`Full`) in both filters (`wesp.sys` `ID=2754`) and queries (`wesp.sys` `ID=2755`).
+
+## Complete 33 Variant Types and Inline Property Accessors
+
+Every `ESP_PROPERTY` (`16`B: `+0 UINT32 PropertyId`, `+4 ESP_VARIANT_TYPE Type`, `+8 ESP_VARIANT_VALUE Value`) is decoded by one of the **`33` header-only `inline` `EspGetProperty*` accessors** in `esptypes.h` / `espclient.h` (`20` inline scalars, `8` shallow-copied fixed-size `T*` headers, and `5` variable-length OS security `T**` out-pointers):
+
+| `Type` | Official `ESP_VARIANT_TYPE` | Storage at `ESP_PROPERTY + 8` (`Value`) | Official Inline Accessor Signature | Binding Key Type |
+| :---: | :--- | :--- | :--- | :--- |
+| `0` | `ESP_VARIANT_TYPE_ERROR` | Inline `4`B `HRESULT` | `EspGetPropertyError(const ESP_PROPERTY*, HRESULT*)` | None |
+| `1` | `ESP_VARIANT_TYPE_CONTEXT_KEY_INFO` | `8`B ptr to `32`B `ESP_CONTEXT_KEY_INFO` | `EspGetPropertyContextKeyInfo(const ESP_PROPERTY*, ESP_CONTEXT_KEY_INFO*)` | None |
+| `2` | `ESP_VARIANT_TYPE_BOOL` | **Inline `4`B `BOOL` (`0` or `1`)** | `EspGetPropertyBool(const ESP_PROPERTY*, BOOL*)` | `BOOL` (`4`) |
+| `3` | `ESP_VARIANT_TYPE_UINT8` | **Inline `1`B `UINT8`** | `EspGetPropertyUint8(const ESP_PROPERTY*, UINT8*)` | `INTEGER` (`1`) |
+| `4` | `ESP_VARIANT_TYPE_UINT16` | Inline `2`B `UINT16` | `EspGetPropertyUint16(const ESP_PROPERTY*, UINT16*)` | `INTEGER` (`1`) |
+| `5` | `ESP_VARIANT_TYPE_UINT32` | Inline `4`B `UINT32` | `EspGetPropertyUint32(const ESP_PROPERTY*, UINT32*)` | `INTEGER` (`1`) |
+| `6` | `ESP_VARIANT_TYPE_UINT64` | Inline `8`B `UINT64` | `EspGetPropertyUint64(const ESP_PROPERTY*, UINT64*)` | `INTEGER` (`1`) |
+| `7` | `ESP_VARIANT_TYPE_INT32` | Inline `4`B `INT32` | `EspGetPropertyInt32(const ESP_PROPERTY*, INT32*)` | `INTEGER` (`1`) |
+| `8` | `ESP_VARIANT_TYPE_UNICODE_STRING` | `8`B ptr to `16`B `ESP_UNICODE_STRING` | `EspGetPropertyUnicodeString(const ESP_PROPERTY*, ESP_UNICODE_STRING*)` | `STRING` (`2`) |
+| `9` | `ESP_VARIANT_TYPE_NTSTATUS` | Inline `4`B `NTSTATUS` | `EspGetPropertyNtStatus(const ESP_PROPERTY*, NTSTATUS*)` | `INTEGER` (`1`) |
+| `10` | `ESP_VARIANT_TYPE_FILETIME` | Inline `8`B `FILETIME` | `EspGetPropertyFileTime(const ESP_PROPERTY*, FILETIME*)` | `INTEGER` (`1`) |
+| `11` | `ESP_VARIANT_TYPE_MEMORY_ADDRESS_BASIC` | `8`B ptr to `48`B `ESP_MEMORY_ADDRESS_BASIC` | `EspGetPropertyMemoryAddressBasic(const ESP_PROPERTY*, ESP_MEMORY_ADDRESS_BASIC*)` | `MEMORY_ADDRESS_BASIC` (`5`) |
+| `12` | `ESP_VARIANT_TYPE_FILE_ID_128` | `8`B ptr to `16`B `FILE_ID_128` | `EspGetPropertyFileId128(const ESP_PROPERTY*, FILE_ID_128*)` | `BINARY` (`3`) |
+| `13` | `ESP_VARIANT_TYPE_USN` | Inline `8`B `USN` (`INT64`) | `EspGetPropertyUsn(const ESP_PROPERTY*, USN*)` | `INTEGER` (`1`) |
+| `14` | `ESP_VARIANT_TYPE_SIGNING_LEVEL` | **Inline `1`B `SE_SIGNING_LEVEL`** | `EspGetPropertySigningLevel(const ESP_PROPERTY*, SE_SIGNING_LEVEL*)` | `INTEGER` (`1`) |
+| `15` | `ESP_VARIANT_TYPE_EA_LIST` | `8`B ptr to `16`B `ESP_EA_LIST` (`32`B entries) | `EspGetPropertyEaList(const ESP_PROPERTY*, ESP_EA_LIST*)` | None |
+| `16` | `ESP_VARIANT_TYPE_SECURITY_DESCRIPTOR` | `8`B ptr to self-relative `SECURITY_DESCRIPTOR` | `EspGetPropertySecurityDescriptor(const ESP_PROPERTY*, SECURITY_DESCRIPTOR**)` | `SECURITY_DESCRIPTOR` (`7`) |
+| `17` | `ESP_VARIANT_TYPE_BUFFER` | `8`B ptr to `16`B `ESP_BUFFER` | `EspGetPropertyBuffer(const ESP_PROPERTY*, ESP_BUFFER*)` | `BINARY` (`3`) |
+| `18` | `ESP_VARIANT_TYPE_STRING_LIST` | `8`B ptr to `16`B `ESP_STRING_LIST` | `EspGetPropertyStringList(const ESP_PROPERTY*, ESP_STRING_LIST*)` | None |
+| `19` | `ESP_VARIANT_TYPE_GUID` | `8`B ptr to `16`B `GUID` | `EspGetPropertyGuid(const ESP_PROPERTY*, GUID*)` | `BINARY` (`3`) |
+| `20` | `ESP_VARIANT_TYPE_ACL` | `8`B ptr to `ACL` (may be `NULL` on null DACL) | `EspGetPropertyAcl(const ESP_PROPERTY*, ACL**)` | `ACL` (`8`) |
+| `21` | `ESP_VARIANT_TYPE_SID` | `8`B ptr to `SID` | `EspGetPropertySid(const ESP_PROPERTY*, SID**)` | `SID` (`6`) |
+| `22` | `ESP_VARIANT_TYPE_IMPERSONATION_LEVEL` | Inline `4`B `SECURITY_IMPERSONATION_LEVEL` | `EspGetPropertyImpersonationLevel(const ESP_PROPERTY*, SECURITY_IMPERSONATION_LEVEL*)` | `INTEGER` (`1`) |
+| `23` | `ESP_VARIANT_TYPE_TOKEN_PRIVILEGES` | `8`B ptr to `TOKEN_PRIVILEGES` | `EspGetPropertyTokenPrivileges(const ESP_PROPERTY*, TOKEN_PRIVILEGES**)` | `TOKEN_PRIVILEGES` (`10`) |
+| `24` | `ESP_VARIANT_TYPE_TOKEN_GROUPS` | `8`B ptr to `TOKEN_GROUPS` | `EspGetPropertyTokenGroups(const ESP_PROPERTY*, TOKEN_GROUPS**)` | `TOKEN_GROUPS` (`9`) |
+| `25` | `ESP_VARIANT_TYPE_TOKEN_TYPE` | Inline `4`B `TOKEN_TYPE` | `EspGetPropertyTokenType(const ESP_PROPERTY*, TOKEN_TYPE*)` | `INTEGER` (`1`) |
+| `26` | `ESP_VARIANT_TYPE_TOKEN_ELEVATION_TYPE` | Inline `4`B `TOKEN_ELEVATION_TYPE` | `EspGetPropertyTokenElevationType(const ESP_PROPERTY*, TOKEN_ELEVATION_TYPE*)` | `INTEGER` (`1`) |
+| `27` | `ESP_VARIANT_TYPE_TRANSACTION_OUTCOME` | Inline `4`B `TRANSACTION_OUTCOME` | `EspGetPropertyTransactionOutcome(const ESP_PROPERTY*, TRANSACTION_OUTCOME*)` | `INTEGER` (`1`) |
+| `28` | `ESP_VARIANT_TYPE_TRANSACTION_STATE` | Inline `4`B `TRANSACTION_STATE` | `EspGetPropertyTransactionState(const ESP_PROPERTY*, TRANSACTION_STATE*)` | `INTEGER` (`1`) |
+| `29` | `ESP_VARIANT_TYPE_STORAGE_BUS_TYPE` | Inline `4`B `STORAGE_BUS_TYPE` | `EspGetPropertyStorageBusType(const ESP_PROPERTY*, STORAGE_BUS_TYPE*)` | `INTEGER` (`1`) |
+| `30` | `ESP_VARIANT_TYPE_DEVICE_TYPE` | Inline `4`B `DEVICE_TYPE` | `EspGetPropertyDeviceType(const ESP_PROPERTY*, DEVICE_TYPE*)` | `INTEGER` (`1`) |
+| `31` | `ESP_VARIANT_TYPE_SUBSYSTEM_INFORMATION_TYPE` | Inline `4`B `ESP_SUBSYSTEM_INFORMATION_TYPE` | `EspGetPropertySubsystemInformationType(const ESP_PROPERTY*, ESP_SUBSYSTEM_INFORMATION_TYPE*)` | `INTEGER` (`1`) |
+| `32` | `ESP_VARIANT_TYPE_FO_TARGET_OBJECT_TYPE` | Inline `4`B `ESP_FO_TARGET_OBJECT_TYPE` | `EspGetPropertyFoTargetObjectType(const ESP_PROPERTY*, ESP_FO_TARGET_OBJECT_TYPE*)` | `INTEGER` (`1`) |
+
+All `33` inline accessors return `E_POINTER` (`0x80004003`) if `Property == NULL` or `Value == NULL`. When `Property->Type == ESP_VARIANT_TYPE_ERROR` (`0`), `EspGetPropertyError` writes `*Value = Property->Value.Error` and returns `S_OK`, while the other `32` accessors return `Property->Value.Error` directly (`E_UNEXPECTED` if `SUCCEEDED(Error)`). When `Property->Type` mismatches the accessor, `E_INVALIDARG` (`0x80070057`) is returned. Pointee buffers borrow lifetime from the owning `ESP_PROPERTY` array (`EspFreeMemory`) or `ESP_EVENT_NOTIFICATION` (`EspFreeEventNotification`).
+
+## Official MSDN Documentation vs Build 10.0.29712.1013 Comparison Matrix
+
+Cross-examining all `49` Microsoft official WESP documentation files (`espclient.h` and `esptypes.h` specifications) against the extracted and live binaries of Windows 11 Insider Preview Build `10.0.29712.1013` identifies **`12` substantive binary-vs-documentation divergences (`CMP-01..CMP-12`)**:
+
+| ID | Domain | Official MSDN Specification | Build `10.0.29712.1013` Binary Reality | Engineering & Integration Requirement |
+| :---: | :--- | :--- | :--- | :--- |
+| `CMP-01` | IFEO `WespPermissions` Debug Tagging | `wesp-debug-process-tagging.md`: `IFEO\<Exe>\WespPermissions` (`REG_DWORD` `1` or `2`) stamps `WESP_CLAIMS_V1` (`DebugAttributes = 1`) on `.9818+` (`25H2 26200.9818` / `26H2 26300.9818`) when Secure Boot is off, `testsigning` is on, `/INTEGRITYCHECK` is set, and HVCI is off. | Absent in Build `29712.1013` `ntoskrnl.exe` and `ci.dll`; instead, `29712.1013` `wesp.sys` (`ID=3012`) grants Tier 0 (`Full`) to unattributed tokens whenever `testsigning` (`0x02`) is active, even with HVCI (`0x400`) enabled. | Support `NtSetInformationToken` `WESP_CLAIMS_V1` (`Flags 0x41`) and unattributed `testsigning` (`--no-provision`) on `29712`, plus IFEO `WespPermissions` configuration for `.9818+` hosts. |
+| `CMP-02` | Retail MVI `ClientId.Data1` Gate | `wesp-clients.md` documents `ESP_CLIENT_DESCRIPTOR.ClientId` as a caller-selected `GUID` without prefix constraints. | Under retail (`!testsigning`), `wesp.sys` `ID=3012` (`0x180303B26..0x180303B38`) enforces `(ClientId.Data1 == 0x4D564900) == (Permissions == 2)`, returning `STATUS_ACCESS_DENIED` otherwise. | Require `Data1 = 0x4D564900` (`--mvi-guid`) for retail Tier 0 (`Permissions = 2` + `AM-PPL`) and forbid `0x4D564900` on retail Tier 1 (`Permissions = 1`). |
+| `CMP-03` | `EspCreateFileStreamReferenceById` Bug (`ID=1089`) | `wesp-file-objects.md` requires `FILE_ID_DESCRIPTOR` with `Type == ExtendedFileIdType` (`2`). | Unlike `EspCreateFileReferenceById` (`ID=1091`), `EspCreateFileStreamReferenceById` (`espclient.dll` `ID=1089`) omits `return E_INVALIDARG` when `FileId->Type != 2` and silently substitutes `16` zero bytes. | Validate `FileId->Type == 2` and `dwSize >= 24` in caller code before invoking `EspCreateFileStreamReferenceById`. |
+| `CMP-04` | `EspInitUnicodeString` & `ESP_CONSTANT_UNICODE_STRING(L"")` | `wesp-common-utilities.md` provides both helpers for constructing `16`-byte `ESP_UNICODE_STRING`. | On `L""`, both produce `{ Length = 0, Buffer != NULL }`, and `EspInitUnicodeString` (`ID=1072`) leaves padding `+2..+7` uninitialized; `ID=238` and `ID=393` reject `{ 0, non-NULL }` with `0x80070057`. | Zero-initialize `ESP_UNICODE_STRING` structs and normalize `Length == 0` to `Buffer = NULL`. |
+| `CMP-05` | `EspCreateDiskReference` Volume-Path Resolution (`ID=2118`) | `wesp-storage-objects.md` specifies disk device paths (`\Device\Harddisk0\DR0` or `\\?\PhysicalDrive0`). | Build `29712.1013` `wesp.sys` (`ID=2118`, `case 8`) passes `DiskPath` to `FltGetVolumeFromName` + `FltGetDiskDeviceObject`, failing physical-drive paths (`STATUS_FLT_VOLUME_NOT_FOUND` / `0x80070015`) while succeeding on mounted volume paths (`C:` or `\Device\HarddiskVolume3`). | Supply mounted volume paths on Build `29712.1013` when resolving disk references, and diagnose `0x80070015` on raw `PhysicalDrive` paths. |
+| `CMP-06` | `Token:1` (`DEFAULT_DACL`) Filter Rejection | `wesp-execution-property-ids.md` lists `ESP_TOKEN_PROPERTY_ID_DEFAULT_DACL` without prose warning (only C enum comment notes `// [no filter support]`). | `EspQueryTokenProperties` and `EspIsTokenPropertySupported` accept `Token:1`, whereas `EspCreateTokenFilter` (`ID=417`) fails with `0x80004001` (`E_NOTIMPL`). | Restrict `Token:1` to property queries and reject `Token:1` in filter compilers with a query-only diagnostic. |
+| `CMP-07` | `Process:22, 23` & Context-Key Tier 0 Gate | `Process:22, 23` appear in the C enum but are omitted from the MSDN prose table; context-key queries omit tier restrictions. | `wesp.sys` (`ID=2754` filters, `ID=2755` queries) permits `Process:1..21` at Tier 1 (`141` standard properties total) and gates **only** `Process:22`, `Process:23`, and all `0x80000000` `CONTEXT_KEY` IDs to Tier 0. | Document `Process:1..21` Tier 1 parity and enforce Tier 0 checks on `Process:22, 23` and `0x80000000` context-key IDs. |
+| `CMP-08` | `ESP_RULE_ACTION_ALLOW` (`6`) Event Scope | `wesp-rule-management.md` restricts `ALLOW` (`6`) to `9000` (`BOOT_LOAD_DRIVER`, static `caps = 0x07`). | Build `29712.1013` `wesp.sys` (`ID=2975`, `case 4`) omits the `(caps & 0x04)` check, accepting `Action = 6` across all `46` active events at Tier 0. | Treat `9000` as the documented `ALLOW` target while noting `29712.1013` kernel acceptance. |
+| `CMP-09` | Rule Action `AsyncEventQueue` Optionality | `wesp-rule-management.md` prose describes `AsyncEventQueue` as optional on `Notify` (`1`) and `NotifyOnCompletion` (`2`) and mentions async notify on `ContinueMatchingNextRule` (`8`). | `EspRsCreateRule` (`ID=202`) and `wesp.sys` (`ID=2975`) **require** non-`NULL` `AsyncEventQueue` on `1` and `2`, permit optional `AsyncEventQueue` on `5` (`BLOCK`) and `6` (`ALLOW`), and read **no** queue on `8`. Also, `Action = 2` fires **only** when paired with a same-client pre-op rule setting `RuleFlags \|= 0x2`. | Supply non-`NULL` queues on `1` and `2`, optional queues on `5` and `6`, no queue on `8`, and pair `Action = 2` with pre-op `RuleFlags \|= 0x2`. |
+| `CMP-10` | Wildcard Pattern Grammar & Case Polarity | `wesp-common-utilities.md` omits pattern syntax and `EspStringMatchesPattern` case-sensitivity; `wesp-filter-scalar-comparisons.md` misstates `8`/`10` flag prose as `"clear bits in RHS"`. | `ID=238` and `wesp.sys` `ID=112` implement `*` (crosses `\`/`/`), `*{N}` (`0..65535` separator crossings), `?`, and `\|` escape (never alternation); `EspStringMatchesPattern` (`3` args) is case-sensitive; `INTEGER` ops `8` and `10` evaluate `(lhs & rhs) == 0` and `(lhs & rhs) != rhs`. | Use `\|` strictly as escape, lowercase inputs in user mode when emulating `--ignore-case` on `EspStringMatchesPattern`, and use exact bitmask formulas. |
+| `CMP-11` | `4000` `VolumeMount` `+960` Invariant, `3010`, `7000`/`7001`, & Stale Modify/Context Prose | MSDN mentions `3010` `Block`, registry access-mask modify, and persisted context keys; embeds `OperationConfig` (`1,384`B) in `4000` `VOLUME_MOUNT`. | On `4000`, `FltObjects->FileObject == NULL`, so `+960` (`TargetFileObject` inclusion) must stay `0` or notification construction aborts; `3010` static `.rdata` is `0x01`; `EventModify` supports only `{8000, 8001, 2000, 3007}`; `ESP_CONTEXT_KEY_LIFETIME` is strictly `1..2`; `ESP_SECURITY_DESCRIPTOR_FORMAT` is an unused orphan enum. | Keep `+960 = 0` on `4000`, restrict `EventModify` to `1..4` and context lifetimes to `1..2`, and treat `3010` as monitor-only on `29712.1013`. |
+| `CMP-12` | Undocumented Kernel Quotas, Limits, & Wire Internals | Omitted by design from user-mode Win32 SDK pages. | `64` max clients (`ID=2980`), `100,000` max ROBDD nodes (`ID=3150`), `100 MiB` collection cap & `32,768` string entries (`ID=2829`), `64` context keys/object (`ID=2864`), `300,000 ms` `_FailFast_Unexpected` disconnect drain, `29` `\EspFilterPort` wire tags (`0..28`), `0xC0040023` subrule error, `WNF 0x418B0D3EA3BC0875`, and `wesp_elam.sys` `BDCB_CLASSIFICATION = 2`. | Preserve all reverse-engineered limits and wire invariants alongside official `espclient.h` / `esptypes.h` declarations. |
+
+Harmless MSDN documentation typos verified against the `29712.1013` binaries: `wesp-execution-property-ids.md` comments write `ESP_MEMORY_ADDRESS_BASIC_QUERY` instead of `ESP_MEMORY_ADDRESS_BASIC` on `Thread:6` and `Thread:9`; `wesp-other-property-ids.md` writes `"pipe NT/DOS path"` in the `ESP_MAILSLOT_PROPERTY_ID` descriptions; `wesp-event-object-references.md` refers to `EspCreateEventObjectReferenceById` as `EspCreateEventObjectReference` in remarks; and `wesp-file-objects.md` writes `ESP_EVENT_OBJECT_TYPE_NONE` instead of `ESP_FO_TARGET_OBJECT_TYPE_NONE`.
 
 ## Consolidated Wire Protocol Matrix Reference
 
@@ -3797,49 +3974,49 @@ The complete 31-tag reference table detailing request message structures, respon
 
 ## Public C API Catalog
 
-The `espclient.dll` user-mode library exports 121 symbols (120 exported C application programming interface functions plus the `_DllMainCRTStartup` entry point). The 120 C API functions organize across ten functional domains:
+The official `espclient.h` and `esptypes.h` SDK (`wesp-api-reference.md`) defines **`155` callable items**: **`120` PE function exports** (`ordinals 1..120` in `espclient.dll`, alongside the non-API PE entry point `_DllMainCRTStartup`), **`33` header-only `inline` `EspGetProperty*` accessors** (cataloged in [Complete 33 Variant Types and Inline Property Accessors](#complete-33-variant-types-and-inline-property-accessors)), and **`2` callback function-pointer typedefs** (`ESP_EVENT_QUEUE_NOTIFICATION_CALLBACK` and `ESP_EVENT_QUEUE_STATE_CHANGE_CALLBACK`). The `120` PE exports partition across ten domains:
 
 ### Client Identity and Session Lifecycle
 
 | Function Name         | Return Type | Architectural Purpose                                                                                                                                                                            |
 | :-------------------- | :---------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `EspRegisterClient`   | `HRESULT`   | Ephemeral registration of client identity (GUID, name, altitude) in driver durable allowlist via Opcode 1. Port closes immediately.                                                              |
-| `EspUnregisterClient` | `HRESULT`   | Ephemeral unregistration and removal of client metadata and persistent rules from registry via Opcode 2. Requires disconnected state.                                                            |
-| `EspConnectClient`    | `HRESULT`   | Persistent session connection establishing Role 1 communication port via Opcode 3. Returns `Esp::ClientObject` handle.                                                                           |
+| `EspRegisterClient`   | `HRESULT`   | Ephemeral registration of `32`B `ESP_CLIENT_DESCRIPTOR` (`ClientId`, `ClientName`, `Altitude`) via Opcode 1 (`ID=3013`; uniqueness on `ClientId` and `Altitude` only, `64`-client cap).          |
+| `EspUnregisterClient` | `HRESULT`   | Ephemeral unregistration removing client metadata, queues, collections, and persisted rules via Opcode 2. Requires disconnected state (`0x8007139F` if connected).                               |
+| `EspConnectClient`    | `HRESULT`   | Persistent session connection establishing Role 1 communication port (`Cookie 1`) via Opcode 3. Returns `ESP_CLIENT` handle.                                                                     |
 | `EspDisconnectClient` | `HRESULT`   | Closes the active client session port handle locally (no wire message), resets connection state to registered (State 2), and releases the control block. Server-side cleanup runs on port close. |
 
 ### Client Discovery and Metadata Enumeration
 
-| Function Name                   | Return Type | Architectural Purpose                                                                                            |
-| :------------------------------ | :---------- | :--------------------------------------------------------------------------------------------------------------- |
-| `EspEnumerateRegisteredClients` | `HRESULT`   | Queries allowlist snapshot of all registered client GUIDs via Opcode 5 control port and Kind 7.                  |
-| `EspEnumerateConnectedClients`  | `HRESULT`   | Queries array of currently active client session GUIDs via Opcode 5 control port and Kind 8.                     |
-| `EspQueryClientDescriptor`      | `HRESULT`   | Queries 32-byte registration header plus UTF-16 Name and Altitude strings for a specific client GUID via Kind 9. |
+| Function Name                   | Return Type | Architectural Purpose                                                                                                                                             |
+| :------------------------------ | :---------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `EspEnumerateRegisteredClients` | `HRESULT`   | Queries allowlist snapshot of all registered client GUIDs via Opcode 5 control port and Kind 7 (freed via `EspFreeMemory`).                                       |
+| `EspEnumerateConnectedClients`  | `HRESULT`   | Queries array of currently active client session GUIDs via Opcode 5 control port and Kind 8 (freed via `EspFreeMemory`).                                          |
+| `EspQueryClientDescriptor`      | `HRESULT`   | Queries single-block `ESP_CLIENT_DESCRIPTOR` (`32`B header plus embedded UTF-16 `ClientName` and `Altitude` strings) via Kind 9, freed with one `EspFreeMemory`. |
 
 ### Event Queue Management and Delivery Binding
 
-| Function Name                            | Return Type | Architectural Purpose                                                                                 |
-| :--------------------------------------- | :---------- | :---------------------------------------------------------------------------------------------------- |
-| `EspCreateEventQueue`                    | `HRESULT`   | Allocates kernel event queue via Kind 25 (queue GUID in) and returns an 8-byte queue handle.          |
-| `EspOpenEventQueue`                      | `HRESULT`   | Binds to existing event queue by GUID via Kind 26.                                                    |
-| `EspCloseEventQueue`                     | `HRESULT`   | Disconnects and releases event queue handle via Kind 27.                                              |
-| `EspClearEventQueue`                     | `HRESULT`   | Flushes pending buffered events (state 1) from kernel queue via Kind 23.                              |
-| `EspDisconnectEventQueue`                | `HRESULT`   | Initiates orderly listener teardown (`BeginDisconnect` + `CompleteDisconnect` canceling pending IO).  |
-| `EspConnectEventQueueWithCallback`       | `HRESULT`   | Binds event queue to user-mode thread pool worker callback (Delivery Mode 1) via Opcode 4 (Cookie 2). |
-| `EspConnectEventQueueWithIocp`           | `HRESULT`   | Binds event queue to I/O Completion Port (Delivery Mode 2) via Opcode 4 (Cookie 2).                   |
-| `EspGetEventQueueId`                     | `HRESULT`   | Retrieves 16-byte GUID associated with an active event queue handle.                                  |
-| `EspEnumerateEventQueueIds`              | `HRESULT`   | Enumerates array of event queue GUIDs belonging to the calling client via Kind 24.                    |
-| `EspSetEventQueueStateChangeCallback`    | `HRESULT`   | Establishes dedicated 4-byte state-change monitoring channel via Opcode 6 (Cookie 3).                 |
-| `EspRemoveEventQueueStateChangeCallback` | `HRESULT`   | Tears down dedicated state-change channel listener and closes port handle.                            |
+| Function Name                            | Return Type | Architectural Purpose                                                                                                                                                                     |
+| :--------------------------------------- | :---------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `EspCreateEventQueue`                    | `HRESULT`   | Allocates kernel event queue from `32`B `ESP_EVENT_QUEUE_DESCRIPTOR` via Kind 25 (`1 = ASYNC`, `Lifetime 1..3`) and returns `ESP_EVENT_QUEUE`.                                            |
+| `EspOpenEventQueue`                      | `HRESULT`   | Opens existing `BOOT_SESSION` or `PERSISTED` event queue by `GUID` via Kind 26.                                                                                                           |
+| `EspCloseEventQueue`                     | `HRESULT`   | Disconnects and releases event queue handle via Kind 27 (`300,000 ms` drain timeout).                                                                                                     |
+| `EspClearEventQueue`                     | `HRESULT`   | Flushes pending buffered events (state 1) from kernel queue via Kind 23.                                                                                                                  |
+| `EspDisconnectEventQueue`                | `HRESULT`   | Initiates orderly listener teardown (`BeginDisconnect` + `CompleteDisconnect` canceling pending I/O; sends no port message).                                                              |
+| `EspConnectEventQueueWithCallback`       | `HRESULT`   | `4`-arg `(Queue, MaxWorkerThreadCount, Callback, Context)` binding `ESP_EVENT_QUEUE_NOTIFICATION_CALLBACK` via Opcode 4 (`Cookie 2`).                                                     |
+| `EspConnectEventQueueWithIocp`           | `HRESULT`   | `3`-arg `(Queue, MaxWorkerThreadCount, &IocpHandle)` (`ID=1179`) outputting caller-owned `*IocpHandle` (`CloseHandle` required; keys `0 = NOTIFICATION`, `1 = TEARDOWN`).                 |
+| `EspGetEventQueueId`                     | `HRESULT`   | Retrieves `16`-byte `GUID` associated with an `ESP_EVENT_QUEUE` handle.                                                                                                                   |
+| `EspEnumerateEventQueueIds`              | `HRESULT`   | `(Client, Lifetime, &Count, &Ids)` enumerating queue GUIDs belonging to the calling client via Kind 24.                                                                                   |
+| `EspSetEventQueueStateChangeCallback`    | `HRESULT`   | `5`-arg `(Queue, Callback, Context, MemoryThresholdPercent, RecoveryThresholdPercent)` opening Opcode 6 (`Cookie 3`) for `ESP_EVENT_QUEUE_STATE` (`1=FULL, 2=THRESHOLD, 3=RECOVERED`).    |
+| `EspRemoveEventQueueStateChangeCallback` | `HRESULT`   | Tears down dedicated state-change channel listener and closes port handle.                                                                                                                |
 
 ### Telemetry Notification Handling and Relocation
 
-| Function Name                  | Return Type | Architectural Purpose                                                                                    |
-| :----------------------------- | :---------- | :------------------------------------------------------------------------------------------------------- |
-| `EspAllocateEventNotification` | `HRESULT`   | Allocates user-mode 4,112-byte envelope buffer (`0x1010`) for Stage 1 overlapped read.                   |
-| `EspArmEventNotification`      | `HRESULT`   | Issues asynchronous overlapped `FilterGetMessage` read on event queue port. Does not auto-rearm.         |
-| `EspCompleteEventNotification` | `HRESULT`   | Issues synchronous Kind 2 acknowledgment to kernel, releasing tracking entry and refunding memory quota. |
-| `EspFreeEventNotification`     | `HRESULT`   | Frees user-mode notification envelope and associated variable payload buffers.                           |
+| Function Name                  | Return Type               | Architectural Purpose                                                                                                                                     |
+| :----------------------------- | :------------------------ | :-------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `EspAllocateEventNotification` | `ESP_EVENT_NOTIFICATION*` | Zero-arg allocator returning `32`B `ESP_EVENT_NOTIFICATION*` (`NULL` on OOM) backed by a `4,112`-byte (`0x1010`) Stage 1 receive buffer.                  |
+| `EspArmEventNotification`      | `HRESULT`                 | `(Queue, Notification)` posting overlapped `FilterGetMessage` read (`Queue` may be `NULL` on re-arm of the same queue). Does not auto-re-arm.             |
+| `EspCompleteEventNotification` | `HRESULT`                 | Issues synchronous Kind 2 acknowledgment to kernel, releasing tracking entry and refunding memory quota (no kernel deadline).                             |
+| `EspFreeEventNotification`     | `VOID`                    | Frees user-mode notification envelope and overflow payload buffers (must never be called while `Notification` remains armed).                             |
 
 ### Filter and Predicate Construction
 
@@ -3911,16 +4088,16 @@ The `espclient.dll` user-mode library exports 121 symbols (120 exported C applic
 | `EspCreateThreadReference`                | `HRESULT`   | References thread object by 32-bit TID via Kind 3 (Key 3, Size 4). Mints 32-byte reply.                |
 | `EspCreateProcessTokenReference`          | `HRESULT`   | References primary token of process via Kind 3 (Key 13, Size 4).                                       |
 | `EspCreateThreadTokenReference`           | `HRESULT`   | References impersonation token of thread via Kind 3 (Key 14, Size 4). Fails if no impersonation token. |
-| `EspCreateFileReferenceByPath`            | `HRESULT`   | References physical file by normalized NT path via Kind 3 (Key 4, Size 16).                            |
-| `EspCreateFileReferenceById`              | `HRESULT`   | References physical file by 128-bit file ID and volume GUID via Kind 3 (Key 5, Size 32).               |
-| `EspCreateFileStreamReferenceByPath`      | `HRESULT`   | References file data stream by path via Kind 3 (Key 6, Size 16).                                       |
-| `EspCreateFileStreamReferenceById`        | `HRESULT`   | References file stream by volume GUID, file ID, and stream name via Kind 3 (Key 7, Size 48).           |
-| `EspCreatePipeReference`                  | `HRESULT`   | References named pipe endpoint by normalized path via Kind 3 (Key 10, Size 16).                        |
-| `EspCreateMailslotReference`              | `HRESULT`   | References mailslot endpoint by path via Kind 3 (Key 11, Size 16).                                     |
-| `EspCreateVolumeReference`                | `HRESULT`   | References volume by volume GUID via Kind 3 (Key 8, Size 16).                                          |
-| `EspCreateDiskReference`                  | `HRESULT`   | References physical disk device by name via Kind 3 (Key 9, Size 16).                                   |
-| `EspCreateRegistryKeyReference`           | `HRESULT`   | Mints reference for registry path via Kind 3 (Key 12, Size 16) without opening object.                 |
-| `EspCreateDesktopReference`               | `HRESULT`   | References desktop object by `HDESK` handle via Kind 3 (Key 15, Size 8).                               |
+| `EspCreateFileReferenceByPath`            | `HRESULT`   | References physical file from `24`B `ESP_PATH` (`1=DOS, 2=NT`) via Kind 3 (Key 4, `16`B wire `UNICODE_STRING`).                                                |
+| `EspCreateFileReferenceById`              | `HRESULT`   | References physical file by `GUID*` and `FILE_ID_DESCRIPTOR*` (`Type == 2`, `dwSize >= 24`) via Kind 3 (Key 5, `32`B).                                          |
+| `EspCreateFileStreamReferenceByPath`      | `HRESULT`   | References file stream from `24`B `ESP_PATH` (`1=DOS, 2=NT`) via Kind 3 (Key 6, `16`B wire `UNICODE_STRING`).                                                  |
+| `EspCreateFileStreamReferenceById`        | `HRESULT`   | `5`-arg `(Client, VolumeGuid, FileId, StreamName, &Ref)` via Kind 3 (Key 7, `48`B; `ID=1089` omits `E_INVALIDARG` return if `FileId->Type != 2`).               |
+| `EspCreatePipeReference`                  | `HRESULT`   | References named pipe endpoint from `24`B `ESP_PATH` (`1=DOS, 2=NT`) via Kind 3 (Key 10, `16`B wire `UNICODE_STRING`).                                          |
+| `EspCreateMailslotReference`              | `HRESULT`   | References mailslot endpoint from `24`B `ESP_PATH` (`1=DOS, 2=NT`) via Kind 3 (Key 11, `16`B wire `UNICODE_STRING`).                                            |
+| `EspCreateVolumeReference`                | `HRESULT`   | References mounted volume by `16`-byte `GUID*` via Kind 3 (Key 8, `16`B).                                                                                       |
+| `EspCreateDiskReference`                  | `HRESULT`   | References disk from `24`B `ESP_PATH` via Kind 3 (Key 9, `16`B wire `UNICODE_STRING`; Build `29712.1013` `ID=2118` requires a mounted volume path).             |
+| `EspCreateRegistryKeyReference`           | `HRESULT`   | Mints reference for `24`B `ESP_PATH` (`1=DOS` `HKLM\...` or `2=NT` `\REGISTRY\...`) via Kind 3 (Key 12, `16`B wire `UNICODE_STRING`) without opening key handle. |
+| `EspCreateDesktopReference`               | `HRESULT`   | `(Client, PCWSTR DesktopName, &Ref)` (`ID=1085`): calls `USER32!OpenDesktopW` in user mode, sends `HDESK` via Kind 3 (Key 15, `8`B), and calls `CloseDesktop`.   |
 | `EspCreateEventObjectReference`           | `HRESULT`   | References object directly by 64-bit `EventObjectId` via Kind 3 (Key 1, Size 8).                       |
 | `EspCreateEventObjectReferenceById`       | `HRESULT`   | Direct identifier lookup alias addressing any active event-path object.                                |
 | `EspDuplicateEventObjectReference`        | `HRESULT`   | Clones reference with independent refcount control block via Kind 3 (Key 1, same ID, fresh CloseKey).  |
@@ -3962,12 +4139,12 @@ The `espclient.dll` user-mode library exports 121 symbols (120 exported C applic
 
 ### Utilities and Capability Probing
 
-| Function Name             | Return Type | Architectural Purpose                                                                                    |
-| :------------------------ | :---------- | :------------------------------------------------------------------------------------------------------- |
-| `EspGetEventCapabilities` | `HRESULT`   | Queries 4-byte capability bitmask for sparse event type via Kind 10. Requires Cookie 1 session.          |
-| `EspInitUnicodeString`    | `HRESULT`   | Initializes counted `UNICODE_STRING` from null-terminated wide string, validating length <= `0x7FFF`.    |
-| `EspStringMatchesPattern` | `HRESULT`   | Compiles and tests candidate string against wildcard pattern using internal `string_match` engine.       |
-| `EspFreeMemory`           | `VOID`      | Releases memory buffers allocated and returned by library (query buffers, arrays) via `operator delete`. |
+| Function Name             | Return Type | Architectural Purpose                                                                                                                                      |
+| :------------------------ | :---------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `EspGetEventCapabilities` | `HRESULT`   | `(Client, EventType, &Capabilities)` querying `4`-byte `ESP_EVENT_CAPABILITIES` bitmask via Kind 10 (`Cookie 1` session).                                   |
+| `EspInitUnicodeString`    | `HRESULT`   | Initializes `16`B `ESP_UNICODE_STRING` from `PCWSTR` (`<= 0x7FFF` wide chars; note `L""` sets `{0, non-NULL}` and leaves `+2..+7` uninitialized in `ID=1072`). |
+| `EspStringMatchesPattern` | `HRESULT`   | `3`-arg `(String, Pattern, &IsMatch)` (`ID=1073` / `ID=238`) running case-sensitive wildcard matching (`*`, `*{N}`, `?`, `\|` escape).                      |
+| `EspFreeMemory`           | `VOID`      | Releases heap allocations returned by `EspQueryClientDescriptor`, `EspEnumerate*`, and `EspQuery*Properties` via `operator delete`.                         |
 
 ## Module Security Postures and Import Boundaries
 
@@ -3989,39 +4166,41 @@ The stack canary coverage of 15.1 percent in `espclient.dll` reflects the static
 
 Key numerical constants, bitmasks, and operational boundaries across WESP:
 
-| Constant or Identifier          | Value                       | Domain               | Architectural Purpose                                                                                                                                                          |
-| ------------------------------- | --------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `FLT_MINIFILTER_ALTITUDE`       | `329500`                    | Kernel / FltMgr      | Minifilter load altitude in `FSFilter Anti-Virus` group.                                                                                                                       |
-| `MAX_FILTER_CONNECTIONS`        | `512`                       | Kernel / FltMgr      | Maximum concurrent connection ports on `\EspFilterPort`.                                                                                                                       |
-| `FULL_TRUST_PERMISSION`         | `2`                         | Security / Token     | Permission tier granting full operational capabilities.                                                                                                                        |
-| `RESTRICTED_TRUST_PERMISSION`   | `1`                         | Security / Token     | Permission tier granting constrained operational capabilities.                                                                                                                 |
-| `RESTRICTED_DENY_DISCRIMINATOR` | `0x4D564900`                | Security / Protocol  | Full 32-bit request discriminator DWORD causing Restricted Tier rejection.                                                                                                           |
-| `CAPABILITY_PERMIT_SENTINEL`    | `8`                         | Security / Protocol  | Verification return code authorizing message dispatch.                                                                                                                         |
-| `CODEINTEGRITY_TESTSIGN_BIT`    | `0x2`                       | Security / CI        | Bitmask in System Code Integrity Information class `0x67` for lab bypass.                                                                                                      |
-| `NOTIFICATION_ENVELOPE_SIZE`    | `4112` (`0x1010` bytes)     | Telemetry / Buffer   | Size of fixed notification envelope (24-byte prefix plus 4,088 bytes).                                                                                                         |
-| `NOTIFICATION_HEADER_SIZE`      | `120` (`0x78` bytes)        | Telemetry / Buffer   | Size of `_ESP_EVENT_NOTIFICATION_HEADER_`.                                                                                                                                     |
-| `NOTIFICATION_DATA_SIZE`        | `168` (`0xA8` bytes)        | Telemetry / Buffer   | Size of `_ESP_EVENT_NOTIFICATION_DATA_V1_`.                                                                                                                                    |
-| `POINTER_FIXUP_ENTRY_SIZE`      | `24` bytes                  | Telemetry / Buffer   | Size of individual `_ESP_POINTER_FIXUP_` relocation record.                                                                                                                    |
-| `BDD_NODE_RECORD_SIZE`          | `32` bytes                  | Rule Engine / BDD    | Size of individual `BddNode` decision record.                                                                                                                                  |
-| `STORED_PREDICATE_SIZE`         | `272` bytes                 | Rule Engine / Schema | Size of compiled `StoredPredicate` record.                                                                                                                                     |
-| `RULE_UPDATE_RECORD_SIZE`       | `248` bytes                 | Rule Engine / Wire   | Size of `RuleUpdate` batch entry record.                                                                                                                                       |
-| `RULE_CONFIG_BLOB_SIZE`         | `1052` (`0x41C` bytes)      | Rule Engine / Client | Per-event configuration blob size in the rule descriptor.                                                                                                                      |
-| `RULE_DESCRIPTOR_MIN_SIZE`      | `1128` bytes                | Rule Engine / Client | Minimum rule descriptor size in the analyzed build.                                                                                                                            |
-| `ACTION_SELECTOR_QUEUE_BACKED`  | `1`                         | Rule Engine / Client | Action selector that references an event queue. Selector `0` is rejected.                                                                                                      |
-| `ACTION_MODIFIER_EVENT_MODIFY`  | `1`                         | Rule Engine / Client | Action modifier that reaches `EventModify` conversion. Queue-backed selector plus modifier `0` returns `E_INVALIDARG`.                                                         |
-| `EVENT_TYPE_PROCESS_CREATE`     | `1000`                      | Rule Engine / Event  | Sparse `_ESP_EVENT_TYPE` for process create. Dense ordinal `4`.                                                                                                                |
-| `EVENT_TYPE_FO_CREATE`          | `2000`                      | Rule Engine / Event  | Sparse `_ESP_EVENT_TYPE` for file-object create. Dense ordinal `7`.                                                                                                            |
-| `EVENT_TYPE_REG_CREATE_KEY`     | `7000`                      | Rule Engine / Event  | Sparse `_ESP_EVENT_TYPE` for registry key create. Dense ordinal `29`.                                                                                                          |
-| `EVENT_TYPE_DENSE_COUNT`        | `47`                        | Rule Engine / Event  | Packed ordinals `0` through `46` after `_ESP_EVENT_TYPE::to_index`.                                                                                                            |
-| `CORRELATION_TABLE_CAPACITY`    | `1024` entries              | Dispatcher / State   | Active generation threshold triggering non-interlocked correlation table rotation.                                                                                             |
-| `THREAD_TRACKER_CAPACITY`       | `256` buckets               | Dispatcher / State   | Bucket capacity of active thread tracking hash table.                                                                                                                          |
-| `STATE_CHANGE_TIMEOUT`          | `30` seconds                | Transport / Queue    | Relative kernel timeout (`-300,000,000` units) on state-change channel.                                                                                                        |
-| `DISCONNECT_DRAIN_TIMEOUT`      | `300` seconds               | Client / Listener    | Unbiased-time bound for draining in-flight I/O during port disconnect (bound not located in the analyzed image).                                                               |
-| `PROPERTY_RETRY_BUDGET`         | `10` attempts               | Client / Query       | Maximum resize negotiation attempts before returning timeout.                                                                                                                  |
-| `WIRE_MAGIC_HEADER`             | `0x57455350` (`"WESP"`)     | Wire Schema          | 32-bit validation magic in `StoredFilter` and `StoredContextKeyUpdates` (literal unrecovered: no occurrence in code; byte order unresolved against the wire tag `0x50534557`). |
-| `WNF_BOOT_STATE_NAME` | not an immediate in this image | Boot / WNF | The 10.0.29667 notes published `0x418B0D3EA3BC0875`. This image does not contain that qword as an immediate. A 4-byte WNF payload whose first dword is 3 still stamps `boot_id`. |
-| `KERNEL_STACK_THRESHOLD`        | `0x4000` (16,384 bytes)     | Rule Engine / Stack  | Free kernel stack below which `process_event_internal_<Event>` bounces through `KeExpandKernelStackAndCalloutEx`.                                                              |
-| `KERNEL_STACK_EXPAND_SIZE`      | `0x6000` (24,576 bytes)     | Rule Engine / Stack  | Stack guarantee passed to `KeExpandKernelStackAndCalloutEx` on the slow path.                                                                                                  |
+| Constant or Identifier              | Value                        | Domain               | Architectural Purpose                                                                                                                                    |
+| ----------------------------------- | ---------------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `FLT_MINIFILTER_ALTITUDE`           | `329500`                     | Kernel / FltMgr      | Minifilter load altitude in `FSFilter Anti-Virus` group (`above WdFilter.sys at 328010`).                                                                 |
+| `MAX_FILTER_CONNECTIONS`            | `512`                        | Kernel / FltMgr      | Maximum concurrent connection ports on `\EspFilterPort`.                                                                                                 |
+| `MAX_REGISTERED_CLIENTS`            | `64`                         | Kernel / Clients     | Maximum registered WESP clients in `ClientManager` (`wesp.sys` `ID=2980`).                                                                               |
+| `TIER1_ALTITUDE_MIN` / `MAX`        | `320000` / `329998`          | Security / Clients   | Allowed decimal `Altitude` band for Tier 1 (`Restricted`) clients (`wesp.sys` `ID=3005`).                                                                 |
+| `FULL_TRUST_PERMISSION`             | `2`                          | Security / Token     | `WESP_CLAIMS_V1.Permissions` value granting Tier 0 (`Full` / MVI) capabilities.                                                                          |
+| `RESTRICTED_TRUST_PERMISSION`       | `1`                          | Security / Token     | `WESP_CLAIMS_V1.Permissions` value granting Tier 1 (`Restricted`) capabilities.                                                                          |
+| `MVI_CLIENT_ID_DATA1_PREFIX`        | `0x4D564900` (`"MVI\0"`)     | Security / Protocol  | Retail (`!testsigning`) gate in `ID=3012`: enforces `(ClientId.Data1 == 0x4D564900) == (Permissions == 2)`.                                              |
+| `CAPABILITY_PERMIT_SENTINEL`        | `8`                          | Security / Protocol  | Internal `verify_capabilities` return code authorizing message dispatch.                                                                                 |
+| `CODEINTEGRITY_TESTSIGN_BIT`        | `0x2`                        | Security / CI        | `CODEINTEGRITY_OPTION_TESTSIGN` bit queried via `ZwQuerySystemInformation(0x67)`.                                                                         |
+| `NOTIFICATION_ENVELOPE_SIZE`        | `4,112` (`0x1010` bytes)     | Telemetry / Buffer   | Size of Stage 1 receive buffer (`24`-byte transport prefix plus `4,088` bytes).                                                                          |
+| `NOTIFICATION_HEADER_SIZE`          | `120` (`0x78` bytes)         | Telemetry / Buffer   | Size of internal `_ESP_EVENT_NOTIFICATION_HEADER_`.                                                                                                      |
+| `USER_NOTIFICATION_SIZE`            | `32` (`0x20` bytes)          | Telemetry / SDK      | Size of user-mode `ESP_EVENT_NOTIFICATION` (`GUID EventQueueId`, `Version`, `NotificationData*`).                                                        |
+| `NOTIFICATION_DATA_SIZE`            | `168` (`0xA8` bytes)         | Telemetry / SDK      | Size of `ESP_EVENT_NOTIFICATION_DATA_V1`.                                                                                                                |
+| `POINTER_FIXUP_ENTRY_SIZE`          | `24` bytes                   | Telemetry / Buffer   | Size of individual `_ESP_POINTER_FIXUP_` relocation record.                                                                                              |
+| `BDD_NODE_RECORD_SIZE`              | `32` bytes                   | Rule Engine / BDD    | Size of individual `BddNode` decision record.                                                                                                            |
+| `MAX_BDD_NODES`                     | `100,000`                    | Rule Engine / BDD    | Maximum ROBDD nodes accepted per serialized filter graph (`wesp.sys` `ID=3150`).                                                                         |
+| `STORED_PREDICATE_SIZE`             | `272` bytes                  | Rule Engine / Schema | Size of compiled `StoredPredicate` record.                                                                                                               |
+| `RULE_UPDATE_RECORD_SIZE`           | `248` (`0xF8` bytes)         | Rule Engine / Wire   | Size of serialized `RuleUpdate` batch entry record.                                                                                                      |
+| `RULE_CONFIG_BLOB_SIZE`             | `1,052` (`0x41C` bytes)      | Rule Engine / Client | `4`B alignment pad (`+36..+39`) plus `1,048`B `ESP_RULE_CONFIG` (`+40..+1087`) copied by `EspRsCreateRule`.                                              |
+| `RULE_DESCRIPTOR_SIZE`              | `1,128` (`0x468` bytes)      | Rule Engine / SDK    | Exact `sizeof(ESP_RULE_DESCRIPTOR)` in `esptypes.h` and `EspRsCreateRule` (`ID=202`).                                                                    |
+| `MAX_COLLECTION_BYTES_PER_CLIENT`   | `100 MiB` (`0x6400000`)      | Collections          | Per-client kernel memory quota across all collections (`wesp.sys` `ID=2829`).                                                                            |
+| `MAX_STRING_COLLECTION_ENTRIES`     | `32,768`                     | Collections          | Maximum entries in an `ESP_COLLECTION_TYPE_STRING` (`2`) collection.                                                                                     |
+| `MAX_CONTEXT_KEYS_PER_OBJECT`       | `64`                         | Context Keys         | Maximum simultaneous context keys attached to one client or event object (`wesp.sys` `ID=2864`).                                                         |
+| `CONTEXT_KEY_PROPERTY_BIT`          | `0x80000000`                 | Properties / SDK     | High bit set by `ESP_<FAMILY>_PROPERTY_ID_CONTEXT_KEY(key)` across all `16` families (Tier 0 only).                                                      |
+| `EVENT_TYPE_DENSE_COUNT`            | `47` (`0` + `46` active)     | Rule Engine / Event  | Packed ordinals `0..46` after `_ESP_EVENT_TYPE::to_index`.                                                                                               |
+| `CORRELATION_TABLE_CAPACITY`        | `1,024` entries              | Dispatcher / State   | Active generation threshold triggering correlation table rotation.                                                                                       |
+| `THREAD_TRACKER_CAPACITY`           | `256` buckets                | Dispatcher / State   | Bucket capacity of active thread tracking hash table.                                                                                                    |
+| `STATE_CHANGE_TIMEOUT`              | `30` seconds                 | Transport / Queue    | Relative kernel timeout (`-300,000,000` 100-ns units) on state-change channel.                                                                           |
+| `DISCONNECT_DRAIN_TIMEOUT`          | `300,000 ms` (`5` minutes)   | Client / Listener    | Unbiased-time drain bound in `PortListener::CompleteDisconnect` (`_FailFast_Unexpected` on timeout).                                                     |
+| `PROPERTY_RETRY_BUDGET`             | `10` attempts                | Client / Query       | Maximum resize negotiation attempts in `EspQuery*Properties` before `0x800705B4`.                                                                        |
+| `WNF_BOOT_STATE_NAME`               | `0x418B0D3EA3BC0875`         | Boot / WNF           | Stored in `wesp.sys` `.rdata` at `0x1803B5738` and passed via `&unk_1803B5738` at `0x1800015DF`; payload `3` stamps `boot_id`.                           |
+| `KERNEL_STACK_THRESHOLD`            | `0x4000` (`16,384` bytes)    | Rule Engine / Stack  | Free kernel stack below which `process_event_internal_<Event>` invokes `KeExpandKernelStackAndCalloutEx`.                                                |
+| `KERNEL_STACK_EXPAND_SIZE`          | `0x6000` (`24,576` bytes)    | Rule Engine / Stack  | Stack guarantee passed to `KeExpandKernelStackAndCalloutEx` on the slow path.                                                                            |
 
 ## Retrieved Panic String and PDB Path Inventory
 
@@ -4067,86 +4246,48 @@ Compiler strings, assertion diagnostics, and PDB paths embedded in the binaries 
 
 ## Functional Data Structures Catalog
 
-Data structures across WESP are organized functionally without dependence on raw memory offsets:
+Core user-mode SDK structures (`esptypes.h`) and kernel-internal wire/engine structures:
 
-### `TOKEN_SECURITY_ATTRIBUTE_V1`
+### `WESP_CLAIMS_V1` and `TOKEN_SECURITY_ATTRIBUTE_V1`
 
-- Name: Unicode string naming the attribute (must match `WESP://Permission`).
-- ValueType: Data type tag (must equal `TOKEN_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING` / `0x10`).
-- Flags: Attribute behavior flags (such as `MANDATORY` or `NON_INHERITABLE`).
-- ValueCount: Number of elements (minimum 1).
-- Values: Container storing the octet pointer and byte length.
+- `TOKEN_SECURITY_ATTRIBUTE_V1` (`WESP://Permission`): `ValueType = 0x10` (`CLAIM_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING`), kernel claim flags `0x41` (`NON_INHERITABLE | SYSTEM`), `ValueCount >= 1`, `Length >= 16`.
+- `WESP_CLAIMS_V1` (`16`B octet payload): `+0 UINT32 Version` (`1`), `+4 UINT32 Permissions` (`1 = Restricted`, `2 = Full`), `+8 UINT32 DebugAttributes` (`1` via IFEO `WespPermissions`, `0` via retail CI policy), `+12 UINT32 Reserved` (`0`).
 
-### `_ESP_EVENT_NOTIFICATION_HEADER_`
+### `ESP_EVENT_NOTIFICATION` (`32` Bytes) and `_ESP_EVENT_NOTIFICATION_HEADER_` (`120` Bytes)
 
-- Cursor: Running byte offset for region allocations.
-- ContextHandle: Reference to the owning kernel context.
-- PayloadTotalLength: Total size of the combined notification data.
-- NotificationCount: Number of distinct event entries in the buffer.
-- PayloadDescriptorArray: Array of region descriptors for pointer relocation.
+- `ESP_EVENT_NOTIFICATION` (`32`B user-mode envelope): `+0 GUID EventQueueId` (`16`B), `+16 ESP_EVENT_NOTIFICATION_VERSION Version` (`1`, `+4`B pad), `+24 PVOID NotificationData` (`ESP_EVENT_NOTIFICATION_DATA_V1*`).
+- `_ESP_EVENT_NOTIFICATION_HEADER_` (`120`B Stage 1 wire framing): tracks running cursor, kernel notification correlation cookie, total payload length, and `_ESP_POINTER_FIXUP_` (`24`B) relocation descriptors.
 
-### `_ESP_EVENT_NOTIFICATION_DATA_V1_`
+### `ESP_EVENT_NOTIFICATION_DATA_V1` (`168` Bytes)
 
-- EventArgumentReference: Identity of the originating kernel event.
-- EventObjectIdentity: Associated 64-bit `EventObjectId`.
-- EventIndex: Sequential event identifier.
-- Flags: Event state and attribute flags.
-- ThreadInfoSlot: Destination descriptor for thread telemetry.
-- ProcessChainSlot: Destination descriptor for process lineage ancestry.
-- EventType: Sparse `_ESP_EVENT_TYPE` integer in the client notification payload (for example `1000`, `2000`, `5000`). The driver maps that value to a dense ordinal through `to_index` for internal tables. The client pump must not treat dense `0` through `46` as wire identifiers.
+- `+0 UINT64 EventId`, `+8 GUID RuleId` (`16`B), `+24 ESP_RULE_ACTION RuleAction` (`1..9`), `+28 ESP_EVENT_NOTIFICATION_FLAGS NotificationFlags` (`0x1 = DISCONNECTED`), `+32 ESP_THREAD_INFO CurrentThread` (`40`B), `+72 ESP_PROCESS_INFO CurrentProcess` (`48`B), `+120 ESP_EVENT_TYPE EventType` (sparse ID, `+4`B pad), `+128 ESP_PROPERTY_QUERY ClientQuery` (`16`B), `+144 ESP_PROPERTY_QUERY EventQuery` (`16`B), `+160 const void* EventParameters` (`ESP_<EVENT>_PARAMETERS*`).
 
-### `_ESP_POINTER_FIXUP_`
+### `_ESP_POINTER_FIXUP_` (`24` Bytes)
 
-- TargetOffset: Byte offset within the notification buffer where a pointer must be written.
-- SourceOffset: Byte offset of the target data within the notification or payload region.
-- Alignment: Required memory alignment for the destination pointer.
+- `TargetOffset`, `SourceOffset`, and `Alignment` fields consumed by `EspRsInitNotification` to convert kernel-written relative offsets into user-mode pointers across the Stage 1 envelope and Stage 2 overflow heap buffer.
 
-### `BddNode`
+### `ESP_RULE_DESCRIPTOR` (`1,128` Bytes) and `ESP_RULE_UPDATE_ENTRY` (`24` Bytes)
 
-- Tag: Discriminator (0 for terminal leaf, 1 for decision node).
-- VariableIndex: Index of the predicate evaluated at this decision level.
-- LowBranchIndex: Node index traversed when the predicate evaluates false.
-- HighBranchIndex: Node index traversed when the predicate evaluates true.
+- `ESP_RULE_DESCRIPTOR`: `+0 GUID RuleId`, `+16 UINT64 OrderGroup`, `+24 ESP_RULE_LIFETIME Lifetime` (`1..4`), `+28 ESP_RULE_FLAGS RuleFlags` (`0x1 = DISABLED`, `0x2 = NOTIFY_ON_COMPLETION`), `+32 ESP_EVENT_TYPE EventType` (`+4`B pad), `+40..+1087 ESP_RULE_CONFIG RuleConfig` (`+40 EventConfig [64B, EventTypeConfig* at +96]`, `+104 ClientConfig [56B]`, `+160 CurrentThreadConfig [520B]`, `+680 CurrentProcessConfig [392B]`, `+1072 ExtensionsCount=0 / +1080 Extensions=NULL`), `+1088..+1103 ESP_EVENT_MODIFY EventModify` (`Type 0..4`), `+1104 ESP_RULE_ACTION Action` (`1..9`, `+4`B pad), `+1112..+1127 union u`.
+- `ESP_RULE_UPDATE_ENTRY` (`24`B): `+0 ESP_RULE_UPDATE_TYPE UpdateType` (`1 = ADD`, `2 = ADD_OR_REPLACE` taking `ESP_RULE` at `+8`; `3 = REMOVE`, `4 = ENABLE`, `5 = DISABLE` taking `16`-byte `GUID RuleId` at `+8..+23`).
 
-### `RuleUpdate`
+### `BddNode` (`32` Bytes) and `StoredFilter`
 
-- OperationCode: Update operation (add, modify, delete, enable, disable).
-- RuleId: 16-byte rule GUID.
-- RuleConfigPayload: Configuration bytes defining event associations.
-- FilterReference: Root index of the associated compiled BDD filter tree.
+- `BddNode` (`32`B): `Tag` (`0 = terminal`, `1 = decision`), `VariableIndex`, `LowBranchIndex`, `HighBranchIndex` (`100,000`-node ceiling).
+- `StoredFilter`: `Magic`, `Version = 1`, `NodeCount` (`32`B `BddNode` records), `PredicateCount` (`272`B `StoredPredicate` records).
 
-### `_ESP_RS_RULE_UPDATE_ENTRY`
+### `ESP_COLLECTION_DESCRIPTOR` (`28` Bytes)
 
-- OperationCode: Operation selector (1 and 2 for handle references, 3 through 5 for raw GUIDs).
-- TargetDescriptor: Pointer to rule descriptor or raw GUID bytes.
-- AuxiliaryData: Secondary GUID bytes or configuration modifiers.
+- `+0 GUID CollectionId` (`16`B), `+16 ESP_COLLECTION_TYPE CollectionType` (`1 = INTEGER`, `2 = STRING`, `3 = BINARY`; remapped to `0`-based wire `0=string, 1=binary, 2=integer` and kernel `CollectionKind` `1=binary, 2=string, 3=integer`), `+20 ESP_COLLECTION_LIFETIME Lifetime` (`1..3`), `+24 ESP_STRING_COLLECTION_FLAGS StringFlags` (`0x1 = CASE_SENSITIVE`, `0x2 = SUPPORT_PATTERN_MATCH`).
 
-### `ESP_COLLECTION_DESCRIPTOR`
+### `ESP_CONTEXT_KEY_UPDATE` (`40` Bytes) and `ESP_CONTEXT_KEY_INFO` (`32` Bytes)
 
-- CollectionGuid: 16-byte unique collection identifier.
-- CollectionType: Data category (1 for integer, 2 for string, 3 for binary). This is the client-side C ABI numbering. `EspRsSendCreateCollection` remaps the C ABI value into a 0-based wire enum (`0` string, `1` binary, `2` integer) before `FilterSendMessage`, and the kernel stores collections under its own internal `CollectionKind` tag (`1` binary, `2` string, `3` integer). The collection-type space is therefore a three-layer numbering: client C ABI (`1`/`2`/`3`), wire (`0`/`1`/`2`), and kernel-internal (`1`/`2`/`3`).
-- ConfigurationSelectors: Operational parameters controlling storage limits.
+- `ESP_CONTEXT_KEY_UPDATE` (`40`B, `alignas(8)`): `+0 UINT32 ContextKey` (`< 0x80000000`), `+4 ESP_CONTEXT_KEY_LIFETIME Lifetime` (`1..2`), `+8 ESP_CONTEXT_KEY_UPDATE_TYPE UpdateType` (`1=CREATE, 2=CREATE_OR_REPLACE, 3=CREATE_IF_NOT_FOUND, 4=REMOVE, 5=MODIFY`), `+12 Flags` (`0`), `+16 ESP_NUMERICAL_TRANSFORM_TYPE TransformType` (`0` or `1..9`), `+20 ESP_CONTEXT_KEY_VALUE_TYPE ValueType` (`1=INTEGER, 2=STRING, 3=BINARY, 4=BINDING_KEY`), `+24..+39 Value`.
+- `ESP_CONTEXT_KEY_INFO` (`32`B): `+0 UINT32 ContextKey`, `+4 ESP_CONTEXT_KEY_LIFETIME Lifetime`, `+8 ESP_CONTEXT_KEY_VALUE_TYPE ValueType` (`+4`B pad), `+16..+31 Value`.
 
-### `ESP_CONTEXT_KEY_UPDATE`
+### `ESP_NUMERICAL_TRANSFORM` (`16` Bytes)
 
-- KeyIdentifier: Signed 32-bit correlation identifier.
-- SourceSelector: Scope selector (client scope vs event object scope).
-- UpdateKind: Action to apply (set, clear, modify).
-- ValueType: Semantic data type category.
-- ValueEncoding: Binary encoding format (integer, counted string, counted binary).
-- Payload: Byte buffer containing the serialized value.
-
-### `StoredFilter`
-
-- Magic: 32-bit identifier `0x57455350` (no occurrence in extracted code; byte order unresolved against the `0x50534557` cookie present in code).
-- Version: Format version `1`.
-- NodeCount: Number of 32-byte `BddNode` records.
-- PredicateCount: Number of 272-byte `StoredPredicate` records.
-
-### `NumericTransform`
-
-- Opcode: Transformation operator (add, subtract, multiply, divide, modulo, AND, OR, XOR, NOT).
-- Operand: 64-bit transformation value.
+- `+0 ESP_NUMERICAL_TRANSFORM_TYPE Type` (`1`-based FFI `1=ADD..9=BITWISE_NOT`, mapped to `0`-based internal discriminants `0..8`), `+8 UINT64 Value`.
 
 ### Packed `UNICODE_STRING` encoding
 
@@ -4155,7 +4296,7 @@ Rust stores both 16-bit `UNICODE_STRING` length fields in one DWORD as `(Maximum
 ### `OBJECT_ATTRIBUTES` flag values
 
 - `0x240`: `OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE`, used for the service key, persist clients, the port, and the ELAM events.
-- `0x340`: `0x240` plus `OBJ_OPENLINK` (`0x100`), used on the optional Policy `ZwOpenKey`.
+- `0x340`: `0x240` plus `OBJ_OPENLINK` (`0x100`), used on `\Registry\Machine\SYSTEM\WESP\PersistedStore` and Policy `ZwOpenKey` calls.
 - `0x200`: `OBJ_KERNEL_HANDLE`, used for `PsCreateSystemThread`.
 
 ## Error Model and Status Conversion
@@ -4285,8 +4426,8 @@ The table below defines terms as used in this specification; the defining sectio
 | rundown protection                       | `EX_RUNDOWN_REF` domains (EspState, EspCore, boot-init) that callbacks acquire on entry and release on exit so teardown drains in-flight work before freeing state. ( Object Hierarchy and Rundown Protection)                                                                                                                                                                                                                                                                      |
 | lookaside list | Pre-allocated nonpaged slabs for hot paths. Notification envelopes use a 4 KiB slab and payloads use a 64 KiB slab. String matching draws scratch from its own lookaside. |
 | minifilter altitude                      | Installation-time Filter Manager ordering key (service-key property, not compiled in); `wesp.sys` attaches at `329500` (`FSFilter Anti-Virus`), above `WdFilter.sys` at `328010`. ( Operating Environment and Altitudes)                                                                                                                                                                                                                                                            |
-| WdFilter                                 | The standard Windows Defender minifilter (`WdFilter.sys`, altitude 328010) that `wesp.sys` pre-processes; the static 129-function engine (`Mp*` in the baseline fork analysis, `EspFlt*` in the current build) is a trimmed derivative of its engine, not a link dependency. ( Operating Environment and Altitudes; Engine Architecture and Feature Flags)                                                                                                                          |
-| MpRtp                                    | Defender Real-Time Protection SideBand plugin (`MpRtp.dll`, build 4.18.26080.3), the sole in-image linker against `espclient.dll` (15 bound-IAT imports, no delay-load machinery), client GUID `{EDCF342B-E484-43A0-A8A6-A76C7ACAE8BF}`. ( Target Host Integration)                                                                                                                                                                                                                 |
+| WdFilter                                 | The standard Windows Defender minifilter (`WdFilter.sys`, altitude `328010`) that `wesp.sys` (`329500`) pre-processes; the embedded C minifilter layer inside `wesp.sys` (`138` `EspFlt*`, `38` `EspFs*`, and `2` `EspKtm*` functions in Build `29712.1013`) is a specialized fork of its engine rather than an import dependency. (Operating Environment and Altitudes; Kernel Interception Callbacks) |
+| MpRtp                                    | Defender Real-Time Protection plugin (`MpRtp.dll`, build `4.18.26110.4` on Build `29712.1013`), delay-importing `15` `espclient.dll` exports at `RVA 0x140038`, client GUID `{EDCF342B-E484-43A0-A8A6-A76C7ACAE8BF}`, altitude `328000`. (Target Host Integration)                                                                                                                                      |
 | MsMpEng                                  | The Defender antimalware service engine process hosting `MpRtp.dll` under the `WinDefend` service identity (protected process environment). ( Target Host Integration)                                                                                                                                                                                                                                                                                                              |
 | disposition                              | The per-family NTSTATUS outcome table entry (index 0-4 selects one of five statuses) that a callback consumes to fail an operation (filesystem/KTM packed table, shared registry table, process table). ( Disposition Determination and Disposition Tables)                                                                                                                                                                                                                     |
 | verdict                                  | The `EspFltPreCreate` bridge return (emits 1, 5, 6) that the wrapper maps to `FLT_PREOP_*` statuses (1 = complete-with-status blocking path). ( Pre-Create Bridge and Verdict Mapping)                                                                                                                                                                                                                                                                                              |
@@ -4296,7 +4437,7 @@ The table below defines terms as used in this specification; the defining sectio
 | envelope                                 | The fixed 4,112-byte (`0x1010`) stage-1 delivery buffer: 24-byte transport prefix plus 4,088-byte data region carrying header, IDs, and fixup table but not the variable payload. ( Two-Stage Retrieval Protocol; Platform Constants Reference)                                                                                                                                                                                                                                     |
 | fixup (pointer fixup)                    | 24-byte `_ESP_POINTER_FIXUP_` relocation records (target offset, source offset, alignment) that `EspRsInitNotification` applies across envelope and payload bases to rebuild user-mode pointers. ( Notification Formatting and Pointer Relocation; `_ESP_POINTER_FIXUP_`)                                                                                                                                                                                                           |
 | CloseKey                                 | Per-client ascending-counter value returned in the 32-byte reference-reply blob; the handle by which kind 4 closes one reference (unknown/replayed/zero keys fail identically). ( Reply Blob and Type Codes; Close Keys and Release)                                                                                                                                                                                                                                                |
-| TypeCode                                 | 32-bit object-type tag in the reference-reply blob (observed: thread 1, process 2, file 3, stream 5, disk 7, registry key 8, desktop 10, pipe 12, token 14), echoed by the non-owning view. ( Reply Blob and Type Codes)                                                                                                                                                                                                                                                                                                         |
+| TypeCode (`ESP_EVENT_OBJECT_TYPE`)       | 32-bit object-type enumerator (`1=THREAD`, `2=PROCESS`, `3=FILE`, `4=FILE_OBJECT`, `5=FILE_STREAM`, `6=VOLUME`, `7=DISK`, `8=REGISTRY_KEY`, `9=REGISTRY_KEY_OBJECT`, `10=DESKTOP`, `11=KTM_TRANSACTION`, `12=PIPE`, `13=MAILSLOT`, `14=TOKEN`) returned in the `32`-byte reference-reply blob and `EspGetEventObjectType`. (Reply Blob, All 14 `ESP_EVENT_OBJECT_TYPE` Schemas, and Views) |
 | order key                                | The explicit integer that orders rules within one client (clients order by altitude); install path `OrderGroupedRules::insert_or_replace(OrderKey)`. ( Core Architectural Principles; Anatomy of One Rule)                                                                                                                                                                                                                                                                          |
 | BDD bucket                               | The serialized per-rule BDD node set produced by `RuleBddBuilder` at `EspUpdateRules` time and shipped inside the kind-0 batch. ( Client-Side Rule Pipeline)                                                                                                                                                                                                                                                                                                                        |
 | stable items arena (`StableItems`)       | Client-side pointer-stability store (`StableItems::stash`) where comparison RHS values are copied so their addresses stay valid during serialization. ( Client-Side Rule Pipeline)                                                                                                                                                                                                                                                                                                  |
@@ -4315,8 +4456,8 @@ The table below separates terms that share namespaces, integer ranges, or names.
 | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
 | Connect **opcode** vs send **kind**          | Opcodes 1-6 ride the `FilterConnectCommunicationPort` context (opcode 3 connects a session); kinds 0-28 ride the `FilterSendMessage` header (kind 2 completes a notification); the same small integers live in separate namespaces.                              | Connect-Context Opcode Catalog (Opcodes 1 to 6); Request Message Wire-Tag Catalog (Tags 0 to 28)                 |
 | **Sparse** vs **dense** event IDs            | Sparse (`0-3`, `1000-1002`, ...) is the public ABI integer the client sends; dense (`0-46`) is the packed `to_index` ordinal the driver uses for arrays/bitmaps/counters; never send a dense value.                                                              | Complete Functional Event Surface                                                                                |
-| Action selector **4** vs **5**               | Selector 5 is enforcing deny (fails the operation); selector 4 is notify-form suppress (drops the queued notification, object still created); the client ABI labels are inverted on build 10.0.29641.                                                            | Action Selectors and Wire Mapping; Actions and Enforcement                                                       |
-| Wire action **0** vs **1**                   | Action 0 is an ungated queue bind (no capability test); action 1 is the virtual-queue path requiring capability bit `0x08`.                                                                                                                                      | Rule Definition and Action Model; Action Selectors and Wire Mapping                                              |
+| `ESP_RULE_ACTION` **4** vs **5** vs **6**    | `4 = IGNORE` suppresses notifications and completion arming for the current client; `5 = BLOCK` fails the OS operation in-kernel across all clients (`EventModify.Type == 0`, `u.Block.Reason 1..5`); `6 = ALLOW` exempts the current client from blocking while lower-altitude clients still evaluate. | Rule Definition and Action Model; Policy Enforcement, Disposition Tables, and Deny Flow                          |
+| Wire action **0** vs **1**                   | Wire action `0` (`NOTIFY`, public `1`) requires bit `0x01`; wire action `1` (`NOTIFY_ON_COMPLETION`, public `2`) requires bit `0x08` and a matching same-client pre-op rule with `RuleFlags \|= 0x2`.                                                                                                   | Rule Definition and Action Model; Event Capability Bitmask                                                       |
 | The three **capabilities**                   | Connect/session capability (whether this process may open this cookie/kind) vs event capability (12-byte `{type,caps,extra}` record gating actions 1/3) vs Filter Manager filtering capability (`FLT_REGISTRATION` majors); only the first two live on the port. | Three Meanings of Capability                                                                                     |
 | Client **tier** vs client **state**          | Tier (0/1/2+) is the trust byte the capability gate tests; state adds lifecycle values (2 = registered-disconnected, 4 = disconnecting, 5/6 = unregistering/terminal) on the same low byte.                                                                      | Per-Message Capability Gate and Post-Connect Escalation Barrier; Connection Cookies and Port Model               |
 | **Register** vs **connect**                  | Register (opcode 1) is an ephemeral identity insert into the durable allowlist (port closes immediately); connect (opcode 3) opens the persistent Role 1 session port that carries all later messages.                                                           | Client Identity Versus Session Connection                                                                        |

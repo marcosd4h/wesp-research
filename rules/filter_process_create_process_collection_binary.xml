@@ -7,10 +7,21 @@
     </collection>
   </collections>
   <rules>
-    <rule name="proc-coll-bin" event="ProcessCreate" eventType="1000"
-          lifetime="transient" action="1">
-      <filter type="10" comparand="1" property="1"
+    <rule name="seed-proc-coll-bin" orderGroup="1"
+          event="ProcessCreate" eventType="1000"
+          lifetime="transient" action="continue-rule">
+      <filter type="10" comparand="1" property="20"
               value="$nt:C:\Windows\System32\cmd.exe"/>
+      <context-write target="process" key="1" lifetime="client-session"
+                     op="create-or-replace" valueType="binary" value="65-73-70"/>
+    </rule>
+    <rule name="proc-coll-bin" orderGroup="2"
+          event="ProcessCreate" eventType="1000"
+          lifetime="transient" action="1">
+      <filter type="10" comparand="1" property="20"
+              value="$nt:C:\Windows\System32\cmd.exe"/>
+      <filter type="10" comparisonType="1" property="context:1"
+              contextOp="binary" op="in_collection" collection="esp-bytes"/>
     </rule>
   </rules>
 </esptool>

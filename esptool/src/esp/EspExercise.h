@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "esp/EspApi.h"
@@ -20,25 +21,43 @@ struct ExportOutcome {
   std::string detail;
 };
 
+// CLI options forwarded to child `call-one` workers in `RunIsolated`.
+struct IsolatedForwardOptions {
+  std::string dll_path;
+  std::string altitude;
+  std::string client_name;
+  bool client_name_set = false;
+  std::string mvi_guid;
+  bool mvi_guid_requested = false;
+  std::string permission;
+  bool no_provision = false;
+  bool no_auto_provision = false;
+  bool force_provision = false;
+  std::string level;
+  std::string log_path;
+  bool log_set = false;
+  bool json = false;
+};
+
 // Exercises every export of espclient.dll.
 //
-// The in-process sweep prepares a live client, queue, and notification, then
-// invokes each resolved export with an argument vector classified from the
-// export name. The isolated sweep spawns one child process per export so a call
-// that faults cannot terminate the parent; the child returns the HRESULT as its
-// exit code.
+// The in-process sweep prepares a live client and queue, then invokes each
+// resolved PE export (all 120) with exact ABI-typed arguments. The isolated
+// sweep spawns one child process per export without holding a conflicting
+// parent \EspFilterPort connection.
 class EspExercise {
  public:
-  EspExercise(const EspApi& api, EspSession& session)
-      : api_(api), session_(session) {}
+  EspExercise(const EspApi& api, EspSession& session,
+              IsolatedForwardOptions forward = {})
+      : api_(api), session_(session), forward_(std::move(forward)) {}
 
   [[nodiscard]] std::vector<ExportOutcome> RunInProcess();
   [[nodiscard]] std::vector<ExportOutcome> RunIsolated();
 
-  // Calls one named export with a classified argument vector. Used by the
-  // `call-one` command; returns the HRESULT.
+  // Calls one named export with an ABI-typed argument vector. Used by the
+  // `call-one` command; returns the HRESULT and optionally writes out_guid.
   static std::int64_t CallOne(const EspApi& api, EspSession& session,
-                              std::string_view name);
+                              std::string_view name, Guid* out_guid = nullptr);
 
   // The CRT entry point is not a callable API.
   [[nodiscard]] static bool IsExcluded(std::string_view name);
@@ -49,6 +68,7 @@ class EspExercise {
 
   const EspApi& api_;
   EspSession& session_;
+  IsolatedForwardOptions forward_;
 };
 
 }  // namespace esptool::esp

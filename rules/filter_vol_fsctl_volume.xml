@@ -4,8 +4,9 @@
   <rules>
     <rule name="vol-name" event="VolumeFsctl" eventType="4002"
           lifetime="transient" action="1">
-      <filter type="13" comparand="3" property="1"
-              value="*"/>
+      <filter type="13" comparand="3" property="1" op="contains" value="\Device\Harddisk"/>
+      <filter type="10" scope="requestor" comparand="3" property="1"
+              op="contains" value="esptool_volfsctl_pos"/>
     </rule>
   </rules>
 </esptool>

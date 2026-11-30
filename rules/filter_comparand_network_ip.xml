@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-cmp-netip" altitude="412320"/>
+  <rules>
+    <rule name="focreate-loopback-ip" event="FoCreate" eventType="2000"
+          lifetime="transient" action="1">
+      <or>
+        <filter type="0" field="RemoteClient.IpAddress" comparisonType="15"
+                op="includes" value="127.0.0.1"/>
+        <filter type="0" field="RemoteClient.IpAddress" comparisonType="15"
+                op="includes" value="::1"/>
+      </or>
+      <filter type="6" comparand="3" property="1"
+              op="contains" value="esptool_netip_pos.txt"/>
+    </rule>
+  </rules>
+</esptool>

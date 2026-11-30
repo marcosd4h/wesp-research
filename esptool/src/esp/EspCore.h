@@ -85,9 +85,9 @@ inline constexpr unsigned kAltitudeCollisionStep = 10;
 inline constexpr wchar_t kDefaultClientNameWide[] = L"esptool";
 inline constexpr wchar_t kDefaultClientAltitudeWide[] = L"385000";
 inline constexpr wchar_t kEspClientDll[] = L"espclient.dll";
-constexpr std::size_t kContextKeyDwords = 8;
 
 constexpr EspResult kOk = 0;
+constexpr EspResult kNotImplemented = static_cast<EspResult>(0x80004001);
 constexpr EspResult kFail = static_cast<EspResult>(0x80004005);
 constexpr EspResult kAccessDenied = static_cast<EspResult>(0x80070005);
 constexpr EspResult kOutOfMemory = static_cast<EspResult>(0x8007000E);
@@ -109,6 +109,9 @@ constexpr EspResult kStatusAccessViolation = static_cast<EspResult>(0xC0000005);
 constexpr EspResult kStatusStackBufferOverrun =
     static_cast<EspResult>(0xC0000409);
 constexpr EspResult kStatusCancelled = static_cast<EspResult>(0xC0000120);
+
+constexpr std::uint32_t kEventNotificationVersionNone = 0;
+constexpr std::uint32_t kEventNotificationVersion1 = 1;
 
 constexpr std::uint32_t kNtStatusErrorMask = 0xC0000000u;
 

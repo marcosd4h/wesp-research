@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Volume types 4000-4002. Empty filters.
-  Boot-load-driver 9000 is not in this batch: EspUpdateRules rejects the
-  whole set when 9000 is present (E_ACCESSDENIED / E_INVALIDARG).
+  Volume event types 4000-4002. Empty filters.
+  BootLoadDriver (9000) requires lifetime="persisted-early-boot" and is
+  exercised separately in monitor_boot_load_driver.xml.
 -->
 <esptool>
   <client name="esptool-vol-boot" altitude="385000"/>

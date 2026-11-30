@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-cmp-inttf" altitude="412220"/>
+  <rules>
+    <rule name="pid-transform-eq-7" event="ProcessCreate" eventType="1000"
+          lifetime="transient" action="1">
+      <filter type="10" comparisonType="3" property="6"
+              lhsTransforms="bitand:0,add:7" comparand="1" value="7"/>
+      <filter type="10" comparand="3" property="1"
+              op="contains" value="esptool-int-tf-pos"/>
+    </rule>
+  </rules>
+</esptool>

@@ -5,7 +5,7 @@
     <rule name="desk-name" event="ObCreateHandle" eventType="8000"
           lifetime="transient" action="1">
       <filter type="2" comparand="3" property="1"
-              value="*"/>
+              value="*esptool_desk_pos*"/>
     </rule>
   </rules>
 </esptool>

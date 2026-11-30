@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-mod-obdup" altitude="412200"/>
+  <rules>
+    <rule name="strip-dup-desktop-switch" event="ObDuplicateHandle"
+          eventType="8001" lifetime="transient" action="1">
+      <modify type="ob-duplicate" accessToSet="0x0" accessToClear="0x0100"/>
+      <filter type="2" comparand="3" property="1"
+              value="*esptool_mod_obdup*"/>
+    </rule>
+  </rules>
+</esptool>

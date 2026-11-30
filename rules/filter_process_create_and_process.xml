@@ -2,12 +2,12 @@
 <esptool>
   <client name="esptool-filt-and" altitude="411300"/>
   <rules>
-    <rule name="proc-and-client" event="ProcessCreate" eventType="1000"
+    <rule name="proc-and-process" event="ProcessCreate" eventType="1000"
           lifetime="transient" action="1">
       <and>
-        <filter type="10" comparand="1" property="1"
+        <filter type="10" comparand="1" property="20"
                 value="$nt:C:\Windows\System32\cmd.exe"/>
-        <filter type="1" comparand="1" property="1" value="1"/>
+        <filter type="10" comparand="1" property="11" value="0"/>
       </and>
     </rule>
   </rules>

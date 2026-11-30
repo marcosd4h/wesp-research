@@ -1,11 +1,10 @@
-// Command bodies and Dispatch. CommandNeedsWorker hops to a same-image
-// SYSTEM+TCB child and returns that child's exit code. The parent must
-// not fall through into DispatchLocal/DispatchEsp after a hop. token
-// set/clear stay in this process and only call RequireSystemWithTcb.
+// CLI command handlers, conditional token-mutation gating, stateful client
+// reattachment, full IPC dispatch, and RFC 8259 `--json` envelopes.
 
 #include "cli/Commands.h"
 
 #include <Windows.h>
+#include <combaseapi.h>
 
 #include <algorithm>
 #include <array>
@@ -15,8 +14,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <format>
-#include <fstream>
-#include <iterator>
 #include <limits>
 #include <optional>
 #include <ranges>
@@ -27,11 +24,13 @@
 
 #include "cli/Options.h"
 #include "esp/EspApi.h"
-#include "esp/EspEnforceCompat.h"
 #include "esp/EspEventIds.h"
+#include "esp/EspEventSchema.h"
 #include "esp/EspExercise.h"
 #include "esp/EspFilterAbi.h"
+#include "esp/EspFilterSchema.h"
 #include "esp/EspNtPath.h"
+#include "esp/EspPropertyDecode.h"
 #include "esp/EspRefAbi.h"
 #include "esp/EspRuleAbi.h"
 #include "esp/EspSession.h"
@@ -43,6 +42,7 @@
 #include "ppl/Protection.h"
 #include "ppl/TokenAttribute.h"
 #include "process/SameImage.h"
+#include "util/JsonWriter.h"
 #include "util/Log.h"
 #include "util/StrHelpers.h"
 #include "util/UniqueHandle.h"
@@ -59,17 +59,68 @@ void PrintSeparator() {
   std::printf("------------------------------------------------------------\n");
 }
 
-[[nodiscard]] int Fail(const std::string& message) {
-  std::fprintf(stderr, "%s\n", message.c_str());
-  return 1;
+void EmitJsonEnvelope(JsonWriter& jw) {
+  std::printf("%s\n", jw.Str().c_str());
 }
 
-[[nodiscard]] int RequireTcbOrFail() {
+[[nodiscard]] int Fail(const std::string& message) {
+  std::fprintf(stderr, "%s\n", message.c_str());
+  return kExitRuntimeError;
+}
+
+[[nodiscard]] int FailUsage(const std::string& message) {
+  std::fprintf(stderr, "%s\n", message.c_str());
+  return kExitInvalidArgs;
+}
+
+[[nodiscard]] esp::EspResult LastSessionError(
+    const esp::EspSession& session,
+    esp::EspResult fallback = esp::kFail) noexcept {
+  for (auto it = session.Steps().rbegin(); it != session.Steps().rend(); ++it) {
+    if (!it->ok && esp::Failed(it->result)) {
+      return it->result;
+    }
+  }
+  return fallback;
+}
+
+[[nodiscard]] std::string FormatGuidValue(const esp::Guid& id) {
+  const auto octets = std::bit_cast<std::array<std::uint8_t, 16>>(id);
+  return text::FormatGuid(octets);
+}
+
+[[nodiscard]] bool ParseGuidText(std::string_view raw, esp::Guid& out) {
+  std::array<std::uint8_t, text::kGuidOctets> bytes{};
+  if (!text::ParseGuid(raw, bytes)) {
+    return false;
+  }
+  out = std::bit_cast<esp::Guid>(bytes);
+  return true;
+}
+
+[[nodiscard]] int RequireTcbOrFail(const CommandEnvironment& env) {
+  if (env.require_tcb) {
+    return env.require_tcb();
+  }
   std::string error;
   if (!ppl::RequireSystemWithTcb(error)) {
     return Fail(error);
   }
-  return 0;
+  return kExitOk;
+}
+
+[[nodiscard]] esp::Guid GenerateMviGuid() {
+  GUID raw{};
+  if (SUCCEEDED(CoCreateGuid(&raw))) {
+    esp::Guid id = std::bit_cast<esp::Guid>(raw);
+    id.data1 = ppl::kMviClientGuidData1;
+    return id;
+  }
+  esp::Guid fallback{};
+  fallback.data1 = ppl::kMviClientGuidData1;
+  fallback.data2 = static_cast<std::uint16_t>(GetCurrentProcessId() & 0xFFFFu);
+  fallback.data3 = static_cast<std::uint16_t>(GetTickCount64() & 0xFFFFu);
+  return fallback;
 }
 
 [[nodiscard]] model::ClientSpec UniqueClientSpec(std::string_view prefix) {
@@ -82,32 +133,148 @@ void PrintSeparator() {
   return spec;
 }
 
-void PrintTrustState() {
-  const ppl::SecureBootState secure_boot = ppl::QuerySecureBootEnabled();
-  ppl::TokenAttributeState attribute;
-  std::string attribute_error;
-  const bool have_attribute =
-      ppl::QueryWespPermission(attribute, attribute_error);
+[[nodiscard]] model::ClientSpec BuildSessionClientSpec(
+    std::string_view prefix, const Options& options) {
+  model::ClientSpec spec = UniqueClientSpec(prefix);
+  if (options.client_name_set && !options.client_name.empty()) {
+    spec.name = options.client_name;
+  }
+  if (!options.altitude.empty()) {
+    spec.altitude = options.altitude;
+  }
+  const std::string& guid_text =
+      !options.guid.empty() ? options.guid : options.mvi_guid;
+  if (!guid_text.empty()) {
+    esp::Guid parsed{};
+    if (ParseGuidText(guid_text, parsed)) {
+      spec.guid = parsed;
+      spec.hasGuid = true;
+    }
+  } else if (options.mvi_guid_requested) {
+    spec.guid = GenerateMviGuid();
+    spec.hasGuid = true;
+  }
+  return spec;
+}
 
-  const ppl::PrivilegeState tcb = ppl::QueryPrivilege(SE_TCB_NAME);
-  std::printf("account: %s\n",
-              ppl::IsSystemAccount() ? "SYSTEM" : "not-SYSTEM");
-  std::printf("elevated: %s\n", ppl::IsElevated() ? "yes" : "no");
-  std::printf("tcb: %s\n",
-              tcb.present ? (tcb.enabled ? "enabled" : "present") : "absent");
-  std::printf("protection: %s\n",
-              ppl::QueryCurrentProcess().Describe().c_str());
-  std::printf("attribute: %s\n", attribute.Describe().c_str());
-  if ((!have_attribute || !attribute.present) && !attribute_error.empty()) {
-    std::printf("attribute-error: %s\n", attribute_error.c_str());
+struct TrustSnapshot {
+  bool is_system = false;
+  bool elevated = false;
+  ppl::PrivilegeState tcb{};
+  ppl::ProtectionState protection{};
+  ppl::TokenAttributeState attribute{};
+  std::string attribute_error;
+  bool have_attribute = false;
+  ppl::CodeIntegrityState ci{};
+  ppl::SecureBootState secure_boot{};
+  ppl::IfeoWespState ifeo{};
+};
+
+[[nodiscard]] TrustSnapshot CaptureTrustSnapshot(
+    std::wstring_view ifeo_exe_override = {}) {
+  TrustSnapshot s;
+  s.is_system = ppl::IsSystemAccount();
+  s.elevated = ppl::IsElevated();
+  s.tcb = ppl::QueryPrivilege(SE_TCB_NAME);
+  s.protection = ppl::QueryCurrentProcess();
+  s.have_attribute = ppl::QueryWespPermission(s.attribute, s.attribute_error);
+  s.ci = ppl::QueryCodeIntegrity();
+  s.secure_boot = ppl::QuerySecureBootEnabled();
+  s.ifeo = ppl::QueryIfeoWespPermissions(ifeo_exe_override);
+  return s;
+}
+
+void PrintTrustSnapshot(const TrustSnapshot& s) {
+  std::printf("account: %s\n", s.is_system ? "SYSTEM" : "not-SYSTEM");
+  std::printf("elevated: %s\n", s.elevated ? "yes" : "no");
+  std::printf(
+      "tcb: %s\n",
+      s.tcb.present ? (s.tcb.enabled ? "enabled" : "present") : "absent");
+  std::printf("protection: %s\n", s.protection.Describe().c_str());
+  std::printf("attribute: %s\n", s.attribute.Describe().c_str());
+  if ((!s.have_attribute || !s.attribute.present) &&
+      !s.attribute_error.empty()) {
+    std::printf("attribute-error: %s\n", s.attribute_error.c_str());
   }
-  std::printf("codeintegrity: %s\n",
-              ppl::QueryCodeIntegrity().Describe().c_str());
-  if (secure_boot.queried) {
-    std::printf("secureboot: %s\n", secure_boot.enabled ? "on" : "off");
+  std::printf("codeintegrity: %s\n", s.ci.Describe().c_str());
+  if (s.secure_boot.queried) {
+    std::printf("secureboot: %s\n", s.secure_boot.enabled ? "on" : "off");
   } else {
-    std::printf("secureboot: unknown (%s)\n", secure_boot.error.c_str());
+    std::printf("secureboot: unknown (%s)\n", s.secure_boot.error.c_str());
   }
+  std::printf("ifeo-wesp: %s\n", s.ifeo.Describe().c_str());
+  std::printf("ifeo-note: %s\n", s.ifeo.CompatibilityNote().c_str());
+}
+
+void WriteTrustSnapshotJson(JsonWriter& jw, const TrustSnapshot& s) {
+  jw.Key("account").String(s.is_system ? "SYSTEM" : "not-SYSTEM");
+  jw.Key("elevated").Bool(s.elevated);
+  jw.Key("tcb").String(
+      s.tcb.present ? (s.tcb.enabled ? "enabled" : "present") : "absent");
+  jw.Key("protection").BeginObject();
+  jw.Key("level").Uint64(s.protection.level);
+  jw.Key("is_am_ppl").Bool(s.protection.IsAntimalwarePpl());
+  jw.Key("audit").Bool(s.protection.audit != 0);
+  jw.Key("describe").String(s.protection.Describe());
+  jw.EndObject();
+  jw.Key("attribute").BeginObject();
+  jw.Key("present").Bool(s.attribute.present);
+  jw.Key("version").Uint64(s.attribute.version);
+  jw.Key("permissions").Uint64(s.attribute.permission);
+  jw.Key("debug_attributes").Uint64(s.attribute.debug_attributes);
+  jw.Key("flags").Uint64(s.attribute.flags);
+  jw.Key("describe").String(s.attribute.Describe());
+  jw.EndObject();
+  jw.Key("codeintegrity").BeginObject();
+  jw.Key("options").Uint64(s.ci.options);
+  jw.Key("test_signing").Bool(s.ci.TestSigning());
+  jw.Key("hvci").Bool(s.ci.HvciEnabled());
+  jw.Key("describe").String(s.ci.Describe());
+  jw.EndObject();
+  jw.Key("secureboot")
+      .String(s.secure_boot.queried ? (s.secure_boot.enabled ? "on" : "off")
+                                    : "unknown");
+  jw.Key("ifeo").BeginObject();
+  jw.Key("image").String(s.ifeo.image_name);
+  jw.Key("present").Bool(s.ifeo.key_present && s.ifeo.value_present);
+  jw.Key("permissions").Uint64(s.ifeo.permissions);
+  jw.Key("os_build").Uint64(s.ifeo.os_version.build);
+  jw.Key("os_ubr").Uint64(s.ifeo.os_version.ubr);
+  jw.Key("supported_by_kernel")
+      .Bool(s.ifeo.os_version.SupportsIfeoWespPermissions());
+  jw.Key("describe").String(s.ifeo.Describe());
+  jw.Key("compatibility_note").String(s.ifeo.CompatibilityNote());
+  jw.EndObject();
+}
+
+// Applies `--ifeo-tag` when passed as an option on status/trust/token or
+// standalone `ifeo-tag` command. Returns 0 on success, 1 on registry write
+// error, 2 on invalid spec.
+[[nodiscard]] int MaybeApplyIfeoTagOption(const Options& options,
+                                          ppl::IfeoWespState& out_state,
+                                          bool& applied) {
+  applied = false;
+  std::string raw_spec = options.ifeo_tag;
+  if (raw_spec.empty() && options.command == "ifeo-tag" &&
+      !options.positional.empty()) {
+    raw_spec = options.positional[0];
+  }
+  if (raw_spec.empty()) {
+    if (options.command == "ifeo-tag") {
+      return FailUsage("ifeo-tag requires <exe>:<1|2|clear>");
+    }
+    return kExitOk;
+  }
+  ppl::ParsedIfeoTagSpec parsed;
+  std::string err;
+  if (!ppl::ParseIfeoTagSpec(raw_spec, parsed, err)) {
+    return FailUsage(err);
+  }
+  if (!ppl::ApplyIfeoTag(parsed, out_state, err)) {
+    return Fail(err);
+  }
+  applied = true;
+  return kExitOk;
 }
 
 [[nodiscard]] bool CommandNeedsSystemContext(const Options& options) {
@@ -155,12 +322,21 @@ void PrintTrustState() {
   return ctx;
 }
 
-[[nodiscard]] int HopToWorker(const Options& options) {
-  if (const int status = RequireTcbOrFail(); status != 0) {
-    return status;
+[[nodiscard]] int HopToWorker(const Options& options, const TrustPlan& plan,
+                              const CommandEnvironment& env) {
+  const bool need_token_mutation =
+      plan.clean_needed || plan.stamp_needed || options.clear_attribute;
+  if (need_token_mutation) {
+    if (const int status = RequireTcbOrFail(env); status != 0) {
+      return status;
+    }
+    Log::Info("parent: SYSTEM+TCB verified, launching worker");
+  } else {
+    Log::Info("parent: launching worker without token mutation");
   }
-  Log::Info("parent: SYSTEM+TCB verified, launching worker");
-  const process::LaunchOutcome launched = process::LaunchWorker(options);
+  const process::LaunchOutcome launched =
+      env.launch_worker ? env.launch_worker(options)
+                        : process::LaunchWorker(options);
   if (!launched.created) {
     if (Log::WouldLog(LogLevel::Error)) {
       Log::Error(
@@ -174,9 +350,22 @@ void PrintTrustState() {
   return static_cast<int>(launched.exit_code);
 }
 
+// Gates RequireSystemWithTcb() strictly on token security attribute mutation
+// (`plan.clean_needed || plan.stamp_needed || options.clear_attribute`).
+// Unattributed / `--no-provision` / `--permission none` / `--no-elevate` runs
+// proceed directly under the current process token.
 [[nodiscard]] int PrepareThisProcess(const Options& options,
-                                     const TrustPlan& plan) {
-  if (const int status = RequireTcbOrFail(); status != 0) {
+                                     const TrustPlan& plan,
+                                     const CommandEnvironment& env) {
+  if (env.prepare_process) {
+    return env.prepare_process(options, plan);
+  }
+  const bool need_token_mutation =
+      plan.clean_needed || plan.stamp_needed || options.clear_attribute;
+  if (!need_token_mutation) {
+    return kExitOk;
+  }
+  if (const int status = RequireTcbOrFail(env); status != 0) {
     return status;
   }
   if (plan.clean_needed || options.clear_attribute) {
@@ -202,7 +391,7 @@ void PrintTrustState() {
                             plan.target_permission));
     }
   }
-  return 0;
+  return kExitOk;
 }
 
 void PrintSteps(const esp::EspSession& session) {
@@ -231,12 +420,34 @@ void LogSteps(const esp::EspSession& session) {
   }
 }
 
-void ReportSession(const esp::EspSession& session, bool log_steps) {
-  PrintSteps(session);
-  if (log_steps) {
+void ReportSession(const esp::EspSession& session, bool log_steps,
+                   bool suppress_stdout = false) {
+  if (!suppress_stdout) {
+    PrintSteps(session);
+  }
+  if (log_steps || suppress_stdout) {
     LogSteps(session);
   }
-  PrintWarnings(session);
+  if (!suppress_stdout) {
+    PrintWarnings(session);
+  } else {
+    for (const std::string& warning : session.Warnings()) {
+      Log::Warn(warning);
+    }
+  }
+}
+
+void WriteStepsJson(JsonWriter& jw, const esp::EspSession& session) {
+  jw.Key("steps").BeginArray();
+  for (const esp::StepResult& step : session.Steps()) {
+    jw.BeginObject();
+    jw.Key("step").String(step.step);
+    jw.Key("ok").Bool(step.ok);
+    jw.Key("hresult").String(JsonWriter::FormatHresult(step.result));
+    jw.Key("detail").String(esp::DescribeResult(step.result));
+    jw.EndObject();
+  }
+  jw.EndArray();
 }
 
 // NTSTATUS exception codes arrive as negative results in the isolated sweep.
@@ -245,7 +456,63 @@ void ReportSession(const esp::EspSession& session, bool log_steps) {
   return (raw & esp::kNtStatusErrorMask) == esp::kNtStatusErrorMask;
 }
 
-[[nodiscard]] int RunExports(const esp::EspApi& api) {
+// Resolves a stateful client GUID for reattachment from `--guid` or `--rules`
+// `<client guid="{...}"/>` metadata. Returns false and fills `error` when
+// `--guid` or `--rules` is malformed (`exit 2`).
+[[nodiscard]] bool ResolveReattachClientGuid(const Options& options,
+                                             esp::Guid& out_guid,
+                                             bool& out_has_guid,
+                                             std::string& error) {
+  error.clear();
+  out_guid = esp::Guid{};
+  out_has_guid = false;
+
+  if (!options.guid.empty()) {
+    if (!ParseGuidText(options.guid, out_guid)) {
+      error = std::format("{} --guid is not a valid GUID", options.command);
+      return false;
+    }
+    out_has_guid = true;
+    return true;
+  }
+
+  if (!options.rules_path.empty()) {
+    const model::ParseOutcome parsed = model::ParseRuleFile(options.rules_path);
+    if (!parsed.ok) {
+      error = std::format("rule parse error: {}", parsed.error);
+      return false;
+    }
+    if (parsed.document.client.hasGuid) {
+      out_guid = parsed.document.client.guid;
+      out_has_guid = true;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] int RunExports(const esp::EspApi& api, const Options& options) {
+  const std::vector<std::string> missing = api.Missing();
+  const bool ok = api.ResolvedCount() == api.PeExportCount();
+  if (options.json) {
+    JsonWriter jw;
+    jw.BeginEnvelope(ok, "exports", ok ? esp::kOk : esp::kModNotFound);
+    jw.Key("resolved").Uint64(api.ResolvedCount());
+    jw.Key("total").Uint64(api.PeExportCount());
+    jw.Key("missing_count").Uint64(missing.size());
+    jw.Key("exports").BeginArray();
+    for (const esp::ExportDescriptor& d : api.Exports()) {
+      jw.BeginObject();
+      jw.Key("name").String(d.name);
+      jw.Key("arity").Uint64(d.arity);
+      jw.Key("resolved").Bool(d.address != nullptr);
+      jw.EndObject();
+    }
+    jw.EndArray();
+    jw.EndEnvelope();
+    EmitJsonEnvelope(jw);
+    return kExitOk;
+  }
+
   PrintSeparator();
   std::printf("%-44s %-6s %s\n", "export", "arity", "resolved");
   for (const esp::ExportDescriptor& descriptor : api.Exports()) {
@@ -254,36 +521,81 @@ void ReportSession(const esp::EspSession& session, bool log_steps) {
                 descriptor.address != nullptr ? "yes" : "no");
   }
   PrintSeparator();
-  std::printf("resolved %zu of %zu\n", api.ResolvedCount(), api.ExportCount());
-  const std::vector<std::string> missing = api.Missing();
+  std::printf("resolved %zu of %zu\n", api.ResolvedCount(),
+              api.PeExportCount());
   std::printf("missing %zu:", missing.size());
   for (const std::string& name : missing) {
     std::printf(" %s", name.c_str());
   }
   std::printf("\n");
-  return 0;
+  return kExitOk;
 }
 
-[[nodiscard]] int RunStatus(const esp::EspApi& api) {
-  std::printf("dll: %s\n", text::ToUtf8(api.LoadedPath()).c_str());
-  std::printf("resolved %zu of %zu\n", api.ResolvedCount(), api.ExportCount());
-  PrintTrustState();
-  return 0;
+[[nodiscard]] int RunStatus(const esp::EspApi& api, const Options& options) {
+  ppl::IfeoWespState tag_state;
+  bool tag_applied = false;
+  if (const int rc = MaybeApplyIfeoTagOption(options, tag_state, tag_applied);
+      rc != kExitOk) {
+    return rc;
+  }
+  const std::wstring ifeo_target =
+      tag_applied ? text::ToUtf16(tag_state.image_name) : std::wstring{};
+  const TrustSnapshot snap = CaptureTrustSnapshot(ifeo_target);
+  const std::string dll_utf8 = text::ToUtf8(api.LoadedPath());
+
+  if (options.json) {
+    JsonWriter jw;
+    jw.BeginEnvelope(true, "status", esp::kOk);
+    jw.Key("dll").String(dll_utf8);
+    jw.Key("resolved").Uint64(api.ResolvedCount());
+    jw.Key("total").Uint64(api.PeExportCount());
+    WriteTrustSnapshotJson(jw, snap);
+    jw.EndEnvelope();
+    EmitJsonEnvelope(jw);
+    return kExitOk;
+  }
+
+  std::printf("dll: %s\n", dll_utf8.c_str());
+  std::printf("resolved %zu of %zu\n", api.ResolvedCount(),
+              api.PeExportCount());
+  PrintTrustSnapshot(snap);
+  return kExitOk;
 }
 
-[[nodiscard]] int RunConnect(const esp::EspApi& api) {
-  PrintTrustState();
-  PrintSeparator();
+[[nodiscard]] int RunConnect(const esp::EspApi& api, const Options& options) {
+  const TrustSnapshot snap = CaptureTrustSnapshot();
   esp::EspSession session(api);
-  const model::ClientSpec client;
+  session.SetQuietOutput(options.json);
+  const model::ClientSpec client =
+      BuildSessionClientSpec("esptool-conn", options);
   const bool connected = session.Connect(client);
-  (void)session.CreateQueue();
-  // This client returns ERROR_INVALID_STATE from EspArmEventNotification
-  // until the queue has a completion callback.
-  (void)session.ConnectAndArm();
+  const bool queue_ok = connected && session.CreateQueue();
+  const bool armed = queue_ok && session.ConnectAndArm();
+  const bool ok = connected && queue_ok && armed;
+  const esp::EspResult hr =
+      ok ? esp::kOk : LastSessionError(session, esp::kFail);
+  const std::string cid = FormatGuidValue(session.ClientId());
+
+  if (options.json) {
+    LogSteps(session);
+    JsonWriter jw;
+    jw.BeginEnvelope(ok, "connect", hr);
+    jw.Key("client_id").String(cid);
+    jw.Key("queue_created").Bool(queue_ok);
+    jw.Key("armed").Bool(armed);
+    WriteTrustSnapshotJson(jw, snap);
+    WriteStepsJson(jw, session);
+    jw.EndEnvelope();
+    session.Disconnect();
+    EmitJsonEnvelope(jw);
+    return ok ? kExitOk : kExitRuntimeError;
+  }
+
+  PrintTrustSnapshot(snap);
+  PrintSeparator();
   ReportSession(session, false);
   session.Disconnect();
-  return connected ? 0 : 1;
+  return ok ? kExitOk : kExitRuntimeError;
 }
 
 enum class RulesPrep {
@@ -295,16 +607,10 @@ enum class RulesPrep {
   Ok,
 };
 
-// Cleans disconnected client identities from prior crashed or orphaned sessions
-// so rule loading starts from a clean baseline. When release_persistent is false,
-// connects to each candidate client to inspect persistent rule count; if > 0, the
-// intentional persist client is preserved. When release_persistent is true
-// (e.g. via --fresh), all disconnected clients and persistent rules are released.
-// Connected/active clients (e.g. Defender with open port) return ERROR_INVALID_STATE
-// (0x8007139F) and are untouched.
 unsigned CleanOrphanClients(const esp::EspApi& api, bool release_persistent,
                             std::string_view command) {
   esp::EspSession probe(api);
+  probe.SetQuietOutput(true);
   int count = 0;
   std::vector<esp::Guid> ids;
   if (!probe.EnumerateClients(count, &ids) || ids.empty()) {
@@ -313,24 +619,24 @@ unsigned CleanOrphanClients(const esp::EspApi& api, bool release_persistent,
   unsigned cleared = 0;
   for (const esp::Guid& id : ids) {
     if (!release_persistent) {
-      // Connect without registering to probe persistent rule count.
       esp::EspSession checker(api);
+      checker.SetQuietOutput(true);
       if (checker.ConnectExisting(id)) {
         int persist_count = 0;
-        const bool enum_ok = checker.EnumerateRuleIds(
-            static_cast<int>(esp::kLifetimePersistFfi), persist_count);
+        int early_boot_count = 0;
+        const bool enum_p3 = checker.EnumerateRuleIds(
+            static_cast<int>(esp::kRuleLifetimePersisted), persist_count);
+        const bool enum_p4 = checker.EnumerateRuleIds(
+            static_cast<int>(esp::kRuleLifetimePersistedEarlyBoot),
+            early_boot_count);
         checker.Disconnect();
-        // Fail-closed preserve: if probe succeeded and has persistent rules,
-        // or if probe failed, preserve the client.
-        if (!enum_ok || persist_count > 0) {
+        if (!enum_p3 || !enum_p4 || persist_count > 0 || early_boot_count > 0) {
           continue;
         }
       } else {
-        // Could not connect to inspect; fail-closed preserve.
         continue;
       }
     }
-    // Probe session disconnected; target rests in state 2 (disconnected).
     if (probe.UnregisterClientId(id)) {
       ++cleared;
     }
@@ -343,39 +649,164 @@ unsigned CleanOrphanClients(const esp::EspApi& api, bool release_persistent,
   return cleared;
 }
 
-[[nodiscard]] bool DocumentNeedsQueue(
-    const model::RuleDocument& document) noexcept {
-  return std::ranges::any_of(document.rules, [](const model::RuleSpec& spec) {
-    return esp::ResolvedActionNeedsQueue(spec.action, spec.actionName,
-                                         spec.selector_override);
-  });
+[[nodiscard]] bool ParseStateCallbackSpec(std::string_view spec,
+                                          std::uint8_t& out_mem_pct,
+                                          std::uint8_t& out_rec_pct) noexcept {
+  const std::size_t colon = spec.find(':');
+  if (colon == std::string_view::npos) {
+    std::uint64_t mem = 0;
+    if (!text::ParseUnsigned(text::Trim(spec), mem) || mem > 100u) {
+      return false;
+    }
+    out_mem_pct = static_cast<std::uint8_t>(mem);
+    out_rec_pct = mem > 1u ? static_cast<std::uint8_t>(mem / 2u) : 0u;
+    return true;
+  }
+  std::uint64_t mem = 0;
+  std::uint64_t rec = 0;
+  if (!text::ParseUnsigned(text::Trim(spec.substr(0, colon)), mem) ||
+      !text::ParseUnsigned(text::Trim(spec.substr(colon + 1)), rec) ||
+      mem > 100u || rec > 100u) {
+    return false;
+  }
+  if (rec > 0u && rec >= mem) {
+    return false;
+  }
+  out_mem_pct = static_cast<std::uint8_t>(mem);
+  out_rec_pct = static_cast<std::uint8_t>(rec);
+  return true;
+}
+
+[[nodiscard]] std::string FormatCapabilitiesMask(std::uint32_t caps) {
+  if (caps == 0) {
+    return "NONE";
+  }
+  std::string out;
+  const auto add_flag = [&](std::uint32_t bit, const char* label) {
+    if ((caps & bit) != 0u) {
+      if (!out.empty()) {
+        out += "|";
+      }
+      out += label;
+    }
+  };
+  add_flag(esp::kEventCapMonitor, "MONITOR");
+  add_flag(esp::kEventCapBlock, "BLOCK");
+  add_flag(esp::kEventCapAllow, "ALLOW");
+  add_flag(esp::kEventCapNotifyOnCompletion, "NOTIFY_ON_COMPLETION");
+  add_flag(esp::kEventCapModify, "MODIFY");
+  return out.empty() ? std::format("0x{:X}", caps) : out;
 }
 
 [[nodiscard]] RulesPrep PrepareRulesSession(esp::EspSession& session,
                                             const model::RuleDocument& document,
-                                            const Options& options) {
-  if (!session.Connect(document.client)) {
+                                            const Options& options,
+                                            const ProvisioningContext& ctx,
+                                            const TrustPlan& plan) {
+  if (options.enforce_compat) {
+    Log::Info(
+        "rules: --enforce-compat is a deprecated no-op; native Action=5 "
+        "(BLOCK) is used");
+  }
+  if (options.bypass_eventtype) {
+    Log::Info("rules: --bypass-eventtype is a deprecated no-op");
+  }
+
+  const bool has_persisted_rule =
+      std::ranges::any_of(document.rules, [](const model::RuleSpec& spec) {
+        const std::uint32_t rl = spec.modifier_override.value_or(
+            static_cast<std::uint32_t>(spec.lifetime));
+        return rl >= esp::kRuleLifetimePersisted;
+      });
+  if (has_persisted_rule && !HasEffectiveTier0Capability(options, ctx, plan)) {
+    const char* msg =
+        "persisted rules (lifetime >= 3) require effective Tier 0 full "
+        "permission; Tier 1 / --permission monitoring cannot install persisted "
+        "rules";
+    Log::Error(msg);
+    std::fprintf(stderr, "%s\n", msg);
     return RulesPrep::FailedConnect;
   }
-  session.SetEnforceCompat(options.enforce_compat);
-  if (options.bypass_eventtype) {
-    std::string bypass_error;
-    if (!esp::ApplyEventTypeBypassPatch(&bypass_error)) {
-      Log::Error(std::format("event-type bypass failed: {}", bypass_error));
-      return RulesPrep::FailedInstall;
+
+  model::ClientSpec effective_client = document.client;
+  if (options.client_name_set) {
+    effective_client.name = options.client_name;
+  }
+  if (!options.altitude.empty()) {
+    effective_client.altitude = options.altitude;
+  }
+  const std::wstring effective_wide_name = text::ToUtf16(effective_client.name);
+  if (effective_wide_name.empty() || effective_wide_name.size() > 256) {
+    const char* msg = "client name must be 1..256 characters";
+    Log::Error(msg);
+    std::fprintf(stderr, "%s\n", msg);
+    return RulesPrep::FailedConnect;
+  }
+  if (!options.guid.empty()) {
+    esp::Guid override_id{};
+    if (!ParseGuidText(options.guid, override_id)) {
+      Log::Error("rules: --guid is not a valid GUID");
+      return RulesPrep::FailedConnect;
+    }
+    effective_client.guid = override_id;
+    effective_client.hasGuid = true;
+  } else if (!effective_client.hasGuid && !options.mvi_guid.empty()) {
+    esp::Guid mvi_id{};
+    if (ParseGuidText(options.mvi_guid, mvi_id)) {
+      effective_client.guid = mvi_id;
+      effective_client.hasGuid = true;
+    }
+  } else if (!effective_client.hasGuid && options.mvi_guid_requested) {
+    effective_client.guid = GenerateMviGuid();
+    effective_client.hasGuid = true;
+  }
+
+  bool connected = false;
+  if (effective_client.hasGuid &&
+      (!options.guid.empty() || options.add_or_replace ||
+       options.replace_all)) {
+    if (session.ConnectExisting(effective_client.guid)) {
+      session.SetUnregisterOnDisconnect(false);
+      connected = true;
     }
   }
-  // Persist/deny/rewrite must not create a session queue. Persist store
-  // walks client queues and rejects a live UM queue pointer (E_INVALIDARG).
-  if (DocumentNeedsQueue(document) && !session.CreateQueue()) {
-    return RulesPrep::FailedQueue;
+  if (!connected && !session.Connect(effective_client)) {
+    return RulesPrep::FailedConnect;
   }
-  // Fail-closed release of any prior rules on this client so rule loading is always fresh.
-  if (!session.RemoveAllRules()) {
-    Log::Error("rules: EspRemoveAllRulesForClient failed on start");
-    return RulesPrep::FailedRemoveRules;
+  if (has_persisted_rule) {
+    session.SetUnregisterOnDisconnect(false);
   }
-  const esp::InstallStatus status = session.InstallRules(document);
+
+  if (esp::DocumentNeedsQueue(document)) {
+    if (!session.CreateQueue(esp::DocumentRequiredQueueLifetime(document))) {
+      return RulesPrep::FailedQueue;
+    }
+    if (!options.state_callback.empty()) {
+      std::uint8_t mem_pct = 0;
+      std::uint8_t rec_pct = 0;
+      if (!ParseStateCallbackSpec(options.state_callback, mem_pct, rec_pct) ||
+          !session.SetQueueStateChangeCallback(mem_pct, rec_pct)) {
+        return RulesPrep::FailedQueue;
+      }
+    }
+    if (options.clear_queue) {
+      (void)session.ClearQueue();
+    }
+  }
+  if (!options.add_or_replace && !options.replace_all) {
+    if (!session.RemoveAllRules()) {
+      Log::Error("rules: EspRemoveAllRulesForClient failed on start");
+      return RulesPrep::FailedRemoveRules;
+    }
+  }
+  const std::uint32_t update_type = options.add_or_replace
+                                        ? esp::kRuleUpdateTypeAddOrReplace
+                                        : esp::kRuleUpdateTypeAdd;
+  const std::uint32_t update_flags = options.replace_all
+                                         ? esp::kRuleUpdateFlagRemoveAllExisting
+                                         : esp::kRuleUpdateFlagsNone;
+  const esp::InstallStatus status =
+      session.InstallRules(document, update_type, update_flags);
   if (status == esp::InstallStatus::Failed) {
     return RulesPrep::FailedInstall;
   }
@@ -383,6 +814,99 @@ unsigned CleanOrphanClients(const esp::EspApi& api, bool release_persistent,
     return RulesPrep::Partial;
   }
   return RulesPrep::Ok;
+}
+
+[[nodiscard]] std::vector<std::string> CollectInstalledRuleIds(
+    esp::EspSession& session) {
+  std::vector<std::string> out;
+  for (const esp::Rule& rule : session.InstalledRules()) {
+    esp::Guid rid{};
+    if (session.GetRuleId(rule, rid)) {
+      out.push_back(FormatGuidValue(rid));
+    }
+  }
+  return out;
+}
+
+void PrintInstalledRuleIds(esp::EspSession& session) {
+  std::printf("client-id %s\n", FormatGuidValue(session.ClientId()).c_str());
+  for (const std::string& rid : CollectInstalledRuleIds(session)) {
+    std::printf("rule-id %s\n", rid.c_str());
+  }
+}
+
+[[nodiscard]] int RunRuleIdMutation(const esp::EspApi& api,
+                                    const Options& options,
+                                    std::uint32_t update_type,
+                                    std::string_view raw_rule_ids,
+                                    std::string_view command_name) {
+  if (options.guid.empty()) {
+    return FailUsage("rule ID mutation requires --guid <client-guid>");
+  }
+  esp::Guid client_id{};
+  if (!ParseGuidText(options.guid, client_id)) {
+    return FailUsage("--guid is not a valid GUID");
+  }
+  std::vector<esp::Guid> rule_ids;
+  for (const std::string& token : text::Split(raw_rule_ids, ',')) {
+    esp::Guid rid{};
+    if (!ParseGuidText(text::Trim(token), rid)) {
+      return FailUsage(std::format("invalid rule GUID: {}", token));
+    }
+    rule_ids.push_back(rid);
+  }
+  if (rule_ids.empty()) {
+    return FailUsage("at least one rule GUID is required");
+  }
+  esp::EspSession session(api);
+  session.SetQuietOutput(options.json);
+  session.SetUnregisterOnDisconnect(false);
+  if (!session.ConnectExisting(client_id)) {
+    const esp::EspResult hr = LastSessionError(session);
+    if (options.json) {
+      LogSteps(session);
+      JsonWriter jw;
+      jw.BeginEnvelope(false, command_name, hr);
+      jw.Key("client_id").String(options.guid);
+      WriteStepsJson(jw, session);
+      jw.EndEnvelope();
+      session.Disconnect();
+      EmitJsonEnvelope(jw);
+    } else {
+      ReportSession(session, false);
+      session.Disconnect();
+    }
+    return kExitRuntimeError;
+  }
+  bool ok = false;
+  if (update_type == esp::kRuleUpdateTypeRemove) {
+    ok = session.DeleteRulesByIds(rule_ids);
+  } else if (update_type == esp::kRuleUpdateTypeEnable) {
+    ok = session.EnableRulesByIds(rule_ids);
+  } else if (update_type == esp::kRuleUpdateTypeDisable) {
+    ok = session.DisableRulesByIds(rule_ids);
+  }
+  const esp::EspResult hr = ok ? esp::kOk : LastSessionError(session);
+  if (options.json) {
+    LogSteps(session);
+    JsonWriter jw;
+    jw.BeginEnvelope(ok, command_name, hr);
+    jw.Key("client_id").String(FormatGuidValue(client_id));
+    jw.Key("update_type").Uint64(update_type);
+    jw.Key("rule_ids").BeginArray();
+    for (const esp::Guid& rid : rule_ids) {
+      jw.String(FormatGuidValue(rid));
+    }
+    jw.EndArray();
+    WriteStepsJson(jw, session);
+    jw.EndEnvelope();
+    session.Disconnect();
+    EmitJsonEnvelope(jw);
+    return ok ? kExitOk : kExitRuntimeError;
+  }
+  ReportSession(session, false);
+  session.Disconnect();
+  return ok ? kExitOk : kExitRuntimeError;
 }
 
 [[nodiscard]] std::optional<model::ParseOutcome> LoadRuleDocument(
@@ -395,41 +919,84 @@ unsigned CleanOrphanClients(const esp::EspApi& api, bool release_persistent,
   return model::ParseRuleFile(options.rules_path);
 }
 
-[[nodiscard]] int RunRules(const esp::EspApi& api, const Options& options) {
+[[nodiscard]] int RunRules(const esp::EspApi& api, const Options& options,
+                           const ProvisioningContext& ctx,
+                           const TrustPlan& plan) {
+  if (!options.state_callback.empty()) {
+    std::uint8_t mem_pct = 0;
+    std::uint8_t rec_pct = 0;
+    if (!ParseStateCallbackSpec(options.state_callback, mem_pct, rec_pct)) {
+      return FailUsage(std::format("invalid --state-callback spec: {}",
+                                   options.state_callback));
+    }
+  }
+  if (options.rules_path.empty()) {
+    if (!options.remove_rule.empty()) {
+      return RunRuleIdMutation(api, options, esp::kRuleUpdateTypeRemove,
+                               options.remove_rule, "rules");
+    }
+    if (!options.enable_rule.empty()) {
+      return RunRuleIdMutation(api, options, esp::kRuleUpdateTypeEnable,
+                               options.enable_rule, "rules");
+    }
+    if (!options.disable_rule.empty()) {
+      return RunRuleIdMutation(api, options, esp::kRuleUpdateTypeDisable,
+                               options.disable_rule, "rules");
+    }
+  }
   const auto parsed = LoadRuleDocument(options, "rules");
   if (!parsed) {
-    return 1;
+    return kExitInvalidArgs;
   }
   if (!parsed->ok) {
-    return Fail(std::format("rule parse error: {}", parsed->error));
+    return FailUsage(std::format("rule parse error: {}", parsed->error));
   }
-  (void)CleanOrphanClients(api, options.fresh, "rules");
+  if (options.fresh || (options.guid.empty() && !options.add_or_replace &&
+                        !options.replace_all)) {
+    (void)CleanOrphanClients(api, options.fresh, "rules");
+  }
   esp::EspSession session(api);
+  session.SetQuietOutput(options.json);
   const RulesPrep prep =
-      PrepareRulesSession(session, parsed->document, options);
+      PrepareRulesSession(session, parsed->document, options, ctx, plan);
   if (prep == RulesPrep::FailedRemoveRules) {
-    ReportSession(session, false);
-    session.Disconnect();
-    return 1;
+    const esp::EspResult hr = LastSessionError(session);
+    if (options.json) {
+      LogSteps(session);
+      JsonWriter jw;
+      jw.BeginEnvelope(false, "rules", hr);
+      WriteStepsJson(jw, session);
+      jw.EndEnvelope();
+      session.Disconnect();
+      EmitJsonEnvelope(jw);
+    } else {
+      ReportSession(session, false);
+      session.Disconnect();
+    }
+    return kExitRuntimeError;
   }
   const bool installed = prep == RulesPrep::Ok;
+  const std::vector<std::string> installed_ids =
+      installed ? CollectInstalledRuleIds(session)
+                : std::vector<std::string>{};
+  if (installed && !options.json) {
+    PrintInstalledRuleIds(session);
+  }
   if (prep == RulesPrep::Partial) {
-    // Some rules were committed and at least one was refused. A zero exit code
-    // would read as "the whole document is armed", so keep it non-zero.
     Log::Error(
         "rules: partial install; the committed rules are active but at least "
         "one rule was refused");
   }
-  ReportSession(session, false);
-  // Deny/cancel have no queue. --duration keeps the session alive so a
-  // matching trigger can hit an in-path action before Disconnect.
+  if (!options.json) {
+    ReportSession(session, false);
+  }
   if (installed && options.duration_set && options.duration_ms > 0) {
-    std::printf("rules-hold %u\n", options.duration_ms);
+    if (!options.json) {
+      std::printf("rules-hold %u\n", options.duration_ms);
+    }
     const ULONGLONG start_tick = GetTickCount64();
-    if (DocumentNeedsQueue(parsed->document)) {
+    if (esp::DocumentNeedsQueue(parsed->document)) {
       Log::Info("rules: rules installed, pumping notifications");
-      // For rules --duration, unless the user explicitly passed --max, pump
-      // continuously for duration_ms without capping at the monitor default (10).
       const unsigned max_events =
           options.max_notifications_set ? options.max_notifications
                                         : std::numeric_limits<unsigned>::max();
@@ -440,8 +1007,6 @@ unsigned CleanOrphanClients(const esp::EspApi& api, bool release_persistent,
       }
       Log::Info(std::format("rules: received {} notifications",
                             session.NotificationsReceived()));
-      // If max_notifications capped the pump early, sleep any remaining
-      // duration so mixed in-path deny/cancel rules are never dropped prematurely.
       const ULONGLONG elapsed = GetTickCount64() - start_tick;
       if (elapsed < options.duration_ms) {
         std::this_thread::sleep_for(
@@ -455,21 +1020,55 @@ unsigned CleanOrphanClients(const esp::EspApi& api, bool release_persistent,
     }
     Log::Info("rules: hold complete");
   }
+
+  const esp::EspResult hr =
+      installed ? esp::kOk : LastSessionError(session, esp::kFail);
+  const std::string cid = FormatGuidValue(session.ClientId());
+  const unsigned notif_count = session.NotificationsReceived();
+  if (options.json) {
+    LogSteps(session);
+    JsonWriter jw;
+    jw.BeginEnvelope(installed, "rules", hr);
+    jw.Key("client_id").String(cid);
+    jw.Key("parsed_rules").Uint64(parsed->document.rules.size());
+    jw.Key("notifications").Uint64(notif_count);
+    jw.Key("rule_ids").BeginArray();
+    for (const std::string& rid : installed_ids) {
+      jw.String(rid);
+    }
+    jw.EndArray();
+    WriteStepsJson(jw, session);
+    jw.EndEnvelope();
+    session.Disconnect();
+    EmitJsonEnvelope(jw);
+    return installed ? kExitOk : kExitRuntimeError;
+  }
+
   session.Disconnect();
   Log::Info("rules: session disconnected");
-  return installed ? 0 : 1;
+  return installed ? kExitOk : kExitRuntimeError;
 }
 
-[[nodiscard]] int RunMonitor(const esp::EspApi& api, const Options& options) {
+[[nodiscard]] int RunMonitor(const esp::EspApi& api, const Options& options,
+                             const ProvisioningContext& ctx,
+                             const TrustPlan& plan) {
+  if (!options.state_callback.empty()) {
+    std::uint8_t mem_pct = 0;
+    std::uint8_t rec_pct = 0;
+    if (!ParseStateCallbackSpec(options.state_callback, mem_pct, rec_pct)) {
+      return FailUsage(std::format("invalid --state-callback spec: {}",
+                                   options.state_callback));
+    }
+  }
   const auto parsed = LoadRuleDocument(options, "monitor");
   if (!parsed) {
-    return 1;
+    return kExitInvalidArgs;
   }
   if (!parsed->ok) {
     const std::string message =
         std::format("rule parse error: {}", parsed->error);
     Log::Error(message);
-    return Fail(message);
+    return FailUsage(message);
   }
   if (Log::WouldLog(LogLevel::Info)) {
     Log::Info(std::format("monitor: parsed {} rules from {}",
@@ -477,25 +1076,25 @@ unsigned CleanOrphanClients(const esp::EspApi& api, bool release_persistent,
   }
   (void)CleanOrphanClients(api, options.fresh, "monitor");
   esp::EspSession session(api);
+  session.SetQuietOutput(options.json);
   const RulesPrep prep =
-      PrepareRulesSession(session, parsed->document, options);
+      PrepareRulesSession(session, parsed->document, options, ctx, plan);
   if (prep != RulesPrep::Ok) {
-    if (prep == RulesPrep::FailedConnect) {
-      Log::Error("monitor: EspConnectClient failed");
-    } else if (prep == RulesPrep::FailedQueue) {
-      Log::Error("monitor: EspCreateEventQueue failed");
-    } else if (prep == RulesPrep::FailedRemoveRules) {
-      Log::Error("monitor: EspRemoveAllRulesForClient failed on start");
-    } else if (prep == RulesPrep::Partial) {
-      Log::Error(
-          "monitor: partial install; at least one rule was refused, so the "
-          "monitor is not armed for the whole document");
+    const esp::EspResult hr = LastSessionError(session);
+    if (options.json) {
+      LogSteps(session);
+      JsonWriter jw;
+      jw.BeginEnvelope(false, "monitor", hr);
+      jw.Key("received").Uint64(0);
+      WriteStepsJson(jw, session);
+      jw.EndEnvelope();
+      session.Disconnect();
+      EmitJsonEnvelope(jw);
     } else {
-      Log::Error("monitor: InstallRules failed");
+      ReportSession(session, true);
+      session.Disconnect();
     }
-    ReportSession(session, true);
-    session.Disconnect();
-    return 1;
+    return kExitRuntimeError;
   }
   Log::Info("monitor: rules installed, pumping");
   if (options.iocp) {
@@ -504,56 +1103,385 @@ unsigned CleanOrphanClients(const esp::EspApi& api, bool release_persistent,
   } else {
     session.PumpNotifications(options.duration_ms, options.max_notifications);
   }
+  const unsigned received = session.NotificationsReceived();
+  const bool ok = received > 0;
+  const esp::EspResult hr = ok ? esp::kOk : esp::kTimeout;
+
+  if (options.json) {
+    LogSteps(session);
+    JsonWriter jw;
+    jw.BeginEnvelope(ok, "monitor", hr);
+    jw.Key("client_id").String(FormatGuidValue(session.ClientId()));
+    jw.Key("received").Uint64(received);
+    WriteStepsJson(jw, session);
+    jw.EndEnvelope();
+    session.Disconnect();
+    EmitJsonEnvelope(jw);
+    return ok ? kExitOk : kExitRuntimeError;
+  }
+
   ReportSession(session, true);
-  std::printf("received %u notifications\n", session.NotificationsReceived());
+  std::printf("received %u notifications\n", received);
   if (Log::WouldLog(LogLevel::Info)) {
-    Log::Info(
-        std::format("monitor: received {}", session.NotificationsReceived()));
+    Log::Info(std::format("monitor: received {}", received));
   }
   session.Disconnect();
   Log::Info("monitor: session disconnected");
-  // 0 means at least one notification arrived. A clean install with zero events
-  // is exit 1.
-  return session.NotificationsReceived() > 0 ? 0 : 1;
+  return ok ? kExitOk : kExitRuntimeError;
 }
 
-// query/collections/context/exercise always return 0, including after a failed
-// Connect.
-template <typename Action>
-[[nodiscard]] int RunConnectedAction(const esp::EspApi& api, Action action) {
+[[nodiscard]] int RunClients(const esp::EspApi& api, const Options& options) {
   esp::EspSession session(api);
-  (void)session.Connect(model::ClientSpec{});
-  action(session);
-  ReportSession(session, false);
-  session.Disconnect();
-  return 0;
-}
-
-[[nodiscard]] int RunClients(const esp::EspApi& api) {
-  esp::EspSession session(api);
-  int count = 0;
+  session.SetQuietOutput(options.json);
   std::vector<esp::Guid> ids;
-  const bool ok = session.EnumerateClients(count, &ids);
-  std::printf("registered-clients %d\n", count);
-  for (const esp::Guid& id : ids) {
-    const auto bytes = std::bit_cast<std::array<std::uint8_t, 16>>(id);
-    std::printf("client %s\n", text::FormatGuid(bytes).c_str());
+  int count = 0;
+  bool ok = true;
+
+  if (!options.guid.empty()) {
+    esp::Guid target{};
+    if (!ParseGuidText(options.guid, target)) {
+      return FailUsage("clients --guid is not a valid GUID");
+    }
+    ids.push_back(target);
+    count = 1;
+  } else if (options.connected) {
+    ok = session.EnumerateConnectedClients(count, &ids);
+  } else {
+    ok = session.EnumerateClients(count, &ids);
+  }
+
+  const bool fetch_desc = options.descriptor || !options.guid.empty();
+  std::vector<esp::DecodedClientDescriptor> descriptors;
+  if (ok && fetch_desc) {
+    for (const esp::Guid& id : ids) {
+      esp::ClientDescriptorInfo info{};
+      if (session.QueryClientDescriptor(id, info)) {
+        esp::DecodedClientDescriptor d{};
+        d.client_id = info.id;
+        d.client_id_text = FormatGuidValue(info.id);
+        d.client_name = text::ToUtf8(info.name);
+        d.altitude = text::ToUtf8(info.altitude);
+        descriptors.push_back(std::move(d));
+      } else {
+        ok = false;
+      }
+    }
+  }
+
+  const esp::EspResult hr = ok ? esp::kOk : LastSessionError(session);
+  if (options.json) {
+    LogSteps(session);
+    JsonWriter jw;
+    jw.BeginEnvelope(ok, "clients", hr);
+    jw.Key("connected_only").Bool(options.connected);
+    jw.Key("count").Int64(count);
+    jw.Key("clients").BeginArray();
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+      const std::string gstr = FormatGuidValue(ids[i]);
+      if (i < descriptors.size()) {
+        jw.BeginObject();
+        jw.Key("id").String(gstr);
+        jw.Key("name").String(descriptors[i].client_name);
+        jw.Key("altitude").String(descriptors[i].altitude);
+        jw.EndObject();
+      } else {
+        jw.String(gstr);
+      }
+    }
+    jw.EndArray();
+    jw.EndEnvelope();
+    session.Disconnect();
+    EmitJsonEnvelope(jw);
+    return ok ? kExitOk : kExitRuntimeError;
+  }
+
+  std::printf("%s %d\n",
+              options.connected ? "connected-clients" : "registered-clients",
+              count);
+  for (std::size_t i = 0; i < ids.size(); ++i) {
+    const std::string gstr = FormatGuidValue(ids[i]);
+    if (i < descriptors.size()) {
+      std::printf("client %s name=\"%s\" altitude=\"%s\"\n", gstr.c_str(),
+                  descriptors[i].client_name.c_str(),
+                  descriptors[i].altitude.c_str());
+    } else {
+      std::printf("client %s\n", gstr.c_str());
+    }
   }
   ReportSession(session, false);
   session.Disconnect();
-  return ok ? 0 : 1;
+  return ok ? kExitOk : kExitRuntimeError;
+}
+
+[[nodiscard]] int RunQueues(const esp::EspApi& api, const Options& options) {
+  if (options.lifetime_set &&
+      (options.collection_lifetime < 1 || options.collection_lifetime > 3)) {
+    return FailUsage("queues --lifetime must be 1..3");
+  }
+  esp::Guid reattach_id{};
+  bool has_reattach = false;
+  std::string reattach_err;
+  if (!ResolveReattachClientGuid(options, reattach_id, has_reattach,
+                                 reattach_err)) {
+    return FailUsage(reattach_err);
+  }
+
+  esp::EspSession session(api);
+  session.SetQuietOutput(options.json);
+  bool connected = false;
+  if (has_reattach) {
+    session.SetUnregisterOnDisconnect(false);
+    connected = session.ConnectExisting(reattach_id);
+  } else {
+    connected =
+        session.Connect(BuildSessionClientSpec("esptool-queues", options));
+    if (connected && options.clear_queue) {
+      if (session.CreateQueue()) {
+        (void)session.ClearQueue();
+      }
+    }
+  }
+  if (!connected) {
+    const esp::EspResult hr = LastSessionError(session);
+    if (options.json) {
+      LogSteps(session);
+      JsonWriter jw;
+      jw.BeginEnvelope(false, "queues", hr);
+      jw.Key("total").Int64(0);
+      jw.Key("queues").BeginArray().EndArray();
+      jw.EndEnvelope();
+      session.Disconnect();
+      EmitJsonEnvelope(jw);
+    } else {
+      ReportSession(session, false);
+      session.Disconnect();
+    }
+    return kExitRuntimeError;
+  }
+
+  bool ok = true;
+  int total = 0;
+  std::vector<std::pair<int, std::vector<esp::Guid>>> by_lifetime;
+  const int first_life =
+      options.lifetime_set ? static_cast<int>(options.collection_lifetime) : 1;
+  const int last_life =
+      options.lifetime_set ? static_cast<int>(options.collection_lifetime) : 3;
+
+  for (int life = first_life; life <= last_life; ++life) {
+    int count = 0;
+    std::vector<esp::Guid> ids;
+    if (!session.EnumerateEventQueueIds(life, count, &ids)) {
+      ok = false;
+    }
+    total += count;
+    if (has_reattach && options.clear_queue) {
+      for (const esp::Guid& qid : ids) {
+        if (session.OpenQueue(qid)) {
+          if (!session.ClearQueue()) {
+            ok = false;
+          }
+          session.CloseQueue();
+        }
+      }
+    }
+    by_lifetime.emplace_back(life, std::move(ids));
+  }
+
+  const esp::EspResult hr = ok ? esp::kOk : LastSessionError(session);
+  if (options.json) {
+    LogSteps(session);
+    JsonWriter jw;
+    jw.BeginEnvelope(ok, "queues", hr);
+    jw.Key("client_id").String(FormatGuidValue(session.ClientId()));
+    jw.Key("reattached").Bool(has_reattach);
+    jw.Key("total").Int64(total);
+    jw.Key("queues").BeginArray();
+    for (const auto& [life, ids] : by_lifetime) {
+      for (const esp::Guid& qid : ids) {
+        jw.BeginObject();
+        jw.Key("lifetime").Int64(life);
+        jw.Key("id").String(FormatGuidValue(qid));
+        jw.EndObject();
+      }
+    }
+    jw.EndArray();
+    jw.EndEnvelope();
+    session.Disconnect();
+    EmitJsonEnvelope(jw);
+    return ok ? kExitOk : kExitRuntimeError;
+  }
+
+  std::printf("queues %d\n", total);
+  for (const auto& [life, ids] : by_lifetime) {
+    std::printf("queues-lifetime-%d %zu\n", life, ids.size());
+    for (const esp::Guid& qid : ids) {
+      std::printf("queue %s (lifetime=%d)\n", FormatGuidValue(qid).c_str(),
+                  life);
+    }
+  }
+  ReportSession(session, false);
+  session.Disconnect();
+  return ok ? kExitOk : kExitRuntimeError;
+}
+
+[[nodiscard]] int RunCapabilities(const esp::EspApi& api,
+                                  const Options& options) {
+  std::vector<std::uint32_t> target_events;
+  if (!options.event_filter.empty()) {
+    std::uint64_t num = 0;
+    if (text::ParseUnsigned(options.event_filter, num) && num > 0 &&
+        num <= std::numeric_limits<std::uint32_t>::max() &&
+        esp::IsSparseEventType(static_cast<std::uint32_t>(num))) {
+      target_events.push_back(static_cast<std::uint32_t>(num));
+    } else if (const auto resolved =
+                   esp::ResolveEventTypeByName(options.event_filter);
+               resolved.has_value() && *resolved != 0) {
+      target_events.push_back(*resolved);
+    } else {
+      return FailUsage(
+          std::format("unknown --event value: {}", options.event_filter));
+    }
+  } else {
+    for (const esp::EventSchemaEntry& entry : esp::kEventSchemas) {
+      if (entry.event_type != 0) {
+        target_events.push_back(entry.event_type);
+      }
+    }
+  }
+
+  esp::EspSession session(api);
+  session.SetQuietOutput(options.json);
+  if (!session.Connect(BuildSessionClientSpec("esptool-caps", options))) {
+    const esp::EspResult hr = LastSessionError(session);
+    if (options.json) {
+      LogSteps(session);
+      JsonWriter jw;
+      jw.BeginEnvelope(false, "capabilities", hr);
+      jw.Key("count").Uint64(0);
+      jw.Key("events").BeginArray().EndArray();
+      jw.EndEnvelope();
+      session.Disconnect();
+      EmitJsonEnvelope(jw);
+    } else {
+      ReportSession(session, false);
+      session.Disconnect();
+    }
+    return kExitRuntimeError;
+  }
+
+  struct CapRecord {
+    std::uint32_t event_type = 0;
+    std::string_view name;
+    std::uint32_t caps = 0;
+    bool ok = false;
+  };
+  std::vector<CapRecord> rows;
+  rows.reserve(target_events.size());
+  bool all_ok = true;
+  for (const std::uint32_t ev : target_events) {
+    std::uint32_t caps = 0;
+    const bool ok = session.GetEventCapabilities(ev, caps);
+    if (!ok) {
+      all_ok = false;
+    }
+    const auto* schema = esp::FindEventSchema(ev);
+    rows.push_back(CapRecord{
+        ev, schema != nullptr ? schema->pascal_name : "Unknown", caps, ok});
+  }
+
+  const esp::EspResult hr = all_ok ? esp::kOk : LastSessionError(session);
+  if (options.json) {
+    LogSteps(session);
+    JsonWriter jw;
+    jw.BeginEnvelope(all_ok, "capabilities", hr);
+    jw.Key("count").Uint64(rows.size());
+    jw.Key("events").BeginArray();
+    for (const CapRecord& r : rows) {
+      jw.BeginObject();
+      jw.Key("event").Uint64(r.event_type);
+      jw.Key("name").String(r.name);
+      jw.Key("caps").Uint64(r.caps);
+      jw.Key("flags").String(FormatCapabilitiesMask(r.caps));
+      jw.EndObject();
+    }
+    jw.EndArray();
+    jw.EndEnvelope();
+    session.Disconnect();
+    EmitJsonEnvelope(jw);
+    return all_ok ? kExitOk : kExitRuntimeError;
+  }
+
+  for (const CapRecord& row : rows) {
+    std::printf("capability %-4u %-32.*s 0x%02X %s\n", row.event_type,
+                static_cast<int>(row.name.size()), row.name.data(), row.caps,
+                FormatCapabilitiesMask(row.caps).c_str());
+  }
+  ReportSession(session, false);
+  session.Disconnect();
+  return all_ok ? kExitOk : kExitRuntimeError;
+}
+
+[[nodiscard]] int RunMatchPattern(const esp::EspApi& api,
+                                  const Options& options) {
+  if (!options.pattern_set || !options.input_set) {
+    return FailUsage(
+        "match-pattern requires --pattern <wesp_glob> and --input <text>");
+  }
+  bool matched = false;
+  esp::EspResult hr = esp::kOk;
+  const bool ok = esp::MatchPatternWithApi(
+      api, text::ToUtf16(options.pattern),
+      text::ToUtf16(options.pattern_input), options.ignore_case, matched, hr);
+  if (!ok) {
+    if (options.json) {
+      JsonWriter jw;
+      jw.BeginEnvelope(false, "match-pattern",
+                       esp::Failed(hr) ? hr : esp::kFail);
+      jw.Key("pattern").String(options.pattern);
+      jw.Key("input").String(options.pattern_input);
+      jw.EndEnvelope();
+      EmitJsonEnvelope(jw);
+      return kExitRuntimeError;
+    }
+    return Fail(std::format("EspStringMatchesPattern failed: {} ({})",
+                            esp::HexResult(hr), esp::DescribeResult(hr)));
+  }
+  if (options.json) {
+    JsonWriter jw;
+    jw.BeginEnvelope(true, "match-pattern", esp::kOk);
+    jw.Key("matched").Bool(matched);
+    jw.Key("ignore_case").Bool(options.ignore_case);
+    jw.Key("pattern").String(options.pattern);
+    jw.Key("input").String(options.pattern_input);
+    jw.EndEnvelope();
+    EmitJsonEnvelope(jw);
+    return kExitOk;
+  }
+  std::printf("matched=%s\n", matched ? "true" : "false");
+  return kExitOk;
 }
 
 [[nodiscard]] int RunUnregister(const esp::EspApi& api,
                                 const Options& options) {
   if (options.all) {
     esp::EspSession session(api);
+    session.SetQuietOutput(options.json);
     int count = 0;
     std::vector<esp::Guid> ids;
     if (!session.EnumerateClients(count, &ids)) {
-      ReportSession(session, false);
-      session.Disconnect();
-      return 1;
+      const esp::EspResult hr = LastSessionError(session);
+      if (options.json) {
+        JsonWriter jw;
+        jw.BeginEnvelope(false, "unregister", hr);
+        jw.Key("unregistered").Int64(0);
+        jw.EndEnvelope();
+        session.Disconnect();
+        EmitJsonEnvelope(jw);
+      } else {
+        ReportSession(session, false);
+        session.Disconnect();
+      }
+      return kExitRuntimeError;
     }
     int cleared = 0;
     for (const esp::Guid& id : ids) {
@@ -561,130 +1489,584 @@ template <typename Action>
         ++cleared;
       }
     }
+    const bool ok = cleared == static_cast<int>(ids.size());
+    const esp::EspResult hr = ok ? esp::kOk : LastSessionError(session);
+    if (options.json) {
+      JsonWriter jw;
+      jw.BeginEnvelope(ok, "unregister", hr);
+      jw.Key("unregistered").Int64(cleared);
+      jw.Key("total").Int64(static_cast<std::int64_t>(ids.size()));
+      jw.EndEnvelope();
+      session.Disconnect();
+      EmitJsonEnvelope(jw);
+      return ok ? kExitOk : kExitRuntimeError;
+    }
     std::printf("unregistered %d\n", cleared);
     ReportSession(session, false);
     session.Disconnect();
-    return cleared == static_cast<int>(ids.size()) ? 0 : 1;
+    return ok ? kExitOk : kExitRuntimeError;
   }
   if (options.guid.empty()) {
-    std::fprintf(stderr, "unregister requires --guid or --all\n");
-    return 2;
+    return FailUsage("unregister requires --guid or --all");
   }
-  std::array<std::uint8_t, 16> bytes{};
-  if (!text::ParseGuid(options.guid, bytes)) {
-    std::fprintf(stderr, "unregister --guid is not a valid GUID\n");
-    return 2;
+  esp::Guid id{};
+  if (!ParseGuidText(options.guid, id)) {
+    return FailUsage("unregister --guid is not a valid GUID");
   }
-  const esp::Guid id = std::bit_cast<esp::Guid>(bytes);
   esp::EspSession session(api);
+  session.SetQuietOutput(options.json);
   const bool ok = session.UnregisterClientId(id);
+  const esp::EspResult hr = ok ? esp::kOk : LastSessionError(session);
+  if (options.json) {
+    JsonWriter jw;
+    jw.BeginEnvelope(ok, "unregister", hr);
+    jw.Key("guid").String(FormatGuidValue(id));
+    jw.Key("unregistered").Int64(ok ? 1 : 0);
+    jw.EndEnvelope();
+    session.Disconnect();
+    EmitJsonEnvelope(jw);
+    return ok ? kExitOk : kExitRuntimeError;
+  }
   ReportSession(session, false);
   session.Disconnect();
-  return ok ? 0 : 1;
+  return ok ? kExitOk : kExitRuntimeError;
 }
 
-[[nodiscard]] int RunEnumRules(const esp::EspApi& api) {
-  return RunConnectedAction(api, [](esp::EspSession& session) {
-    int count = 0;
-    (void)session.EnumerateAllRules(count);
-    std::printf("rules %d\n", count);
+[[nodiscard]] int RunEnumRules(const esp::EspApi& api, const Options& options) {
+  if (options.lifetime_set &&
+      (options.collection_lifetime < 1 || options.collection_lifetime > 4)) {
+    return FailUsage("enum-rules --lifetime must be 1..4");
+  }
+  esp::Guid reattach_id{};
+  bool has_reattach = false;
+  std::string reattach_err;
+  if (!ResolveReattachClientGuid(options, reattach_id, has_reattach,
+                                 reattach_err)) {
+    return FailUsage(reattach_err);
+  }
+
+  esp::EspSession session(api);
+  session.SetQuietOutput(options.json);
+  bool connected = false;
+  if (has_reattach) {
+    session.SetUnregisterOnDisconnect(false);
+    connected = session.ConnectExisting(reattach_id);
+  } else {
+    connected = session.Connect(BuildSessionClientSpec("esptool-er", options));
+  }
+  if (!connected) {
+    const esp::EspResult hr = LastSessionError(session);
+    if (options.json) {
+      LogSteps(session);
+      JsonWriter jw;
+      jw.BeginEnvelope(false, "enum-rules", hr);
+      jw.Key("count").Int64(0);
+      jw.Key("rules").BeginArray().EndArray();
+      jw.EndEnvelope();
+      session.Disconnect();
+      EmitJsonEnvelope(jw);
+    } else {
+      ReportSession(session, false);
+      session.Disconnect();
+    }
+    return kExitRuntimeError;
+  }
+
+  int total_count = 0;
+  std::vector<esp::Guid> all_ids;
+  bool ok = true;
+  std::array<int, 4> by_lifetime{};
+
+  if (options.lifetime_set) {
+    const int life = static_cast<int>(options.collection_lifetime);
+    ok = session.EnumerateRuleIds(life, total_count, &all_ids);
+    if (life >= 1 && life <= 4) {
+      by_lifetime[static_cast<std::size_t>(life - 1)] = total_count;
+    }
+  } else {
+    if (!session.EnumerateAllRules(total_count, &all_ids)) {
+      ok = false;
+    }
     for (int lifetime = kLifetimeFfiMin; lifetime <= kLifetimeFfiMax;
          ++lifetime) {
-      count = 0;
-      (void)session.EnumerateRuleIds(lifetime, count);
-      std::printf("rules-lifetime-%d %d\n", lifetime, count);
+      int lcount = 0;
+      if (!session.EnumerateRuleIds(lifetime, lcount)) {
+        ok = false;
+      }
+      by_lifetime[static_cast<std::size_t>(lifetime - 1)] = lcount;
     }
-  });
+  }
+
+  const esp::EspResult hr = ok ? esp::kOk : LastSessionError(session);
+  if (options.json) {
+    LogSteps(session);
+    JsonWriter jw;
+    jw.BeginEnvelope(ok, "enum-rules", hr);
+    jw.Key("client_id").String(FormatGuidValue(session.ClientId()));
+    jw.Key("reattached").Bool(has_reattach);
+    jw.Key("count").Int64(total_count);
+    jw.Key("rules").BeginArray();
+    for (const esp::Guid& rid : all_ids) {
+      jw.String(FormatGuidValue(rid));
+    }
+    jw.EndArray();
+    jw.Key("by_lifetime").BeginObject();
+    for (int lifetime = kLifetimeFfiMin; lifetime <= kLifetimeFfiMax;
+         ++lifetime) {
+      jw.Key(std::to_string(lifetime))
+          .Int64(by_lifetime[static_cast<std::size_t>(lifetime - 1)]);
+    }
+    jw.EndObject();
+    jw.EndEnvelope();
+    session.Disconnect();
+    EmitJsonEnvelope(jw);
+    return ok ? kExitOk : kExitRuntimeError;
+  }
+
+  std::printf("rules %d\n", total_count);
+  for (const esp::Guid& rid : all_ids) {
+    std::printf("rule %s\n", FormatGuidValue(rid).c_str());
+  }
+  if (!options.lifetime_set) {
+    for (int lifetime = kLifetimeFfiMin; lifetime <= kLifetimeFfiMax;
+         ++lifetime) {
+      std::printf("rules-lifetime-%d %d\n", lifetime,
+                  by_lifetime[static_cast<std::size_t>(lifetime - 1)]);
+    }
+  }
+  ReportSession(session, false);
+  session.Disconnect();
+  return ok ? kExitOk : kExitRuntimeError;
 }
 
-[[nodiscard]] int RunRemoveRules(const esp::EspApi& api) {
-  return RunConnectedAction(
-      api, [](esp::EspSession& session) { (void)session.RemoveAllRules(); });
+[[nodiscard]] int RunRemoveRules(const esp::EspApi& api,
+                                 const Options& options) {
+  if (options.lifetime_set && !options.all_client &&
+      (options.collection_lifetime < 1 || options.collection_lifetime > 4)) {
+    return FailUsage("remove-rules --lifetime must be 1..4");
+  }
+  const std::string target_rule =
+      !options.remove_rule.empty() ? options.remove_rule : options.rule_id;
+  if (!target_rule.empty()) {
+    return RunRuleIdMutation(api, options, esp::kRuleUpdateTypeRemove,
+                             target_rule, "remove-rules");
+  }
+
+  esp::Guid reattach_id{};
+  bool has_reattach = false;
+  std::string reattach_err;
+  if (!ResolveReattachClientGuid(options, reattach_id, has_reattach,
+                                 reattach_err)) {
+    return FailUsage(reattach_err);
+  }
+
+  esp::EspSession session(api);
+  session.SetQuietOutput(options.json);
+  bool connected = false;
+  if (has_reattach) {
+    session.SetUnregisterOnDisconnect(false);
+    connected = session.ConnectExisting(reattach_id);
+  } else {
+    connected =
+        session.Connect(BuildSessionClientSpec("esptool-remrules", options));
+  }
+  if (!connected) {
+    const esp::EspResult hr = LastSessionError(session);
+    if (options.json) {
+      LogSteps(session);
+      JsonWriter jw;
+      jw.BeginEnvelope(false, "remove-rules", hr);
+      jw.Key("removed").Bool(false);
+      jw.EndEnvelope();
+      session.Disconnect();
+      EmitJsonEnvelope(jw);
+    } else {
+      ReportSession(session, false);
+      session.Disconnect();
+    }
+    return kExitRuntimeError;
+  }
+
+  const bool ok = (options.lifetime_set && !options.all_client)
+                      ? session.RemoveRulesForLifetime(
+                            static_cast<int>(options.collection_lifetime))
+                      : session.RemoveAllRules();
+  const esp::EspResult hr = ok ? esp::kOk : LastSessionError(session);
+
+  if (options.json) {
+    LogSteps(session);
+    JsonWriter jw;
+    jw.BeginEnvelope(ok, "remove-rules", hr);
+    jw.Key("client_id").String(FormatGuidValue(session.ClientId()));
+    jw.Key("reattached").Bool(has_reattach);
+    jw.Key("removed").Bool(ok);
+    if (options.lifetime_set && !options.all_client) {
+      jw.Key("lifetime").Uint64(options.collection_lifetime);
+    }
+    WriteStepsJson(jw, session);
+    jw.EndEnvelope();
+    session.Disconnect();
+    EmitJsonEnvelope(jw);
+    return ok ? kExitOk : kExitRuntimeError;
+  }
+
+  ReportSession(session, false);
+  session.Disconnect();
+  return ok ? kExitOk : kExitRuntimeError;
 }
 
 [[nodiscard]] int RunPersistRules(const esp::EspApi& api,
-                                  const Options& options) {
+                                  const Options& options,
+                                  const ProvisioningContext& ctx,
+                                  const TrustPlan& plan) {
   const auto parsed = LoadRuleDocument(options, "persist-rules");
   if (!parsed) {
-    return 1;
+    return kExitInvalidArgs;
   }
   if (!parsed->ok) {
-    return Fail(std::format("rule parse error: {}", parsed->error));
+    return FailUsage(std::format("rule parse error: {}", parsed->error));
+  }
+  if (!HasEffectiveTier0Capability(options, ctx, plan)) {
+    return Fail(
+        "persist-rules requires effective Tier 0 full permission; Tier 1 / "
+        "--permission monitoring cannot install persisted rules");
   }
   (void)CleanOrphanClients(api, options.fresh, "persist-rules");
   model::RuleDocument document = parsed->document;
   for (model::RuleSpec& spec : document.rules) {
-    spec.lifetime = model::RuleLifetime::Persistent;
+    if (spec.lifetime != model::RuleLifetime::PersistedEarlyBoot) {
+      spec.lifetime = model::RuleLifetime::Persisted;
+    }
   }
   esp::EspSession session(api);
+  session.SetQuietOutput(options.json);
   session.SetUnregisterOnDisconnect(false);
-  const RulesPrep prep = PrepareRulesSession(session, document, options);
-  int count = 0;
-  const bool listed = prep == RulesPrep::Ok &&
-                      session.EnumerateRuleIds(
-                          static_cast<int>(esp::kLifetimePersistFfi), count);
-  std::printf("persist-rules %d\n", count);
-  if (!listed || count < 1) {
+  const RulesPrep prep =
+      PrepareRulesSession(session, document, options, ctx, plan);
+  int count_3 = 0;
+  int count_4 = 0;
+  const bool listed_3 =
+      prep == RulesPrep::Ok &&
+      session.EnumerateRuleIds(static_cast<int>(esp::kRuleLifetimePersisted),
+                               count_3);
+  const bool listed_4 =
+      prep == RulesPrep::Ok &&
+      session.EnumerateRuleIds(
+          static_cast<int>(esp::kRuleLifetimePersistedEarlyBoot), count_4);
+  const int count = count_3 + count_4;
+  const bool ok = (listed_3 || listed_4) && count >= 1;
+  const std::vector<std::string> rule_ids =
+      prep == RulesPrep::Ok ? CollectInstalledRuleIds(session)
+                            : std::vector<std::string>{};
+
+  if (!ok) {
     session.SetUnregisterOnDisconnect(true);
   }
+  const esp::EspResult hr = ok ? esp::kOk : LastSessionError(session);
+  const std::string cid = FormatGuidValue(session.ClientId());
+
+  if (options.json) {
+    LogSteps(session);
+    JsonWriter jw;
+    jw.BeginEnvelope(ok, "persist-rules", hr);
+    jw.Key("client_id").String(cid);
+    jw.Key("count").Int64(count);
+    jw.Key("rule_ids").BeginArray();
+    for (const std::string& rid : rule_ids) {
+      jw.String(rid);
+    }
+    jw.EndArray();
+    WriteStepsJson(jw, session);
+    jw.EndEnvelope();
+    session.Disconnect();
+    EmitJsonEnvelope(jw);
+    return ok ? kExitOk : kExitRuntimeError;
+  }
+
+  if (prep == RulesPrep::Ok) {
+    PrintInstalledRuleIds(session);
+  }
+  std::printf("persist-rules %d\n", count);
   ReportSession(session, false);
   session.Disconnect();
-  return (listed && count >= 1) ? 0 : 1;
+  return ok ? kExitOk : kExitRuntimeError;
 }
 
-[[nodiscard]] int RunOpenQueue(const esp::EspApi& api) {
-  // CloseQueue destroys the kernel object. Open by GUID needs the
-  // creator queue to stay alive. Plan: second session, same GUID.
+[[nodiscard]] int RunOpenQueue(const esp::EspApi& api, const Options& options) {
+  esp::Guid explicit_qid{};
+  bool has_explicit_qid = false;
+  if (!options.positional.empty()) {
+    if (!ParseGuidText(options.positional[0], explicit_qid)) {
+      return FailUsage("open-queue <queue-guid> is not a valid GUID");
+    }
+    has_explicit_qid = true;
+  }
+
+  esp::Guid reattach_id{};
+  bool has_reattach = false;
+  std::string reattach_err;
+  if (!ResolveReattachClientGuid(options, reattach_id, has_reattach,
+                                 reattach_err)) {
+    return FailUsage(reattach_err);
+  }
+
+  if (has_reattach || has_explicit_qid) {
+    esp::EspSession session(api);
+    session.SetQuietOutput(options.json);
+    if (has_reattach) {
+      session.SetUnregisterOnDisconnect(false);
+    }
+    bool opened = false;
+    esp::Guid opened_qid = explicit_qid;
+    const bool connected =
+        has_reattach
+            ? session.ConnectExisting(reattach_id)
+            : session.Connect(BuildSessionClientSpec("esptool-oq", options));
+    if (connected) {
+      if (has_explicit_qid) {
+        opened = session.OpenQueueById(opened_qid);
+        if (opened && options.clear_queue) {
+          (void)session.ClearQueue();
+        }
+      } else {
+        const int first_l =
+            options.lifetime_set ? static_cast<int>(options.collection_lifetime)
+                                 : 1;
+        const int last_l =
+            options.lifetime_set ? static_cast<int>(options.collection_lifetime)
+                                 : 3;
+        for (int life = first_l; life <= last_l && !opened; ++life) {
+          int c = 0;
+          std::vector<esp::Guid> qids;
+          if (session.EnumerateEventQueueIds(life, c, &qids) && !qids.empty()) {
+            opened_qid = qids.front();
+            opened = session.OpenQueueById(opened_qid);
+            if (opened && options.clear_queue) {
+              (void)session.ClearQueue();
+            }
+          }
+        }
+      }
+    }
+    const esp::EspResult hr = opened ? esp::kOk : LastSessionError(session);
+    if (options.json) {
+      LogSteps(session);
+      JsonWriter jw;
+      jw.BeginEnvelope(opened, "open-queue", hr);
+      jw.Key("client_id").String(FormatGuidValue(session.ClientId()));
+      jw.Key("reattached").Bool(has_reattach);
+      jw.Key("queue_id").String(FormatGuidValue(opened_qid));
+      WriteStepsJson(jw, session);
+      jw.EndEnvelope();
+      session.Disconnect();
+      EmitJsonEnvelope(jw);
+      return opened ? kExitOk : kExitRuntimeError;
+    }
+    std::printf("open-queue %s\n", opened ? "ok" : "fail");
+    ReportSession(session, false);
+    session.Disconnect();
+    return opened ? kExitOk : kExitRuntimeError;
+  }
+
   esp::EspSession owner(api);
-  if (!owner.Connect(UniqueClientSpec("esptool-oq1")) || !owner.CreateQueue()) {
-    ReportSession(owner, false);
-    owner.Disconnect();
-    return 1;
+  owner.SetQuietOutput(options.json);
+  if (!owner.Connect(BuildSessionClientSpec("esptool-oq1", options)) ||
+      !owner.CreateQueue()) {
+    const esp::EspResult hr = LastSessionError(owner);
+    if (options.json) {
+      LogSteps(owner);
+      JsonWriter jw;
+      jw.BeginEnvelope(false, "open-queue", hr);
+      WriteStepsJson(jw, owner);
+      jw.EndEnvelope();
+      owner.Disconnect();
+      EmitJsonEnvelope(jw);
+    } else {
+      ReportSession(owner, false);
+      owner.Disconnect();
+    }
+    return kExitRuntimeError;
+  }
+  if (options.clear_queue) {
+    (void)owner.ClearQueue();
   }
   esp::Guid id{};
   if (!owner.GetQueueId(id)) {
-    ReportSession(owner, false);
-    owner.Disconnect();
-    return 1;
+    const esp::EspResult hr = LastSessionError(owner);
+    if (options.json) {
+      LogSteps(owner);
+      JsonWriter jw;
+      jw.BeginEnvelope(false, "open-queue", hr);
+      WriteStepsJson(jw, owner);
+      jw.EndEnvelope();
+      owner.Disconnect();
+      EmitJsonEnvelope(jw);
+    } else {
+      ReportSession(owner, false);
+      owner.Disconnect();
+    }
+    return kExitRuntimeError;
   }
   esp::EspSession opener(api);
-  const bool second_session = opener.Connect(UniqueClientSpec("esptool-oq2")) &&
-                              opener.OpenQueueById(id);
+  opener.SetQuietOutput(options.json);
+  const bool second_session =
+      opener.Connect(UniqueClientSpec("esptool-oq2")) &&
+      opener.OpenQueueById(id);
   bool opened = second_session;
   if (!opened) {
     opened = owner.OpenQueueById(id);
   }
+  const esp::EspResult hr = opened ? esp::kOk : LastSessionError(owner);
+
+  if (options.json) {
+    LogSteps(owner);
+    LogSteps(opener);
+    JsonWriter jw;
+    jw.BeginEnvelope(opened, "open-queue", hr);
+    jw.Key("queue_id").String(FormatGuidValue(id));
+    jw.Key("opened").Bool(opened);
+    jw.EndEnvelope();
+    opener.Disconnect();
+    owner.Disconnect();
+    EmitJsonEnvelope(jw);
+    return opened ? kExitOk : kExitRuntimeError;
+  }
+
   std::printf("open-queue %s\n", opened ? "ok" : "fail");
   ReportSession(owner, false);
   ReportSession(opener, false);
   opener.Disconnect();
   owner.Disconnect();
-  return opened ? 0 : 1;
+  return opened ? kExitOk : kExitRuntimeError;
 }
 
-[[nodiscard]] int RunTrust(const esp::EspApi& api) {
-  PrintTrustState();
-  PrintSeparator();
+[[nodiscard]] int RunTrust(const esp::EspApi& api, const Options& options) {
+  ppl::IfeoWespState tag_state;
+  bool tag_applied = false;
+  if (const int rc = MaybeApplyIfeoTagOption(options, tag_state, tag_applied);
+      rc != kExitOk) {
+    return rc;
+  }
+  const std::wstring ifeo_target =
+      tag_applied ? text::ToUtf16(tag_state.image_name) : std::wstring{};
+  const TrustSnapshot snap = CaptureTrustSnapshot(ifeo_target);
+
   esp::EspSession session(api);
-  const bool connected = session.Connect(UniqueClientSpec("esptool-trust"));
-  (void)session.CreateQueue();
+  session.SetQuietOutput(options.json);
+  const bool connected =
+      session.Connect(BuildSessionClientSpec("esptool-trust", options));
+  const bool queue_ok = connected && session.CreateQueue();
+  const esp::EspResult hr = connected ? esp::kOk : LastSessionError(session);
+  const std::string cid = FormatGuidValue(session.ClientId());
+
+  if (options.json) {
+    LogSteps(session);
+    JsonWriter jw;
+    jw.BeginEnvelope(connected, "trust", hr);
+    jw.Key("client_id").String(cid);
+    jw.Key("mvi_guid").Bool(session.ClientId().data1 ==
+                            ppl::kMviClientGuidData1);
+    jw.Key("queue_created").Bool(queue_ok);
+    WriteTrustSnapshotJson(jw, snap);
+    WriteStepsJson(jw, session);
+    jw.EndEnvelope();
+    session.Disconnect();
+    EmitJsonEnvelope(jw);
+    return connected ? kExitOk : kExitRuntimeError;
+  }
+
+  PrintTrustSnapshot(snap);
+  PrintSeparator();
   ReportSession(session, false);
   session.Disconnect();
-  return connected ? 0 : 1;
+  return connected ? kExitOk : kExitRuntimeError;
 }
 
-[[nodiscard]] bool ParseCsvIds(std::string_view text,
-                               std::vector<unsigned>& out) {
+[[nodiscard]] bool ParsePropertyIds(std::string_view kind,
+                                    std::string_view text,
+                                    std::vector<unsigned>& out) {
   out.clear();
   if (text.empty()) {
     return true;
   }
+  const std::optional<std::int32_t> ctor =
+      esp::ResolveFilterConstructorByName(kind);
   for (const std::string& part : text::Split(std::string(text), ',')) {
     const std::string_view trimmed = text::Trim(part);
+    if (trimmed.empty()) {
+      return false;
+    }
+    if (trimmed.size() > 8 &&
+        esp::EqualsAsciiCaseInsensitive(trimmed.substr(0, 8), "context:")) {
+      std::uint64_t ctx_key = 0;
+      if (!text::ParseUnsigned(trimmed.substr(8), ctx_key) ||
+          ctx_key > esp::kContextKeyMaxId) {
+        return false;
+      }
+      out.push_back(esp::MakeContextKeyPropertyId(
+          static_cast<std::uint32_t>(ctx_key)));
+      continue;
+    }
+    std::uint64_t parsed = 0;
+    if (text::ParseUnsigned(trimmed, parsed)) {
+      if (parsed == 0 || parsed > std::numeric_limits<unsigned>::max()) {
+        return false;
+      }
+      out.push_back(static_cast<unsigned>(parsed));
+      continue;
+    }
+    if (ctor.has_value()) {
+      if (const auto prop_id = esp::ResolvePropertyByName(*ctor, trimmed)) {
+        out.push_back(*prop_id);
+        continue;
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] bool ParseSupportedProbeIds(std::string_view kind,
+                                          std::string_view text,
+                                          std::vector<unsigned>& out) {
+  out.clear();
+  if (text.empty()) {
+    return true;
+  }
+  const std::string_view trimmed_all = text::Trim(text);
+  if (text::EqualsIgnoreCase(trimmed_all, "all")) {
+    if (const auto ctor = esp::ResolveFilterConstructorByName(kind)) {
+      for (const esp::PropertySchemaEntry& entry : esp::kPropertySchemas) {
+        if (entry.ctor == *ctor && entry.property_id != 0) {
+          out.push_back(entry.property_id);
+        }
+      }
+    }
+    return !out.empty();
+  }
+  for (const std::string& part : text::Split(std::string(text), ',')) {
+    const std::string_view trimmed = text::Trim(part);
+    if (trimmed.empty()) {
+      return false;
+    }
+    if (trimmed.size() > 8 &&
+        esp::EqualsAsciiCaseInsensitive(trimmed.substr(0, 8), "context:")) {
+      std::uint64_t ctx_key = 0;
+      if (!text::ParseUnsigned(trimmed.substr(8), ctx_key) ||
+          ctx_key > esp::kContextKeyMaxId) {
+        return false;
+      }
+      out.push_back(esp::MakeContextKeyPropertyId(
+          static_cast<std::uint32_t>(ctx_key)));
+      continue;
+    }
     std::uint64_t parsed = 0;
     if (!text::ParseUnsigned(trimmed, parsed) ||
         parsed > std::numeric_limits<unsigned>::max()) {
       return false;
+    }
+    if (parsed == 0) {
+      continue;
     }
     out.push_back(static_cast<unsigned>(parsed));
   }
@@ -716,12 +2098,7 @@ template <typename Action>
 }
 
 [[nodiscard]] bool ParseGuidOption(std::string_view text, esp::Guid& out) {
-  std::array<std::uint8_t, text::kGuidOctets> bytes{};
-  if (!text::ParseGuid(text, bytes)) {
-    return false;
-  }
-  out = std::bit_cast<esp::Guid>(bytes);
-  return true;
+  return ParseGuidText(text, out);
 }
 
 [[nodiscard]] bool ParseFileIdHex(std::string_view text,
@@ -811,7 +2188,16 @@ void FindProcessEqualsLeaf(const model::FilterNode& node, bool under_not,
     if (spec.eventType != esp::kEventProcessCreate) {
       continue;
     }
-    FindProcessEqualsLeaf(spec.filter, false, found);
+    if (!spec.filters.empty()) {
+      for (const model::FilterNode& root : spec.filters) {
+        FindProcessEqualsLeaf(root, false, found);
+        if (!found.empty()) {
+          break;
+        }
+      }
+    } else {
+      FindProcessEqualsLeaf(spec.filter, false, found);
+    }
     if (!found.empty()) {
       break;
     }
@@ -891,35 +2277,140 @@ void FindProcessEqualsLeaf(const model::FilterNode& node, bool under_not,
   });
 }
 
-void ApplyOptionalRefOps(esp::EspSession& session, const Options& options,
-                         const std::string& kind, esp::ObjectReference& ref,
-                         esp::EventObject view) {
+[[nodiscard]] bool DocumentWantsRegSetValueTrigger(
+    const model::RuleDocument& document) noexcept {
+  return std::ranges::any_of(document.rules, [](const model::RuleSpec& spec) {
+    return spec.eventType == esp::kEventRegSetValueKey;
+  });
+}
+
+[[nodiscard]] bool DocumentWantsKtmCommitTrigger(
+    const model::RuleDocument& document) noexcept {
+  return std::ranges::any_of(document.rules, [](const model::RuleSpec& spec) {
+    return spec.eventType == esp::kEventKtmTransactionCommit;
+  });
+}
+
+[[nodiscard]] bool SpawnRegSetValueTrigger() {
+  HKEY key = nullptr;
+  const std::wstring subkey =
+      L"Software\\esptool_notify_probe_" + std::to_wstring(GetCurrentProcessId());
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, subkey.c_str(), 0, nullptr,
+                      REG_OPTION_VOLATILE, KEY_SET_VALUE | DELETE, nullptr,
+                      &key, nullptr) != ERROR_SUCCESS) {
+    return false;
+  }
+  const DWORD value = 1;
+  const LONG status = RegSetValueExW(
+      key, L"Probe", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value),
+      sizeof(value));
+  RegCloseKey(key);
+  RegDeleteKeyW(HKEY_CURRENT_USER, subkey.c_str());
+  return status == ERROR_SUCCESS;
+}
+
+[[nodiscard]] bool SpawnKtmCommitTrigger() {
+  HMODULE ktm =
+      LoadLibraryExW(L"ktmw32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+  if (ktm == nullptr || k32 == nullptr) {
+    if (ktm != nullptr) {
+      FreeLibrary(ktm);
+    }
+    return false;
+  }
+  using CreateTransactionFn = HANDLE(WINAPI*)(
+      LPSECURITY_ATTRIBUTES, LPGUID, DWORD, DWORD, DWORD, DWORD, LPWSTR);
+  using CommitTransactionFn = BOOL(WINAPI*)(HANDLE);
+  using CreateFileTransactedWFn = HANDLE(WINAPI*)(
+      LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES, DWORD, DWORD, HANDLE,
+      HANDLE, PUSHORT, PVOID);
+  const auto create_tx = reinterpret_cast<CreateTransactionFn>(
+      GetProcAddress(ktm, "CreateTransaction"));
+  const auto commit_tx = reinterpret_cast<CommitTransactionFn>(
+      GetProcAddress(ktm, "CommitTransaction"));
+  const auto create_file_tx = reinterpret_cast<CreateFileTransactedWFn>(
+      GetProcAddress(k32, "CreateFileTransactedW"));
+  bool ok = false;
+  if (create_tx != nullptr && commit_tx != nullptr &&
+      create_file_tx != nullptr) {
+    wchar_t temp_dir[MAX_PATH]{};
+    const DWORD dir_len = GetTempPathW(MAX_PATH, temp_dir);
+    const std::wstring temp_file =
+        dir_len > 0
+            ? (std::wstring(temp_dir, dir_len) + L"esptool_txf_" +
+               std::to_wstring(GetCurrentProcessId()) + L"_" +
+               std::to_wstring(GetTickCount64()) + L".txt")
+            : std::wstring{};
+    wchar_t desc[] = L"esptool-ktm-probe";
+    const HANDLE tx = create_tx(nullptr, nullptr, 0, 0, 0, 0, desc);
+    if (tx != nullptr && tx != INVALID_HANDLE_VALUE) {
+      if (!temp_file.empty()) {
+        const HANDLE fh = create_file_tx(
+            temp_file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL, nullptr, tx, nullptr, nullptr);
+        if (fh != nullptr && fh != INVALID_HANDLE_VALUE) {
+          const char payload[] = "txf";
+          DWORD written = 0;
+          (void)WriteFile(fh, payload, sizeof(payload) - 1, &written, nullptr);
+          CloseHandle(fh);
+        }
+      }
+      ok = (commit_tx(tx) != FALSE);
+      CloseHandle(tx);
+    }
+    if (!temp_file.empty()) {
+      DeleteFileW(temp_file.c_str());
+    }
+  }
+  FreeLibrary(ktm);
+  return ok;
+}
+
+[[nodiscard]] bool ApplyOptionalRefOps(esp::EspSession& session,
+                                       const Options& options,
+                                       const std::string& kind,
+                                       esp::ObjectReference& ref,
+                                       esp::EventObject view) {
+  bool ok = true;
   if (options.duplicate) {
     esp::ObjectReference copy;
     if (session.DuplicateReference(ref, copy)) {
       session.CloseReference(copy);
+    } else {
+      ok = false;
     }
   }
   std::vector<unsigned> ids;
-  if (ParseCsvIds(options.properties, ids) && !ids.empty() && kind != "event") {
-    (void)session.QueryKind(kind, view, ids.data(),
-                            static_cast<unsigned>(ids.size()));
-  }
-  if (!options.supported.empty()) {
-    std::uint64_t parsed = 0;
-    if (text::ParseUnsigned(options.supported, parsed) &&
-        parsed <= std::numeric_limits<unsigned>::max()) {
-      std::uint32_t supported = 0;
-      (void)session.IsPropertySupported(kind, static_cast<unsigned>(parsed),
-                                        supported);
+  if (!options.properties.empty()) {
+    if (!ParsePropertyIds(kind, options.properties, ids) || ids.empty()) {
+      return false;
+    }
+    if (kind != "event" &&
+        !session.QueryKind(kind, view, ids.data(),
+                           static_cast<unsigned>(ids.size()))) {
+      ok = false;
     }
   }
-  if (options.context_set) {
-    (void)session.SetEventObjectContextKey(ref);
+  if (!options.supported.empty()) {
+    std::vector<unsigned> sup_ids;
+    if (!ParseSupportedProbeIds(kind, options.supported, sup_ids)) {
+      return false;
+    }
+    for (const unsigned prop_id : sup_ids) {
+      std::uint32_t supported = 0;
+      if (!session.IsPropertySupported(kind, prop_id, supported)) {
+        ok = false;
+      }
+    }
   }
-  if (options.context_enum) {
-    (void)session.EnumerateEventObjectContextKeys(ref);
+  if (options.context_set && !session.SetEventObjectContextKey(view)) {
+    ok = false;
   }
+  if (options.context_enum && !session.EnumerateEventObjectContextKeys(view)) {
+    ok = false;
+  }
+  return ok;
 }
 
 [[nodiscard]] bool CreateReferenceForKind(esp::EspSession& session,
@@ -975,12 +2466,10 @@ void ApplyOptionalRefOps(esp::EspSession& session, const Options& options,
     }
     return session.CreateVolumeReference(volume, ref);
   }
-  if (kind == "registry") {
+  if (kind == "registry" || kind == "registry-key") {
     if (options.path.empty()) {
       return false;
     }
-    // Kind-1 path descriptor. Esp::EnsureNtRegistryPath expands HKLM\...
-    // Pre-expanding to \Registry\Machine\... returns ERROR_BAD_PATHNAME.
     return session.CreatePathReference("EspCreateRegistryKeyReference",
                                        text::ToUtf16(options.path), ref);
   }
@@ -1005,8 +2494,7 @@ void ApplyOptionalRefOps(esp::EspSession& session, const Options& options,
     return session.CreatePathReference("EspCreateMailslotReference",
                                        text::ToUtf16(options.path), ref);
   }
-  if (kind == "file" || kind == "fileobject" || kind == "stream" ||
-      kind == "filestream") {
+  if (kind == "file" || kind == "stream" || kind == "filestream") {
     if (!options.file_id.empty()) {
       esp::Guid volume{};
       esp::FileIdDescriptorRaw file_id{};
@@ -1040,232 +2528,643 @@ void ApplyOptionalRefOps(esp::EspSession& session, const Options& options,
   return false;
 }
 
-[[nodiscard]] int RunQuery(const esp::EspApi& api, const Options& options) {
-  if (options.kind.empty()) {
-    return RunConnectedAction(api, [](esp::EspSession& session) {
-      (void)session.QueryAllProperties();
-    });
+[[nodiscard]] model::ParseOutcome BuildDefaultNotifyRuleDocument(
+    std::string_view explicit_kind) {
+  const DWORD self_pid = GetCurrentProcessId();
+  const std::string_view canon = esp::CanonicalQueryKind(explicit_kind);
+  std::string event_name = "FoCreate";
+  std::string query_kind = "fileobject";
+  if (canon == "registry-key-object" || canon == "registry") {
+    event_name = "RegSetValueKey";
+    query_kind = std::string(canon);
+  } else if (canon == "ktm") {
+    event_name = "KtmTransactionCommit";
+    query_kind = "ktm";
+  } else if (!canon.empty() && canon != "unknown" && canon != "event" &&
+             canon != "client") {
+    query_kind = std::string(canon);
   }
-  const std::string kind = text::ToLowerAscii(options.kind);
+  const model::ClientSpec unique_client = UniqueClientSpec("esptool-nf");
+  const std::string filter_xml =
+      canon == "ktm"
+          ? std::string{}
+          : std::format(
+                "<filter type=\"10\" scope=\"actor\" property=\"6\" op=\"eq\" "
+                "value=\"{}\"/>",
+                self_pid);
+  const std::string xml = std::format(
+      "<esptool>"
+      "<client name=\"{}\" altitude=\"{}\"/>"
+      "<rules>"
+      "<rule name=\"auto-notify\" event=\"{}\" action=\"notify\">"
+      "{}"
+      "<query kind=\"{}\" properties=\"1\"/>"
+      "</rule>"
+      "</rules>"
+      "</esptool>",
+      unique_client.name, unique_client.altitude, event_name, filter_xml,
+      query_kind);
+  return model::ParseRuleText(xml);
+}
+
+void PrintQueryJson(const esp::EspSession& session, std::string_view command,
+                    std::string_view kind, bool ok, esp::EspResult hr) {
+  JsonWriter jw;
+  jw.BeginEnvelope(ok, command, hr);
+  jw.Key("kind").String(kind);
+  jw.Key("properties").BeginArray();
+  for (const auto& qp : session.QueriedProperties()) {
+    jw.BeginObject();
+    jw.Key("family").String(qp.family);
+    jw.Key("id").Uint64(qp.property_id);
+    jw.Key("name").String(qp.property_name);
+    jw.Key("type").Uint64(qp.type);
+    jw.Key("type_name").String(qp.type_name);
+    jw.Key("ok").Bool(qp.ok);
+    jw.Key("value").RawValue(qp.json_value);
+    jw.EndObject();
+  }
+  jw.EndArray();
+  jw.Key("supported").BeginArray();
+  for (const auto& sp : session.SupportedProbes()) {
+    jw.BeginObject();
+    jw.Key("kind").String(sp.kind);
+    jw.Key("id").Uint64(sp.property_id);
+    jw.Key("supported").Bool(sp.supported != 0);
+    jw.EndObject();
+  }
+  jw.EndArray();
+  jw.EndEnvelope();
+  EmitJsonEnvelope(jw);
+}
+
+void PrintCollectionsJson(const esp::EspSession& session, bool ok,
+                          esp::EspResult hr, bool reattached) {
+  JsonWriter jw;
+  jw.BeginEnvelope(ok, "collections", hr);
+  jw.Key("client_id").String(FormatGuidValue(session.ClientId()));
+  jw.Key("reattached").Bool(reattached);
+  jw.Key("count").Uint64(session.CollectionEntries().size());
+  jw.Key("entries").BeginArray();
+  for (const auto& ce : session.CollectionEntries()) {
+    jw.RawValue(ce.json_value);
+  }
+  jw.EndArray();
+  jw.Key("collection_ids").BeginArray();
+  for (const esp::Guid& cid : session.EnumeratedCollectionIds()) {
+    jw.String(FormatGuidValue(cid));
+  }
+  jw.EndArray();
+  jw.EndEnvelope();
+  EmitJsonEnvelope(jw);
+}
+
+void PrintContextJson(const esp::EspSession& session, bool ok,
+                      esp::EspResult hr, bool reattached) {
+  JsonWriter jw;
+  jw.BeginEnvelope(ok, "context", hr);
+  jw.Key("client_id").String(FormatGuidValue(session.ClientId()));
+  jw.Key("reattached").Bool(reattached);
+  jw.Key("count").Uint64(session.DecodedContextKeys().size());
+  jw.Key("keys").BeginArray();
+  for (const auto& ck : session.DecodedContextKeys()) {
+    jw.RawValue(ck.json_value);
+  }
+  jw.EndArray();
+  jw.EndEnvelope();
+  EmitJsonEnvelope(jw);
+}
+
+[[nodiscard]] int RunNotifyDrivenQueryOrRefs(
+    const esp::EspApi& api, const Options& options,
+    const ProvisioningContext& ctx, const TrustPlan& plan,
+    std::string_view caller_cmd, std::string_view explicit_kind) {
+  std::optional<model::ParseOutcome> parsed;
+  if (options.rules_path.empty()) {
+    parsed = BuildDefaultNotifyRuleDocument(explicit_kind);
+  } else {
+    parsed = LoadRuleDocument(options, caller_cmd);
+  }
+  if (!parsed) {
+    return kExitInvalidArgs;
+  }
+  if (!parsed->ok) {
+    return FailUsage(std::format("rule parse error: {}", parsed->error));
+  }
+  std::vector<unsigned> explicit_props;
+  if (!options.properties.empty() &&
+      !ParsePropertyIds(explicit_kind.empty() ? "process" : explicit_kind,
+                        options.properties, explicit_props)) {
+    return FailUsage("invalid --properties");
+  }
+
+  (void)CleanOrphanClients(api, options.fresh, caller_cmd);
   esp::EspSession session(api);
-  const bool connected = session.Connect(UniqueClientSpec("esptool-query"));
-  if (!connected) {
-    ReportSession(session, false);
+  session.SetQuietOutput(options.json);
+  const RulesPrep prep =
+      PrepareRulesSession(session, parsed->document, options, ctx, plan);
+  if (prep != RulesPrep::Ok) {
+    const esp::EspResult hr = LastSessionError(session);
+    if (options.json) {
+      LogSteps(session);
+      PrintQueryJson(session, caller_cmd,
+                     explicit_kind.empty() ? "notify" : explicit_kind, false,
+                     hr);
+    } else {
+      ReportSession(session, true);
+    }
     session.Disconnect();
-    return 1;
+    return kExitRuntimeError;
   }
-  bool ok = false;
+
+  if (!explicit_kind.empty() || !explicit_props.empty() ||
+      options.context_set || options.context_enum) {
+    model::QueryRecipe cli_recipe{};
+    cli_recipe.kind = std::string(explicit_kind);
+    cli_recipe.properties = std::move(explicit_props);
+    cli_recipe.context_set = options.context_set;
+    cli_recipe.context_enum = options.context_enum;
+    session.AddNotifyQueryRecipe(0, std::move(cli_recipe));
+  }
+
+  std::wstring fo_path;
+  esptool::UniqueHandle child_process;
+  if (DocumentWantsRegSetValueTrigger(parsed->document)) {
+    (void)SpawnRegSetValueTrigger();
+  } else if (DocumentWantsKtmCommitTrigger(parsed->document)) {
+    (void)SpawnKtmCommitTrigger();
+  } else if (DocumentWantsFoTrigger(parsed->document)) {
+    if (SpawnFoCreateTrigger(fo_path)) {
+      session.SetNotifyFallbackPath(fo_path);
+    }
+  } else {
+    DWORD child_pid = 0;
+    if (SpawnProcessCreateTrigger(parsed->document, child_pid, child_process)) {
+      session.SetNotifyFallbackPid(static_cast<int>(child_pid));
+    }
+  }
+
+  session.PumpNotifications(options.duration_ms, 1);
+  bool query_ok =
+      session.NotificationsReceived() > 0 && session.LastNotifyQueryOk();
+  if (session.NotificationsReceived() > 0 && explicit_kind.empty() &&
+      explicit_props.empty() && !options.context_set && !options.context_enum &&
+      std::ranges::all_of(parsed->document.rules,
+                          [](const model::RuleSpec& s) {
+                            return s.queries.empty();
+                          })) {
+    query_ok = session.QueryFromNotification();
+  }
+
+  const esp::EspResult hr =
+      query_ok ? esp::kOk : LastSessionError(session, esp::kTimeout);
+  if (options.json) {
+    LogSteps(session);
+    PrintQueryJson(session, caller_cmd,
+                   explicit_kind.empty() ? "notify" : explicit_kind, query_ok,
+                   hr);
+  } else {
+    ReportSession(session, true);
+  }
+  session.Disconnect();
+  if (child_process) {
+    TerminateProcess(child_process.get(), 0);
+    WaitForSingleObject(child_process.get(), kProcessCreateTriggerWaitMs);
+  }
+  if (!fo_path.empty()) {
+    DeleteFileW(fo_path.c_str());
+  }
+  return query_ok ? kExitOk : kExitRuntimeError;
+}
+
+[[nodiscard]] int RunQuery(const esp::EspApi& api, const Options& options,
+                           const ProvisioningContext& ctx,
+                           const TrustPlan& plan) {
+  if (options.from_notify) {
+    return RunNotifyDrivenQueryOrRefs(api, options, ctx, plan, "query",
+                                      text::ToLowerAscii(options.kind));
+  }
+  if (options.kind.empty()) {
+    esp::EspSession session(api);
+    session.SetQuietOutput(options.json);
+    const bool ok =
+        session.Connect(BuildSessionClientSpec("esptool-query", options)) &&
+        session.QueryAllProperties();
+    const esp::EspResult hr = ok ? esp::kOk : LastSessionError(session);
+    if (options.json) {
+      LogSteps(session);
+      PrintQueryJson(session, "query", "all", ok, hr);
+    } else {
+      ReportSession(session, false);
+    }
+    session.Disconnect();
+    return ok ? kExitOk : kExitRuntimeError;
+  }
+
+  const std::string kind = text::ToLowerAscii(options.kind);
+  const std::string query_kind(esp::CanonicalQueryKind(kind));
+  if (query_kind == "client") {
+    if (options.properties.empty() && options.supported.empty()) {
+      return FailUsage(
+          "query --kind client requires --properties or --supported");
+    }
+    std::vector<unsigned> check_ids;
+    if (!options.properties.empty() &&
+        (!ParsePropertyIds(query_kind, options.properties, check_ids) ||
+         check_ids.empty())) {
+      return FailUsage("invalid --properties");
+    }
+    if (!options.supported.empty() &&
+        !ParseSupportedProbeIds(query_kind, options.supported, check_ids)) {
+      return FailUsage("invalid --supported");
+    }
+  } else if (esp::QueryExportForKind(query_kind) == nullptr ||
+             !esp::KindHasReferenceCreate(kind)) {
+    if (esp::SupportExportForKind(query_kind) == nullptr) {
+      return FailUsage(std::format("unknown query kind: {}", kind));
+    }
+    if (options.supported.empty() && options.properties.empty()) {
+      return FailUsage(std::format(
+          "query --kind {} requires --supported (or --from-notify --rules)",
+          kind));
+    }
+    std::vector<unsigned> check_sup;
+    if (!options.supported.empty() &&
+        !ParseSupportedProbeIds(query_kind, options.supported, check_sup)) {
+      return FailUsage("invalid --supported");
+    }
+  } else {
+    std::vector<unsigned> check_ids;
+    if (!options.properties.empty() &&
+        (!ParsePropertyIds(query_kind, options.properties, check_ids) ||
+         check_ids.empty())) {
+      return FailUsage("invalid --properties");
+    }
+    if (!options.supported.empty() &&
+        !ParseSupportedProbeIds(query_kind, options.supported, check_ids)) {
+      return FailUsage("invalid --supported");
+    }
+  }
+
+  esp::EspSession session(api);
+  session.SetQuietOutput(options.json);
+  const bool connected =
+      session.Connect(BuildSessionClientSpec("esptool-query", options));
+  if (!connected) {
+    const esp::EspResult hr = LastSessionError(session);
+    if (options.json) {
+      LogSteps(session);
+      PrintQueryJson(session, "query", query_kind, false, hr);
+    } else {
+      ReportSession(session, false);
+    }
+    session.Disconnect();
+    return kExitRuntimeError;
+  }
+
+  bool ok = true;
   esp::ObjectReference ref;
   esp::EventObject view;
-  const std::string query_kind(esp::CanonicalQueryKind(kind));
-  if (kind == "client") {
-    if (options.properties.empty() && options.supported.empty()) {
-      ReportSession(session, false);
-      session.Disconnect();
-      return Fail("query --kind client requires --properties or --supported");
-    }
+  if (query_kind == "client") {
     std::vector<unsigned> ids;
-    if (!options.properties.empty()) {
-      if (!ParseCsvIds(options.properties, ids) || ids.empty()) {
-        ReportSession(session, false);
-        session.Disconnect();
-        return Fail("invalid --properties");
+    if (!options.properties.empty() &&
+        ParsePropertyIds(query_kind, options.properties, ids) && !ids.empty()) {
+      if (!session.QueryKind(query_kind, view, ids.data(),
+                             static_cast<unsigned>(ids.size()))) {
+        ok = false;
       }
-      (void)session.QueryKind(kind, view, ids.data(),
-                              static_cast<unsigned>(ids.size()));
-      ok = true;
     }
     if (!options.supported.empty()) {
-      std::uint64_t parsed = 0;
-      if (!text::ParseUnsigned(options.supported, parsed) ||
-          parsed > std::numeric_limits<unsigned>::max()) {
-        session.Disconnect();
-        return Fail("invalid --supported");
+      std::vector<unsigned> sup_ids;
+      if (ParseSupportedProbeIds(query_kind, options.supported, sup_ids)) {
+        for (const unsigned prop_id : sup_ids) {
+          std::uint32_t supported = 0;
+          if (!session.IsPropertySupported(query_kind, prop_id, supported)) {
+            ok = false;
+          }
+        }
       }
-      std::uint32_t supported = 0;
-      (void)session.IsPropertySupported(kind, static_cast<unsigned>(parsed),
-                                        supported);
-      ok = true;
     }
-  } else if (esp::QueryExportForKind(kind) == nullptr ||
+  } else if (esp::QueryExportForKind(query_kind) == nullptr ||
              !esp::KindHasReferenceCreate(kind)) {
-    if (esp::QueryExportForKind(kind) == nullptr) {
-      (void)session.QueryKind("event", view, nullptr, 0);
-    }
     if (!options.supported.empty()) {
-      std::uint64_t parsed = 0;
-      if (!text::ParseUnsigned(options.supported, parsed) ||
-          parsed > std::numeric_limits<unsigned>::max()) {
-        session.Disconnect();
-        return Fail("invalid --supported");
+      std::vector<unsigned> sup_ids;
+      if (ParseSupportedProbeIds(query_kind, options.supported, sup_ids)) {
+        for (const unsigned prop_id : sup_ids) {
+          std::uint32_t supported = 0;
+          if (!session.IsPropertySupported(query_kind, prop_id, supported)) {
+            ok = false;
+          }
+        }
       }
-      std::uint32_t supported = 0;
-      (void)session.IsPropertySupported(
-          query_kind, static_cast<unsigned>(parsed), supported);
-      ok = true;
     }
     if (!options.properties.empty()) {
       std::fprintf(stderr,
-                   "query --kind %s has no reference create; --properties "
-                   "needs a view from refs or monitor\n",
+                   "query --kind %s has no standalone reference create; use "
+                   "--from-notify --rules <xml>\n",
                    kind.c_str());
+      ok = false;
     }
   } else {
     ok = CreateReferenceForKind(session, options, kind, ref);
     if (ok) {
-      (void)session.UnwrapReference(ref, view);
-      ApplyOptionalRefOps(session, options, query_kind, ref, view);
+      if (!session.UnwrapReference(ref, view) || !view) {
+        ok = false;
+      } else if (!ApplyOptionalRefOps(session, options, query_kind, ref,
+                                      view)) {
+        ok = false;
+      }
       session.CloseReference(ref);
     }
   }
-  ReportSession(session, false);
+
+  const esp::EspResult hr =
+      ok ? esp::kOk : LastSessionError(session, esp::kInvalidArg);
+  if (options.json) {
+    LogSteps(session);
+    PrintQueryJson(session, "query", query_kind, ok, hr);
+  } else {
+    ReportSession(session, false);
+  }
   session.Disconnect();
-  return ok ? 0 : 1;
+  return ok ? kExitOk : kExitRuntimeError;
 }
 
-[[nodiscard]] int RunRefs(const esp::EspApi& api, const Options& options) {
+[[nodiscard]] int RunRefs(const esp::EspApi& api, const Options& options,
+                          const ProvisioningContext& ctx,
+                          const TrustPlan& plan) {
   std::string kind = text::ToLowerAscii(options.kind);
   if (kind.empty() && !options.positional.empty()) {
     kind = text::ToLowerAscii(options.positional[0]);
   }
   if (kind.empty()) {
-    return Fail("refs requires a kind (process, file, event, ...)");
+    return FailUsage("refs requires a kind (process, file, event, ...)");
   }
   if (options.from_notify) {
-    const auto parsed = LoadRuleDocument(options, "refs");
-    if (!parsed) {
-      return 1;
-    }
-    if (!parsed->ok) {
-      return Fail(std::format("rule parse error: {}", parsed->error));
-    }
-    (void)CleanOrphanClients(api, options.fresh, "refs");
-    esp::EspSession session(api);
-    const RulesPrep prep =
-        PrepareRulesSession(session, parsed->document, options);
-    if (prep != RulesPrep::Ok) {
-      ReportSession(session, true);
-      session.Disconnect();
-      return 1;
-    }
-    std::wstring fo_path;
-    esptool::UniqueHandle child_process;
-    if (DocumentWantsFoTrigger(parsed->document)) {
-      if (SpawnFoCreateTrigger(fo_path)) {
-        session.SetNotifyFallbackPath(fo_path);
-      }
-    } else {
-      DWORD child_pid = 0;
-      if (SpawnProcessCreateTrigger(parsed->document, child_pid,
-                                    child_process)) {
-        session.SetNotifyFallbackPid(static_cast<int>(child_pid));
-      }
-    }
-    session.PumpNotifications(options.duration_ms, 1);
-    if (parsed->document.rules.empty() ||
-        std::ranges::all_of(
-            parsed->document.rules,
-            [](const model::RuleSpec& spec) { return spec.queries.empty(); })) {
-      (void)session.QueryFromNotification();
-    }
-    ReportSession(session, true);
-    session.Disconnect();
-    if (child_process) {
-      TerminateProcess(child_process.get(), 0);
-      WaitForSingleObject(child_process.get(), kProcessCreateTriggerWaitMs);
-    }
-    if (!fo_path.empty()) {
-      DeleteFileW(fo_path.c_str());
-    }
-    const bool created =
-        std::ranges::any_of(session.Steps(), [](const esp::StepResult& step) {
-          return step.ok && (step.step == "EspCreateProcessReference" ||
-                             step.step == "EspCreateFileReferenceByPath" ||
-                             step.step == "EspCreateEventObjectReferenceById");
-        });
-    return created ? 0 : 1;
+    return RunNotifyDrivenQueryOrRefs(
+        api, options, ctx, plan, "refs",
+        kind == "event" ? std::string_view{} : std::string_view{kind});
   }
 
   esp::EspSession session(api);
-  if (!session.Connect(UniqueClientSpec("esptool-refs"))) {
-    ReportSession(session, false);
-    session.Disconnect();
-    return 1;
-  }
-  esp::ObjectReference ref;
-  const bool created = CreateReferenceForKind(session, options, kind, ref);
-  if (created) {
-    std::printf("ref created kind=%s\n", kind.c_str());
-    esp::EventObject view;
-    (void)session.UnwrapReference(ref, view);
-    if (view) {
-      int type = 0;
-      (void)session.GetEventObjectType(view, type);
-      std::uint64_t id = 0;
-      (void)session.GetEventObjectId(view, id);
+  session.SetQuietOutput(options.json);
+  if (!session.Connect(BuildSessionClientSpec("esptool-refs", options))) {
+    const esp::EspResult hr = LastSessionError(session);
+    if (options.json) {
+      LogSteps(session);
+      PrintQueryJson(session, "refs", kind, false, hr);
+    } else {
+      ReportSession(session, false);
     }
-    ApplyOptionalRefOps(session, options,
-                        std::string(esp::CanonicalQueryKind(kind)), ref, view);
+    session.Disconnect();
+    return kExitRuntimeError;
+  }
+
+  esp::ObjectReference ref;
+  bool ok = CreateReferenceForKind(session, options, kind, ref);
+  int obj_type = 0;
+  std::uint64_t obj_id = 0;
+  if (ok) {
+    if (!options.json) {
+      std::printf("ref created kind=%s\n", kind.c_str());
+    }
+    esp::EventObject view;
+    if (!session.UnwrapReference(ref, view) || !view) {
+      ok = false;
+    } else {
+      (void)session.GetEventObjectType(view, obj_type);
+      (void)session.GetEventObjectId(view, obj_id);
+      if (!ApplyOptionalRefOps(session, options,
+                               std::string(esp::CanonicalQueryKind(kind)), ref,
+                               view)) {
+        ok = false;
+      }
+    }
     session.CloseReference(ref);
   }
+
+  const esp::EspResult hr =
+      ok ? esp::kOk : LastSessionError(session, esp::kInvalidArg);
+  if (options.json) {
+    LogSteps(session);
+    JsonWriter jw;
+    jw.BeginEnvelope(ok, "refs", hr);
+    jw.Key("kind").String(kind);
+    jw.Key("object_type").Int64(obj_type);
+    jw.Key("object_id").Uint64(obj_id);
+    jw.Key("properties").BeginArray();
+    for (const auto& qp : session.QueriedProperties()) {
+      jw.BeginObject();
+      jw.Key("family").String(qp.family);
+      jw.Key("id").Uint64(qp.property_id);
+      jw.Key("name").String(qp.property_name);
+      jw.Key("ok").Bool(qp.ok);
+      jw.Key("value").RawValue(qp.json_value);
+      jw.EndObject();
+    }
+    jw.EndArray();
+    WriteStepsJson(jw, session);
+    jw.EndEnvelope();
+    session.Disconnect();
+    EmitJsonEnvelope(jw);
+    return ok ? kExitOk : kExitRuntimeError;
+  }
+
   ReportSession(session, false);
   session.Disconnect();
-  return created ? 0 : 1;
+  return ok ? kExitOk : kExitRuntimeError;
 }
 
 [[nodiscard]] int RunCollections(const esp::EspApi& api,
                                  const Options& options) {
-  const bool extended = options.enum_ids || options.open_collection ||
-                        options.collection_type_set || !options.guid.empty();
-  if (!extended) {
-    return RunConnectedAction(api, [](esp::EspSession& session) {
-      (void)session.ExerciseCollections();
-    });
+  if (options.collection_lifetime_set &&
+      (options.collection_lifetime < 1 || options.collection_lifetime > 3)) {
+    return FailUsage("collections --collection-lifetime must be 1..3");
   }
-  esp::EspSession session(api);
-  if (!session.Connect(model::ClientSpec{})) {
-    ReportSession(session, false);
-    session.Disconnect();
-    return 1;
+  if (options.collection_type_set &&
+      (options.collection_type < 1 || options.collection_type > 3)) {
+    return FailUsage("collections --type must be 1..3");
   }
-  esp::Guid open_id{};
+
+  esp::Guid reattach_id{};
+  bool has_reattach = false;
+  std::string reattach_err;
+  if (!ResolveReattachClientGuid(options, reattach_id, has_reattach,
+                                 reattach_err)) {
+    return FailUsage(reattach_err);
+  }
+
+  esp::Guid explicit_col_id{};
   const esp::Guid* open_ptr = nullptr;
-  if (!options.guid.empty()) {
-    if (!ParseGuidOption(options.guid, open_id)) {
-      ReportSession(session, false);
-      session.Disconnect();
-      return Fail("invalid --guid");
+  if (!options.collection_id.empty()) {
+    if (!ParseGuidOption(options.collection_id, explicit_col_id)) {
+      return FailUsage("collections --collection-id is not a valid GUID");
     }
-    open_ptr = &open_id;
+    open_ptr = &explicit_col_id;
   }
-  const bool ok = session.ExerciseCollectionsExtended(
-      static_cast<int>(options.collection_lifetime), options.enum_ids,
-      options.open_collection || open_ptr != nullptr, open_ptr,
-      options.collection_type);
-  ReportSession(session, false);
+
+  esp::EspSession session(api);
+  session.SetQuietOutput(options.json);
+
+  if (has_reattach) {
+    session.SetUnregisterOnDisconnect(false);
+    if (!session.ConnectExisting(reattach_id)) {
+      const esp::EspResult hr = LastSessionError(session);
+      if (options.json) {
+        LogSteps(session);
+        PrintCollectionsJson(session, false, hr, true);
+      } else {
+        ReportSession(session, false);
+      }
+      session.Disconnect();
+      return kExitRuntimeError;
+    }
+
+    bool ok = true;
+    int count = 0;
+    std::vector<esp::Guid> ids;
+    if (options.collection_lifetime_set && !options.all_client) {
+      ok = session.EnumerateCollectionIds(
+          static_cast<int>(options.collection_lifetime), count, &ids);
+    } else {
+      ok = session.EnumerateAllCollectionsForClient(count, &ids);
+    }
+    if (ok && (options.open_collection || open_ptr != nullptr)) {
+      const esp::Guid target = open_ptr != nullptr
+                                   ? *open_ptr
+                                   : (!ids.empty() ? ids.front() : esp::Guid{});
+      if (!esp::IsNull(target)) {
+        esp::Collection opened{};
+        if (!session.OpenNamedCollection(target, opened)) {
+          ok = false;
+        }
+      }
+    }
+    const esp::EspResult hr = ok ? esp::kOk : LastSessionError(session);
+    if (options.json) {
+      LogSteps(session);
+      PrintCollectionsJson(session, ok, hr, true);
+    } else {
+      std::printf("collections %d\n", count);
+      for (const esp::Guid& cid : ids) {
+        std::printf("collection %s\n", FormatGuidValue(cid).c_str());
+      }
+      ReportSession(session, false);
+    }
+    session.Disconnect();
+    return ok ? kExitOk : kExitRuntimeError;
+  }
+
+  const bool extended = options.enum_ids || options.open_collection ||
+                        options.collection_type_set ||
+                        options.collection_lifetime_set || open_ptr != nullptr;
+  if (!session.Connect(BuildSessionClientSpec("esptool-col", options))) {
+    const esp::EspResult hr = LastSessionError(session);
+    if (options.json) {
+      LogSteps(session);
+      PrintCollectionsJson(session, false, hr, false);
+    } else {
+      ReportSession(session, false);
+    }
+    session.Disconnect();
+    return kExitRuntimeError;
+  }
+  const bool ok =
+      extended ? session.ExerciseCollectionsExtended(
+                     static_cast<int>(options.collection_lifetime),
+                     options.enum_ids || options.collection_lifetime_set,
+                     options.open_collection || open_ptr != nullptr, open_ptr,
+                     options.collection_type)
+               : session.ExerciseCollections();
+  const esp::EspResult hr = ok ? esp::kOk : LastSessionError(session);
+  if (options.json) {
+    LogSteps(session);
+    PrintCollectionsJson(session, ok, hr, false);
+  } else {
+    ReportSession(session, false);
+  }
   session.Disconnect();
-  return ok ? 0 : 1;
+  return ok ? kExitOk : kExitRuntimeError;
 }
 
-[[nodiscard]] int RunContext(const esp::EspApi& api) {
-  return RunConnectedAction(api, [](esp::EspSession& session) {
-    (void)session.ExerciseContextKeys();
-  });
+[[nodiscard]] int RunContext(const esp::EspApi& api, const Options& options) {
+  esp::Guid reattach_id{};
+  bool has_reattach = false;
+  std::string reattach_err;
+  if (!ResolveReattachClientGuid(options, reattach_id, has_reattach,
+                                 reattach_err)) {
+    return FailUsage(reattach_err);
+  }
+
+  esp::EspSession session(api);
+  session.SetQuietOutput(options.json);
+  bool connected = false;
+  if (has_reattach) {
+    session.SetUnregisterOnDisconnect(false);
+    connected = session.ConnectExisting(reattach_id);
+  } else {
+    connected = session.Connect(BuildSessionClientSpec("esptool-ctx", options));
+  }
+  if (!connected) {
+    const esp::EspResult hr = LastSessionError(session);
+    if (options.json) {
+      LogSteps(session);
+      PrintContextJson(session, false, hr, has_reattach);
+    } else {
+      ReportSession(session, false);
+    }
+    session.Disconnect();
+    return kExitRuntimeError;
+  }
+
+  bool ok = false;
+  if (has_reattach && options.context_enum && !options.context_set) {
+    int count = 0;
+    ok = session.EnumerateClientContextKeys(count);
+  } else {
+    ok = session.ExerciseContextKeys();
+  }
+
+  const esp::EspResult hr = ok ? esp::kOk : LastSessionError(session);
+  if (options.json) {
+    LogSteps(session);
+    PrintContextJson(session, ok, hr, has_reattach);
+  } else {
+    ReportSession(session, false);
+  }
+  session.Disconnect();
+  return ok ? kExitOk : kExitRuntimeError;
 }
 
 [[nodiscard]] int RunExercise(const esp::EspApi& api, const Options& options) {
+  esp::IsolatedForwardOptions fwd;
+  fwd.dll_path = options.dll_path;
+  fwd.altitude = options.altitude;
+  fwd.client_name = options.client_name;
+  fwd.client_name_set = options.client_name_set;
+  fwd.mvi_guid = options.mvi_guid;
+  fwd.mvi_guid_requested = options.mvi_guid_requested;
+  fwd.permission = options.permission;
+  fwd.no_provision = options.no_provision;
+  fwd.no_auto_provision = options.no_auto_provision;
+  fwd.force_provision = options.force_provision;
+  fwd.level = options.level;
+  fwd.log_path = options.log_path;
+  fwd.log_set = options.log_set;
+  fwd.json = options.json;
+
   esp::EspSession session(api);
-  (void)session.Connect(model::ClientSpec{});
-  esp::EspExercise exercise(api, session);
+  session.SetQuietOutput(options.json);
+  if (!options.isolated) {
+    (void)session.Connect(BuildSessionClientSpec("esptool-ex", options));
+  }
+  esp::EspExercise exercise(api, session, std::move(fwd));
   const std::vector<esp::ExportOutcome> outcomes =
       options.isolated ? exercise.RunIsolated() : exercise.RunInProcess();
 
-  PrintSeparator();
-  std::printf("%-44s %-6s %-10s %-12s %-10s %s\n", "export", "arity",
-              "resolved", "invoked", "result", "detail");
   std::size_t resolved = 0;
   std::size_t invoked = 0;
-  std::size_t ok = 0;
+  std::size_t ok_count = 0;
   std::size_t failed = 0;
   std::size_t faulted = 0;
   for (const esp::ExportOutcome& outcome : outcomes) {
@@ -1276,7 +3175,7 @@ void ApplyOptionalRefOps(esp::EspSession& session, const Options& options,
       ++invoked;
     }
     if (outcome.invoked && outcome.result >= 0) {
-      ++ok;
+      ++ok_count;
     }
     if (outcome.invoked && outcome.result < 0) {
       ++failed;
@@ -1284,6 +3183,45 @@ void ApplyOptionalRefOps(esp::EspSession& session, const Options& options,
     if (outcome.invoked && IsFault(outcome.result)) {
       ++faulted;
     }
+  }
+
+  const bool sweep_ok = (faulted == 0 && resolved > 0 && invoked == resolved);
+  const esp::EspResult sweep_hr = sweep_ok ? esp::kOk : esp::kFail;
+
+  if (options.json) {
+    JsonWriter jw;
+    jw.BeginEnvelope(sweep_ok, "exercise", sweep_hr);
+    jw.Key("isolated").Bool(options.isolated);
+    jw.Key("total").Uint64(outcomes.size());
+    jw.Key("resolved").Uint64(resolved);
+    jw.Key("invoked").Uint64(invoked);
+    jw.Key("succeeded").Uint64(ok_count);
+    jw.Key("failed").Uint64(failed);
+    jw.Key("seh_fault_count").Uint64(faulted);
+    jw.Key("exports").BeginArray();
+    for (const esp::ExportOutcome& outcome : outcomes) {
+      const esp::EspResult hr = static_cast<esp::EspResult>(outcome.result);
+      jw.BeginObject();
+      jw.Key("name").String(outcome.name);
+      jw.Key("arity").Uint64(outcome.arity);
+      jw.Key("resolved").Bool(outcome.resolved);
+      jw.Key("invoked").Bool(outcome.invoked);
+      jw.Key("result").String(esp::HexResult(hr));
+      jw.Key("fault").Bool(outcome.invoked && IsFault(outcome.result));
+      jw.Key("detail").String(outcome.detail);
+      jw.EndObject();
+    }
+    jw.EndArray();
+    jw.EndEnvelope();
+    session.Disconnect();
+    EmitJsonEnvelope(jw);
+    return sweep_ok ? kExitOk : kExitRuntimeError;
+  }
+
+  PrintSeparator();
+  std::printf("%-44s %-6s %-10s %-12s %-10s %s\n", "export", "arity",
+              "resolved", "invoked", "result", "detail");
+  for (const esp::ExportOutcome& outcome : outcomes) {
     const esp::EspResult result = static_cast<esp::EspResult>(outcome.result);
     std::printf("%-44s %-6u %-10s %-12s %-10s %s\n", outcome.name.c_str(),
                 static_cast<unsigned>(outcome.arity),
@@ -1294,177 +3232,482 @@ void ApplyOptionalRefOps(esp::EspSession& session, const Options& options,
   PrintSeparator();
   std::printf(
       "total %zu, resolved %zu, invoked %zu, ok %zu, failed %zu, faulted %zu\n",
-      outcomes.size(), resolved, invoked, ok, failed, faulted);
+      outcomes.size(), resolved, invoked, ok_count, failed, faulted);
   session.Disconnect();
-  return 0;
+  return sweep_ok ? kExitOk : kExitRuntimeError;
 }
 
 [[nodiscard]] int RunCallOne(const esp::EspApi& api, const Options& options) {
   if (options.positional.empty()) {
-    std::fprintf(stderr, "call-one requires <name>\n");
-    return 2;
+    return FailUsage("call-one requires <name>");
   }
+  const std::string& export_name = options.positional[0];
+  if (!options.raw_exit && api.Find(export_name) == nullptr) {
+    return FailUsage(std::format("unknown export: {}", export_name));
+  }
+
   esp::EspSession session(api);
-  (void)session.Connect(model::ClientSpec{});
+  session.SetQuietOutput(options.json || options.raw_exit);
+  (void)session.Connect(BuildSessionClientSpec("esptool-c1", options));
+  esp::Guid out_guid{};
   const std::int64_t raw =
-      esp::EspExercise::CallOne(api, session, options.positional[0]);
+      esp::EspExercise::CallOne(api, session, export_name, &out_guid);
   const esp::EspResult result = static_cast<esp::EspResult>(raw);
-  std::printf("%s %s %s\n", options.positional[0].c_str(),
-              esp::HexResult(result).c_str(),
-              esp::DescribeResult(result).c_str());
+  const bool ok = esp::Succeeded(result) && !IsFault(raw);
+
+  if (options.raw_exit) {
+    session.Disconnect();
+    return static_cast<int>(static_cast<std::uint32_t>(result));
+  }
+
+  if (options.json) {
+    JsonWriter jw;
+    jw.BeginEnvelope(ok, "call-one", result);
+    jw.Key("export").String(export_name);
+    jw.Key("detail").String(esp::DescribeResult(result));
+    if (ok && !esp::IsNull(out_guid)) {
+      jw.Key("guid").String(FormatGuidValue(out_guid));
+    }
+    jw.EndEnvelope();
+    session.Disconnect();
+    EmitJsonEnvelope(jw);
+    return ok ? kExitOk : kExitRuntimeError;
+  }
+
+  if (ok && !esp::IsNull(out_guid) &&
+      (export_name == "EspGetRuleId" || export_name == "EspGetEventQueueId")) {
+    std::printf("%s %s %s guid=%s\n", export_name.c_str(),
+                esp::HexResult(result).c_str(),
+                esp::DescribeResult(result).c_str(),
+                FormatGuidValue(out_guid).c_str());
+  } else {
+    std::printf("%s %s %s\n", export_name.c_str(),
+                esp::HexResult(result).c_str(),
+                esp::DescribeResult(result).c_str());
+  }
   session.Disconnect();
-  return static_cast<int>(static_cast<std::uint32_t>(result));
+  return ok ? kExitOk : kExitRuntimeError;
 }
 
 [[nodiscard]] int RunToken(const Options& options) {
   if (options.positional.empty()) {
-    std::fprintf(stderr, "token requires a subcommand: status|set|clear\n");
-    return 2;
+    return FailUsage("token requires a subcommand: status|set|clear");
   }
   const std::string& sub = options.positional[0];
   if (sub == "status") {
-    PrintTrustState();
-    return 0;
+    const TrustSnapshot snap = CaptureTrustSnapshot();
+    if (options.json) {
+      JsonWriter jw;
+      jw.BeginEnvelope(true, "token", esp::kOk);
+      jw.Key("subcommand").String("status");
+      WriteTrustSnapshotJson(jw, snap);
+      jw.EndEnvelope();
+      EmitJsonEnvelope(jw);
+      return kExitOk;
+    }
+    PrintTrustSnapshot(snap);
+    return kExitOk;
   }
 
   std::string error;
   if (sub == "set") {
+    if (options.permission_none) {
+      return FailUsage(
+          "token set requires full (2) or restricted (1); use token clear to "
+          "remove WESP://Permission");
+    }
     unsigned permission = ResolvePermission(options);
     if (options.positional.size() >= 2) {
       const std::optional<unsigned> parsed =
           ParsePermission(options.positional[1]);
       if (!parsed) {
-        std::fprintf(stderr, "unknown permission: %s\n",
-                     options.positional[1].c_str());
-        return 2;
+        return FailUsage(
+            std::format("unknown permission: {}", options.positional[1]));
       }
       permission = *parsed;
     }
     if (!ppl::SetWespPermission(permission, error)) {
       return Fail(error);
     }
-    PrintTrustState();
-    return 0;
+    const TrustSnapshot snap = CaptureTrustSnapshot();
+    if (options.json) {
+      JsonWriter jw;
+      jw.BeginEnvelope(true, "token", esp::kOk);
+      jw.Key("subcommand").String("set");
+      WriteTrustSnapshotJson(jw, snap);
+      jw.EndEnvelope();
+      EmitJsonEnvelope(jw);
+      return kExitOk;
+    }
+    PrintTrustSnapshot(snap);
+    return kExitOk;
   }
   if (sub == "clear") {
     if (!ppl::DeleteWespPermission(error)) {
       return Fail(error);
     }
-    PrintTrustState();
-    return 0;
+    const TrustSnapshot snap = CaptureTrustSnapshot();
+    if (options.json) {
+      JsonWriter jw;
+      jw.BeginEnvelope(true, "token", esp::kOk);
+      jw.Key("subcommand").String("clear");
+      WriteTrustSnapshotJson(jw, snap);
+      jw.EndEnvelope();
+      EmitJsonEnvelope(jw);
+      return kExitOk;
+    }
+    PrintTrustSnapshot(snap);
+    return kExitOk;
   }
-  std::fprintf(stderr, "unknown token subcommand: %s\n", sub.c_str());
-  return 2;
+  return FailUsage(std::format("unknown token subcommand: {}", sub));
 }
 
-[[nodiscard]] int RunProvision() {
-  PrintTrustState();
-  const bool ready = ppl::IsSystemAccount();
-  ppl::TokenAttributeState attribute;
-  std::string attribute_error;
-  const bool have_attribute =
-      ppl::QueryWespPermission(attribute, attribute_error);
-  if (!ready || !have_attribute || !attribute.present) {
-    return 1;
+[[nodiscard]] int RunProvision(const Options& options) {
+  const TrustSnapshot snap = CaptureTrustSnapshot();
+  const bool ok = snap.is_system && snap.have_attribute && snap.attribute.present;
+  if (options.json) {
+    JsonWriter jw;
+    jw.BeginEnvelope(ok, "provision", ok ? esp::kOk : esp::kAccessDenied);
+    WriteTrustSnapshotJson(jw, snap);
+    jw.EndEnvelope();
+    EmitJsonEnvelope(jw);
+    return ok ? kExitOk : kExitRuntimeError;
   }
-  return 0;
+  PrintTrustSnapshot(snap);
+  return ok ? kExitOk : kExitRuntimeError;
+}
+
+[[nodiscard]] int RunIfeoTag(const Options& options) {
+  ppl::IfeoWespState state;
+  bool applied = false;
+  const int rc = MaybeApplyIfeoTagOption(options, state, applied);
+  if (rc != kExitOk) {
+    return rc;
+  }
+  if (options.json) {
+    JsonWriter jw;
+    jw.BeginEnvelope(true, "ifeo-tag", esp::kOk);
+    jw.Key("image").String(state.image_name);
+    jw.Key("present").Bool(state.key_present && state.value_present);
+    jw.Key("permissions").Uint64(state.permissions);
+    jw.Key("describe").String(state.Describe());
+    jw.Key("compatibility_note").String(state.CompatibilityNote());
+    jw.EndEnvelope();
+    EmitJsonEnvelope(jw);
+    return kExitOk;
+  }
+  std::printf("ifeo-wesp: %s\n", state.Describe().c_str());
+  std::printf("ifeo-note: %s\n", state.CompatibilityNote().c_str());
+  return kExitOk;
 }
 
 [[nodiscard]] int RunPpl(const Options& options) {
   if (options.positional.empty()) {
-    std::fprintf(stderr, "ppl requires a subcommand: status\n");
-    return 2;
+    return FailUsage("ppl requires a subcommand: status");
   }
   const std::string& sub = options.positional[0];
   if (sub == "status") {
-    std::printf("ppl: %s\n", ppl::QueryCurrentProcess().Describe().c_str());
-    return 0;
+    const ppl::ProtectionState prot = ppl::QueryCurrentProcess();
+    if (options.json) {
+      JsonWriter jw;
+      jw.BeginEnvelope(true, "ppl", esp::kOk);
+      jw.Key("level").Uint64(prot.level);
+      jw.Key("is_am_ppl").Bool(prot.IsAntimalwarePpl());
+      jw.Key("audit").Bool(prot.audit != 0);
+      jw.Key("describe").String(prot.Describe());
+      jw.EndEnvelope();
+      EmitJsonEnvelope(jw);
+      return kExitOk;
+    }
+    std::printf("ppl: %s\n", prot.Describe().c_str());
+    return kExitOk;
   }
-  std::fprintf(stderr, "unknown ppl subcommand: %s\n", sub.c_str());
-  return 2;
+  return FailUsage(std::format("unknown ppl subcommand: {}", sub));
 }
 
-[[nodiscard]] int RunServiceCommand(const Options& options) {
+[[nodiscard]] int RunServiceCommand(const Options& options,
+                                    const CommandEnvironment& env) {
   if (options.positional.empty()) {
-    std::fprintf(stderr,
-                 "service requires a subcommand: "
-                 "install|uninstall|run|foreground\n");
-    return 2;
+    return FailUsage(
+        "service requires a subcommand: install|uninstall|run|foreground");
   }
   const std::string& sub = options.positional[0];
-  const std::wstring name = text::ToUtf16(options.service_name);
+  const std::wstring service_name = text::ToUtf16(options.service_name);
+  const std::wstring pipe_name = text::ToUtf16(options.pipe_name);
+  const std::wstring dll_path = text::ToUtf16(options.dll_path);
   std::string error;
 
   if (sub == "install") {
     const std::wstring executable = process::CurrentImagePath();
     if (executable.empty()) {
-      std::fprintf(stderr, "could not resolve the executable path\n");
-      return 1;
+      return Fail("could not resolve the executable path");
     }
-    if (!ppl::Install(name, executable, name, options.no_provision, error)) {
+    if (!ppl::Install(service_name, pipe_name, dll_path, executable,
+                      service_name, options.no_provision, error)) {
       return Fail(error);
+    }
+    if (options.json) {
+      JsonWriter jw;
+      jw.BeginEnvelope(true, "service", esp::kOk);
+      jw.Key("subcommand").String("install");
+      jw.Key("service").String(options.service_name);
+      jw.Key("pipe").String(options.pipe_name);
+      jw.EndEnvelope();
+      EmitJsonEnvelope(jw);
+      return kExitOk;
     }
     std::printf("service installed: %s\n", options.service_name.c_str());
-    return 0;
+    return kExitOk;
   }
   if (sub == "uninstall") {
-    if (!ppl::Uninstall(name, error)) {
+    if (!ppl::Uninstall(service_name, error)) {
       return Fail(error);
     }
+    if (options.json) {
+      JsonWriter jw;
+      jw.BeginEnvelope(true, "service", esp::kOk);
+      jw.Key("subcommand").String("uninstall");
+      jw.Key("service").String(options.service_name);
+      jw.EndEnvelope();
+      EmitJsonEnvelope(jw);
+      return kExitOk;
+    }
     std::printf("service removed: %s\n", options.service_name.c_str());
-    return 0;
+    return kExitOk;
   }
   if (sub == "foreground") {
-    return ppl::RunForeground(name, !options.no_provision);
+    // Fix RC-09: pass options.pipe_name (NOT options.service_name!) and --dll.
+    const int rc =
+        env.service_foreground
+            ? env.service_foreground(pipe_name, dll_path, !options.no_provision)
+            : ppl::RunForeground(pipe_name, dll_path, !options.no_provision);
+    return rc == 0 ? kExitOk : kExitRuntimeError;
   }
   if (sub == "run") {
-    const int dispatcher = ppl::RunService(name, !options.no_provision);
+    const int dispatcher = ppl::RunService(service_name, pipe_name, dll_path,
+                                           !options.no_provision);
     if (dispatcher != 0) {
       std::fprintf(stderr, "service dispatcher failed (error %d)\n",
                    dispatcher);
-      return 1;
+      return kExitRuntimeError;
     }
-    return 0;
+    return kExitOk;
   }
-  std::fprintf(stderr, "unknown service subcommand: %s\n", sub.c_str());
-  return 2;
+  return FailUsage(std::format("unknown service subcommand: {}", sub));
+}
+
+void PopulateIpcRequestOptions(const Options& src,
+                               ipc::IpcRequestOptions& dst) {
+  dst.guid = src.guid;
+  dst.collection_id = src.collection_id;
+  dst.mvi_guid = src.mvi_guid;
+  dst.client_name = src.client_name;
+  dst.altitude = src.altitude;
+  dst.kind = src.kind;
+  dst.pid = src.pid;
+  dst.tid = src.tid;
+  dst.path = src.path;
+  dst.file_id = src.file_id;
+  dst.volume = src.volume;
+  dst.stream = src.stream;
+  dst.object_name = src.object_name;
+  dst.event_id = src.event_id;
+  dst.properties = src.properties;
+  dst.supported = src.supported;
+  dst.event_filter = src.event_filter;
+  dst.pattern = src.pattern;
+  dst.pattern_input = src.pattern_input;
+  dst.rule_id = src.rule_id;
+  dst.remove_rule = src.remove_rule;
+  dst.enable_rule = src.enable_rule;
+  dst.disable_rule = src.disable_rule;
+  dst.state_callback = src.state_callback;
+  dst.duration_ms = src.duration_ms;
+  dst.max_notifications = src.max_notifications;
+  dst.collection_type = src.collection_type;
+  dst.collection_lifetime = src.collection_lifetime;
+  dst.duration_set = src.duration_set;
+  dst.max_notifications_set = src.max_notifications_set;
+  dst.collection_type_set = src.collection_type_set;
+  dst.lifetime_set = src.lifetime_set;
+  dst.collection_lifetime_set = src.collection_lifetime_set;
+  dst.client_name_set = src.client_name_set;
+  dst.pattern_set = src.pattern_set;
+  dst.input_set = src.input_set;
+  dst.mvi_guid_requested = src.mvi_guid_requested;
+  dst.isolated = src.isolated;
+  dst.json = src.json;
+  dst.iocp = src.iocp;
+  dst.enforce_compat = src.enforce_compat;
+  dst.add_or_replace = src.add_or_replace;
+  dst.replace_all = src.replace_all;
+  dst.fresh = src.fresh;
+  dst.all = src.all;
+  dst.all_client = src.all_client;
+  dst.connected = src.connected;
+  dst.descriptor = src.descriptor;
+  dst.clear_queue = src.clear_queue;
+  dst.ignore_case = src.ignore_case;
+  dst.from_notify = src.from_notify;
+  dst.duplicate = src.duplicate;
+  dst.context_set = src.context_set;
+  dst.context_enum = src.context_enum;
+  dst.enum_ids = src.enum_ids;
+  dst.open_collection = src.open_collection;
+}
+
+[[nodiscard]] bool ReadUtf8FileRaw(std::string_view utf8_path,
+                                   std::string& out_bytes,
+                                   std::string& out_error) {
+  out_bytes.clear();
+  out_error.clear();
+  const std::wstring wide = text::ToUtf16(utf8_path);
+  UniqueHandle file(CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                                nullptr));
+  if (!file) {
+    out_error = text::Win32Message("could not open the rule file", GetLastError());
+    return false;
+  }
+  LARGE_INTEGER sz{};
+  if (!GetFileSizeEx(file.get(), &sz) || sz.QuadPart < 0 ||
+      sz.QuadPart > 64LL * 1024 * 1024) {
+    out_error = "rule file size is out of bounds";
+    return false;
+  }
+  out_bytes.resize(static_cast<std::size_t>(sz.QuadPart));
+  std::size_t read_total = 0;
+  while (read_total < out_bytes.size()) {
+    DWORD chunk = 0;
+    const DWORD want = static_cast<DWORD>(
+        std::min<std::size_t>(out_bytes.size() - read_total, 64 * 1024));
+    if (!ReadFile(file.get(), out_bytes.data() + read_total, want, &chunk,
+                  nullptr)) {
+      out_error = text::Win32Message("could not read the rule file", GetLastError());
+      return false;
+    }
+    if (chunk == 0) {
+      break;
+    }
+    read_total += chunk;
+  }
+  out_bytes.resize(read_total);
+  return true;
+}
+
+[[nodiscard]] std::optional<ipc::RequestKind> MapIpcSubcommand(
+    std::string_view sub) noexcept {
+  if (sub == "ping") return ipc::RequestKind::Ping;
+  if (sub == "status") return ipc::RequestKind::Status;
+  if (sub == "exports") return ipc::RequestKind::Exports;
+  if (sub == "exercise") return ipc::RequestKind::Exercise;
+  if (sub == "rules") return ipc::RequestKind::Rules;
+  if (sub == "connect") return ipc::RequestKind::Connect;
+  if (sub == "persist-rules") return ipc::RequestKind::PersistRules;
+  if (sub == "enum-rules") return ipc::RequestKind::EnumRules;
+  if (sub == "remove-rules") return ipc::RequestKind::RemoveRules;
+  if (sub == "monitor") return ipc::RequestKind::Monitor;
+  if (sub == "clients") return ipc::RequestKind::Clients;
+  if (sub == "queues") return ipc::RequestKind::Queues;
+  if (sub == "open-queue") return ipc::RequestKind::OpenQueue;
+  if (sub == "unregister") return ipc::RequestKind::Unregister;
+  if (sub == "refs") return ipc::RequestKind::Refs;
+  if (sub == "query") return ipc::RequestKind::Query;
+  if (sub == "collections") return ipc::RequestKind::Collections;
+  if (sub == "context") return ipc::RequestKind::Context;
+  if (sub == "capabilities") return ipc::RequestKind::Capabilities;
+  if (sub == "trust") return ipc::RequestKind::Trust;
+  if (sub == "call-one") return ipc::RequestKind::CallOne;
+  if (sub == "match-pattern") return ipc::RequestKind::MatchPattern;
+  if (sub == "enable-rule") return ipc::RequestKind::EnableRule;
+  if (sub == "disable-rule") return ipc::RequestKind::DisableRule;
+  if (sub == "delete-rule") return ipc::RequestKind::DeleteRule;
+  return std::nullopt;
 }
 
 [[nodiscard]] int RunIpc(const Options& options) {
   if (options.positional.empty()) {
-    std::fprintf(
-        stderr,
-        "ipc requires a subcommand: ping|status|exports|exercise|rules\n");
-    return 2;
+    return FailUsage(
+        "ipc requires a subcommand: ping|status|exports|connect|rules|"
+        "persist-rules|enum-rules|remove-rules|monitor|clients|queues|"
+        "open-queue|unregister|refs|query|collections|context|capabilities|"
+        "trust|exercise|call-one|match-pattern");
   }
   const std::string& sub = options.positional[0];
-  ipc::RequestKind kind = ipc::RequestKind::Ping;
-  std::string payload;
-  if (sub == "ping") {
-    kind = ipc::RequestKind::Ping;
-  } else if (sub == "status") {
-    kind = ipc::RequestKind::Status;
-  } else if (sub == "exports") {
-    kind = ipc::RequestKind::Exports;
-  } else if (sub == "exercise") {
-    kind = ipc::RequestKind::Exercise;
-  } else if (sub == "rules") {
-    if (options.rules_path.empty()) {
-      std::fprintf(stderr, "ipc rules requires --rules <path>\n");
-      return 2;
+  const auto mapped = MapIpcSubcommand(sub);
+  if (!mapped.has_value()) {
+    return FailUsage(std::format("unknown ipc subcommand: {}", sub));
+  }
+
+  ipc::Request request;
+  request.kind = *mapped;
+  request.has_options = true;
+  PopulateIpcRequestOptions(options, request.options);
+
+  if (request.kind == ipc::RequestKind::Rules ||
+      request.kind == ipc::RequestKind::PersistRules ||
+      request.kind == ipc::RequestKind::Monitor) {
+    // Accept both `--rules <path>` and positional `esptool ipc rules <path>` /
+    // `esptool ipc persist-rules <path>`.
+    std::string rules_file = options.rules_path;
+    if (!options.rules_path.empty() && options.positional.size() >= 2) {
+      return FailUsage(
+          "cannot specify both --rules and a positional rule path");
     }
-    std::ifstream input(options.rules_path, std::ios::binary);
-    if (!input) {
-      std::fprintf(stderr, "could not open the rule file: %s\n",
-                   options.rules_path.c_str());
-      return 1;
+    if (rules_file.empty() && options.positional.size() >= 2) {
+      rules_file = options.positional[1];
     }
-    payload.assign(std::istreambuf_iterator<char>(input),
-                   std::istreambuf_iterator<char>());
-    kind = ipc::RequestKind::Rules;
-  } else {
-    std::fprintf(stderr, "unknown ipc subcommand: %s\n", sub.c_str());
-    return 2;
+    if (rules_file.empty()) {
+      return FailUsage(std::format("ipc {} requires --rules <path>", sub));
+    }
+    std::string raw_xml;
+    std::string io_err;
+    if (!ReadUtf8FileRaw(rules_file, raw_xml, io_err)) {
+      return FailUsage(std::format("{}: {}", io_err, rules_file));
+    }
+    const model::ParseOutcome check = model::ParseRuleText(raw_xml);
+    if (!check.ok) {
+      return FailUsage(std::format("rule parse error: {}", check.error));
+    }
+    request.payload = std::move(raw_xml);
+  } else if (request.kind == ipc::RequestKind::CallOne) {
+    if (options.positional.size() < 2) {
+      return FailUsage("ipc call-one requires <name>");
+    }
+    request.options.call_one_target = options.positional[1];
+    request.payload = options.positional[1];
+  } else if (request.kind == ipc::RequestKind::Refs) {
+    if (request.options.kind.empty() && options.positional.size() >= 2) {
+      request.options.kind = options.positional[1];
+    }
+    if (request.options.kind.empty()) {
+      return FailUsage("ipc refs requires a kind");
+    }
+  } else if (request.kind == ipc::RequestKind::MatchPattern) {
+    if (!options.pattern_set || !options.input_set) {
+      return FailUsage("ipc match-pattern requires --pattern and --input");
+    }
+  } else if (request.kind == ipc::RequestKind::OpenQueue) {
+    if (options.positional.size() >= 2) {
+      esp::Guid qid{};
+      if (!ParseGuidText(options.positional[1], qid)) {
+        return FailUsage("ipc open-queue <queue-guid> is not a valid GUID");
+      }
+      request.payload = options.positional[1];
+    }
+  } else if (request.kind == ipc::RequestKind::Collections) {
+    if (options.collection_lifetime_set &&
+        (options.collection_lifetime < 1 || options.collection_lifetime > 3)) {
+      return FailUsage("ipc collections --collection-lifetime must be 1..3");
+    }
+    if (options.collection_type_set &&
+        (options.collection_type < 1 || options.collection_type > 3)) {
+      return FailUsage("ipc collections --type must be 1..3");
+    }
+  } else if (request.kind == ipc::RequestKind::Unregister) {
+    if (!options.all && options.guid.empty()) {
+      return FailUsage("ipc unregister requires --guid or --all");
+    }
   }
 
   ipc::PipeClient client;
@@ -1472,37 +3715,260 @@ void ApplyOptionalRefOps(esp::EspSession& session, const Options& options,
   if (!client.Connect(text::ToUtf16(options.pipe_name), error)) {
     return Fail(error);
   }
-  ipc::Request request;
-  request.kind = kind;
-  request.payload = payload;
   ipc::Response response;
   if (!client.Exchange(request, response, error)) {
+    client.Close();
     return Fail(error);
+  }
+  client.Close();
+
+  const bool ok = (response.status == 0);
+  if (options.json) {
+    const std::string_view trimmed = text::Trim(response.payload);
+    if (!trimmed.empty() && trimmed.front() == '{' && trimmed.back() == '}') {
+      std::printf("%.*s\n", static_cast<int>(trimmed.size()), trimmed.data());
+    } else {
+      JsonWriter jw;
+      jw.BeginEnvelope(ok, sub, response.status);
+      jw.Key("message").String(response.payload);
+      jw.EndEnvelope();
+      EmitJsonEnvelope(jw);
+    }
+    return ok ? kExitOk : kExitRuntimeError;
+  }
+
+  if (!ok) {
+    std::fprintf(stderr, "ipc %s failed (status 0x%08X): %s\n", sub.c_str(),
+                 static_cast<std::uint32_t>(response.status),
+                 response.payload.c_str());
   }
   std::printf("status %d\n%s\n", static_cast<int>(response.status),
               response.payload.c_str());
-  client.Close();
-  return 0;
+  return ok ? kExitOk : kExitRuntimeError;
+}
+
+// Validates CLI command names and static option/argument/XML requirements
+// BEFORE probing or hopping to a child worker so usage errors always exit `2`
+// immediately without invoking `PrepareThisProcess` or `LaunchWorker`.
+[[nodiscard]] int ValidateUsageBeforeHop(const Options& options) {
+  constexpr std::string_view kKnownCommands[] = {
+      "exports",       "status",       "connect",      "rules",
+      "persist-rules", "enum-rules",   "remove-rules", "enable-rule",
+      "disable-rule",  "delete-rule",  "monitor",      "clients",
+      "queues",        "open-queue",   "capabilities", "match-pattern",
+      "unregister",    "trust",        "query",        "refs",
+      "collections",   "context",      "exercise",     "call-one",
+      "ppl",           "token",        "provision",    "ifeo-tag",
+      "service",       "ipc",
+  };
+  if (std::ranges::find(kKnownCommands, options.command) ==
+      std::end(kKnownCommands)) {
+    std::printf("%s\n", Usage().c_str());
+    return kExitInvalidArgs;
+  }
+
+  if (!options.guid.empty()) {
+    esp::Guid parsed_guid{};
+    if (!ParseGuidText(options.guid, parsed_guid)) {
+      return FailUsage("--guid is not a valid GUID");
+    }
+  }
+  if (!options.collection_id.empty()) {
+    esp::Guid parsed_col{};
+    if (!ParseGuidText(options.collection_id, parsed_col)) {
+      return FailUsage("--collection-id is not a valid GUID");
+    }
+  }
+
+  if (!options.state_callback.empty()) {
+    std::uint8_t mem = 0;
+    std::uint8_t rec = 0;
+    if (!ParseStateCallbackSpec(options.state_callback, mem, rec)) {
+      return FailUsage(std::format("invalid --state-callback spec: {}",
+                                   options.state_callback));
+    }
+  }
+
+  const std::string& cmd = options.command;
+  if (cmd == "rules" || cmd == "monitor" || cmd == "persist-rules") {
+    if (cmd == "rules" && options.rules_path.empty() &&
+        (!options.remove_rule.empty() || !options.enable_rule.empty() ||
+         !options.disable_rule.empty())) {
+      if (options.guid.empty()) {
+        return FailUsage("rule ID mutation requires --guid <client-guid>");
+      }
+      esp::Guid cid{};
+      if (!ParseGuidText(options.guid, cid)) {
+        return FailUsage("--guid is not a valid GUID");
+      }
+      return kExitOk;
+    }
+    const auto parsed = LoadRuleDocument(options, cmd);
+    if (!parsed) {
+      return kExitInvalidArgs;
+    }
+    if (!parsed->ok) {
+      return FailUsage(std::format("rule parse error: {}", parsed->error));
+    }
+    return kExitOk;
+  }
+
+  if (cmd == "enable-rule" || cmd == "disable-rule" || cmd == "delete-rule") {
+    if (options.guid.empty()) {
+      return FailUsage(std::format("{} requires --guid <client-guid>", cmd));
+    }
+    esp::Guid cid{};
+    if (!ParseGuidText(options.guid, cid)) {
+      return FailUsage("--guid is not a valid GUID");
+    }
+    return kExitOk;
+  }
+
+  if (cmd == "unregister") {
+    if (!options.all) {
+      if (options.guid.empty()) {
+        return FailUsage("unregister requires --guid or --all");
+      }
+      esp::Guid cid{};
+      if (!ParseGuidText(options.guid, cid)) {
+        return FailUsage("unregister --guid is not a valid GUID");
+      }
+    }
+    return kExitOk;
+  }
+
+  if (cmd == "call-one" && options.positional.empty()) {
+    return FailUsage("call-one requires <name>");
+  }
+  if (cmd == "match-pattern" && (!options.pattern_set || !options.input_set)) {
+    return FailUsage(
+        "match-pattern requires --pattern <wesp_glob> and --input <text>");
+  }
+  if (cmd == "refs" && options.kind.empty() && options.positional.empty()) {
+    return FailUsage("refs requires a kind (process, file, event, ...)");
+  }
+  if (cmd == "enum-rules" || cmd == "remove-rules") {
+    if (options.lifetime_set && !options.all_client &&
+        (options.collection_lifetime < 1 || options.collection_lifetime > 4)) {
+      return FailUsage(std::format("{} --lifetime must be 1..4", cmd));
+    }
+    esp::Guid cid{};
+    bool has_cid = false;
+    std::string err;
+    if (!ResolveReattachClientGuid(options, cid, has_cid, err)) {
+      return FailUsage(err);
+    }
+  }
+  if (cmd == "queues") {
+    if (options.lifetime_set &&
+        (options.collection_lifetime < 1 || options.collection_lifetime > 3)) {
+      return FailUsage("queues --lifetime must be 1..3");
+    }
+  }
+  if (cmd == "collections") {
+    if (options.collection_lifetime_set &&
+        (options.collection_lifetime < 1 || options.collection_lifetime > 3)) {
+      return FailUsage("collections --collection-lifetime must be 1..3");
+    }
+    if (options.collection_type_set &&
+        (options.collection_type < 1 || options.collection_type > 3)) {
+      return FailUsage("collections --type must be 1..3");
+    }
+    esp::Guid cid{};
+    bool has_cid = false;
+    std::string err;
+    if (!ResolveReattachClientGuid(options, cid, has_cid, err)) {
+      return FailUsage(err);
+    }
+  }
+  if (cmd == "context" || cmd == "open-queue") {
+    if (cmd == "open-queue" && !options.positional.empty()) {
+      esp::Guid qid{};
+      if (!ParseGuidText(options.positional[0], qid)) {
+        return FailUsage("open-queue <queue-guid> is not a valid GUID");
+      }
+    }
+    esp::Guid cid{};
+    bool has_cid = false;
+    std::string err;
+    if (!ResolveReattachClientGuid(options, cid, has_cid, err)) {
+      return FailUsage(err);
+    }
+  }
+  if (cmd == "capabilities" && !options.event_filter.empty()) {
+    std::uint64_t num = 0;
+    const bool valid_num =
+        text::ParseUnsigned(options.event_filter, num) && num > 0 &&
+        num <= std::numeric_limits<std::uint32_t>::max() &&
+        esp::IsSparseEventType(static_cast<std::uint32_t>(num));
+    const auto resolved = esp::ResolveEventTypeByName(options.event_filter);
+    if (!valid_num && (!resolved.has_value() || *resolved == 0)) {
+      return FailUsage(
+          std::format("unknown --event value: {}", options.event_filter));
+    }
+  }
+  if (cmd == "token") {
+    if (options.positional.empty()) {
+      return FailUsage("token requires a subcommand: status|set|clear");
+    }
+    const std::string& sub = options.positional[0];
+    if (sub != "status" && sub != "set" && sub != "clear") {
+      return FailUsage(std::format("unknown token subcommand: {}", sub));
+    }
+    if (sub == "set") {
+      if (options.permission_none) {
+        return FailUsage("token set requires full (2) or restricted (1)");
+      }
+      if (options.positional.size() >= 2 &&
+          !ParsePermission(options.positional[1]).has_value()) {
+        return FailUsage(
+            std::format("unknown permission: {}", options.positional[1]));
+      }
+    }
+  }
+  if (cmd == "ppl") {
+    if (options.positional.empty()) {
+      return FailUsage("ppl requires a subcommand: status");
+    }
+    if (options.positional[0] != "status") {
+      return FailUsage(
+          std::format("unknown ppl subcommand: {}", options.positional[0]));
+    }
+  }
+  if (cmd == "service") {
+    if (options.positional.empty()) {
+      return FailUsage(
+          "service requires a subcommand: install|uninstall|run|foreground");
+    }
+    const std::string& sub = options.positional[0];
+    if (sub != "install" && sub != "uninstall" && sub != "run" &&
+        sub != "foreground") {
+      return FailUsage(std::format("unknown service subcommand: {}", sub));
+    }
+  }
+  return kExitOk;
 }
 
 [[nodiscard]] int EnsureWorkerOrTcb(const Options& options,
-                                    const TrustPlan& plan) {
+                                    const TrustPlan& plan,
+                                    const CommandEnvironment& env) {
   if (CommandNeedsWorker(options)) {
-    return PrepareThisProcess(options, plan);
+    return PrepareThisProcess(options, plan, env);
   }
   if (CommandNeedsSystemContext(options)) {
-    return RequireTcbOrFail();
+    return RequireTcbOrFail(env);
   }
-  return 0;
+  return kExitOk;
 }
 
-[[nodiscard]] int DispatchLocal(const Options& options) {
+[[nodiscard]] int DispatchLocal(const Options& options,
+                                const CommandEnvironment& env) {
   const std::string& command = options.command;
   if (command == "ppl") {
     return RunPpl(options);
   }
   if (command == "service") {
-    return RunServiceCommand(options);
+    return RunServiceCommand(options, env);
   }
   if (command == "ipc") {
     return RunIpc(options);
@@ -1511,70 +3977,119 @@ void ApplyOptionalRefOps(esp::EspSession& session, const Options& options,
     return RunToken(options);
   }
   if (command == "provision") {
-    return RunProvision();
+    return RunProvision(options);
+  }
+  if (command == "ifeo-tag") {
+    return RunIfeoTag(options);
   }
   return -1;
 }
 
-[[nodiscard]] int DispatchEsp(const Options& options) {
-  esp::EspApi api;
+[[nodiscard]] int DispatchEsp(const Options& options,
+                              const ProvisioningContext& ctx,
+                              const TrustPlan& plan,
+                              const CommandEnvironment& env) {
   const std::wstring explicit_path = options.dll_path.empty()
                                          ? std::wstring()
                                          : text::ToUtf16(options.dll_path);
-  if (!api.Load(explicit_path)) {
-    Log::Error(api.LastErrorMessage());
-    std::fprintf(stderr, "%s\n", api.LastErrorMessage().c_str());
-    return 2;
+  std::unique_ptr<esp::EspApi> api_holder;
+  if (env.esp_api_factory) {
+    api_holder = env.esp_api_factory(explicit_path);
+    if (!api_holder ||
+        (!api_holder->IsLoaded() && api_holder->ResolvedCount() == 0)) {
+      const std::string message =
+          (api_holder && !api_holder->LastErrorMessage().empty())
+              ? api_holder->LastErrorMessage()
+              : "could not load espclient.dll";
+      Log::Error(message);
+      std::fprintf(stderr, "%s\n", message.c_str());
+      return kExitInvalidArgs;
+    }
+  } else {
+    api_holder = std::make_unique<esp::EspApi>();
+    if (!api_holder->Load(explicit_path)) {
+      Log::Error(api_holder->LastErrorMessage());
+      std::fprintf(stderr, "%s\n", api_holder->LastErrorMessage().c_str());
+      return kExitInvalidArgs;
+    }
   }
+  const esp::EspApi& api = *api_holder;
 
   const std::string& command = options.command;
   if (command == "exports") {
-    return RunExports(api);
+    return RunExports(api, options);
   }
   if (command == "status") {
-    return RunStatus(api);
+    return RunStatus(api, options);
   }
   if (command == "connect") {
-    return RunConnect(api);
+    return RunConnect(api, options);
   }
   if (command == "rules") {
-    return RunRules(api, options);
+    return RunRules(api, options, ctx, plan);
   }
   if (command == "monitor") {
-    return RunMonitor(api, options);
+    return RunMonitor(api, options, ctx, plan);
   }
   if (command == "clients") {
-    return RunClients(api);
+    return RunClients(api, options);
+  }
+  if (command == "queues") {
+    return RunQueues(api, options);
+  }
+  if (command == "capabilities") {
+    return RunCapabilities(api, options);
+  }
+  if (command == "match-pattern") {
+    return RunMatchPattern(api, options);
   }
   if (command == "unregister") {
     return RunUnregister(api, options);
   }
   if (command == "enum-rules") {
-    return RunEnumRules(api);
+    return RunEnumRules(api, options);
   }
   if (command == "remove-rules") {
-    return RunRemoveRules(api);
+    return RunRemoveRules(api, options);
+  }
+  if (command == "enable-rule") {
+    const std::string target =
+        !options.enable_rule.empty() ? options.enable_rule : options.rule_id;
+    return RunRuleIdMutation(api, options, esp::kRuleUpdateTypeEnable, target,
+                             "enable-rule");
+  }
+  if (command == "disable-rule") {
+    const std::string target =
+        !options.disable_rule.empty() ? options.disable_rule : options.rule_id;
+    return RunRuleIdMutation(api, options, esp::kRuleUpdateTypeDisable, target,
+                             "disable-rule");
+  }
+  if (command == "delete-rule") {
+    const std::string target =
+        !options.remove_rule.empty() ? options.remove_rule : options.rule_id;
+    return RunRuleIdMutation(api, options, esp::kRuleUpdateTypeRemove, target,
+                             "delete-rule");
   }
   if (command == "persist-rules") {
-    return RunPersistRules(api, options);
+    return RunPersistRules(api, options, ctx, plan);
   }
   if (command == "open-queue") {
-    return RunOpenQueue(api);
+    return RunOpenQueue(api, options);
   }
   if (command == "trust") {
-    return RunTrust(api);
+    return RunTrust(api, options);
   }
   if (command == "query") {
-    return RunQuery(api, options);
+    return RunQuery(api, options, ctx, plan);
   }
   if (command == "refs") {
-    return RunRefs(api, options);
+    return RunRefs(api, options, ctx, plan);
   }
   if (command == "collections") {
     return RunCollections(api, options);
   }
   if (command == "context") {
-    return RunContext(api);
+    return RunContext(api, options);
   }
   if (command == "exercise") {
     return RunExercise(api, options);
@@ -1583,15 +4098,43 @@ void ApplyOptionalRefOps(esp::EspSession& session, const Options& options,
     return RunCallOne(api, options);
   }
   std::printf("%s\n", Usage().c_str());
-  return 2;
+  return kExitInvalidArgs;
 }
 
 }  // namespace
 
-int Dispatch(const Options& options) {
+ProvisioningContext QueryProvisioningContext() {
+  return ProbeCurrentTrustContext();
+}
+
+int DispatchCommand(const Options& options, const CommandEnvironment& env) {
+  if (options.help || options.command.empty()) {
+    std::printf("%s\n", Usage().c_str());
+    return options.help ? kExitOk : kExitInvalidArgs;
+  }
+  if (!options.level.empty()) {
+    LogLevel parsed_level = LogLevel::Info;
+    if (!ParseLevel(options.level, parsed_level)) {
+      std::fprintf(stderr, "invalid value for --level: %s\n",
+                   options.level.c_str());
+      return kExitInvalidArgs;
+    }
+  }
+  if (options.log_set && options.log_path.empty()) {
+    std::fprintf(stderr, "could not open the log file: \n");
+    return kExitInvalidArgs;
+  }
+
+  if (const int usage_rc = ValidateUsageBeforeHop(options);
+      usage_rc != kExitOk) {
+    return usage_rc;
+  }
+
   Options effective_options = options;
 
-  const ProvisioningContext ctx = ProbeCurrentTrustContext();
+  const ProvisioningContext ctx = env.provisioning_probe
+                                      ? env.provisioning_probe()
+                                      : QueryProvisioningContext();
   if (!ctx.probe_ok && CommandNeedsWorker(options)) {
     return Fail(std::format("trust probe failed: {}", ctx.error));
   }
@@ -1599,7 +4142,20 @@ int Dispatch(const Options& options) {
   TrustPlan plan;
   std::string plan_error;
   if (!EvaluateTrustPlan(effective_options, ctx, plan, plan_error)) {
-    return Fail(plan_error);
+    return FailUsage(plan_error);
+  }
+  std::optional<esp::Guid> xml_client_guid;
+  if (!effective_options.rules_path.empty()) {
+    const model::ParseOutcome xml_probe =
+        model::ParseRuleFile(effective_options.rules_path);
+    if (xml_probe.ok && xml_probe.document.client.hasGuid) {
+      xml_client_guid = xml_probe.document.client.guid;
+    }
+  }
+  if (!ValidateRetailMviGate(
+          effective_options, ctx, plan, plan_error,
+          xml_client_guid ? &(*xml_client_guid) : nullptr)) {
+    return FailUsage(plan_error);
   }
 
   const bool record_explicit_provision =
@@ -1617,19 +4173,31 @@ int Dispatch(const Options& options) {
     effective_options.clear_attribute = true;
   }
 
-  if (plan.child_required && !effective_options.worker) {
-    return HopToWorker(effective_options);
+  if (effective_options.command == "persist-rules" &&
+      !effective_options.rules_path.empty() &&
+      !HasEffectiveTier0Capability(effective_options, ctx, plan)) {
+    return Fail(
+        "persist-rules requires effective Tier 0 full permission; Tier 1 / "
+        "--permission monitoring cannot install persisted rules");
   }
 
-  const int prepared = EnsureWorkerOrTcb(effective_options, plan);
-  if (prepared != 0) {
+  if (plan.child_required && !effective_options.worker) {
+    return HopToWorker(effective_options, plan, env);
+  }
+
+  const int prepared = EnsureWorkerOrTcb(effective_options, plan, env);
+  if (prepared != kExitOk) {
     return prepared;
   }
-  const int local = DispatchLocal(effective_options);
+  const int local = DispatchLocal(effective_options, env);
   if (local >= 0) {
     return local;
   }
-  return DispatchEsp(effective_options);
+  return DispatchEsp(effective_options, ctx, plan, env);
+}
+
+int Dispatch(const Options& options) {
+  return DispatchCommand(options, CommandEnvironment{});
 }
 
 }  // namespace esptool::cli

@@ -2,10 +2,11 @@
 <esptool>
   <client name="esptool-filt-file" altitude="410000"/>
   <rules>
-    <rule name="file-17" event="FoCreate" eventType="2000"
+    <rule name="file-not-dir" event="FoOpen" eventType="2001"
           lifetime="transient" action="1">
-      <filter type="5" comparand="3" property="17"
-              value="*"/>
+      <filter type="5" comparand="1" property="10" value="0"/>
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_filt_file.txt"/>
     </rule>
   </rules>
 </esptool>

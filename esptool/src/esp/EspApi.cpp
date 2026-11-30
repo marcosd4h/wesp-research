@@ -7,6 +7,7 @@
 #include <iterator>
 #include <ranges>
 
+#include "esp/EspCall.h"
 #include "process/SameImage.h"
 #include "util/StrHelpers.h"
 
@@ -29,8 +30,12 @@ std::vector<ExportDescriptor> EspApi::BuildCatalog() {
   catalog.reserve(128);
 #define ESP_EXPORT(name, arity, signature)                                    \
   catalog.push_back(ExportDescriptor{#name, static_cast<std::uint8_t>(arity), \
-                                     signature, nullptr});
+                                     signature, nullptr, true});
+#define ESP_NON_PE_EXPORT(name, arity, signature)                             \
+  catalog.push_back(ExportDescriptor{#name, static_cast<std::uint8_t>(arity), \
+                                     signature, nullptr, false});
 #include "esp/EspExports.inc"
+#undef ESP_NON_PE_EXPORT
 #undef ESP_EXPORT
   return catalog;
 }
@@ -81,6 +86,10 @@ bool EspApi::Load(const std::wstring& explicit_path) {
 
   std::size_t resolved = 0;
   for (ExportDescriptor& descriptor : exports_) {
+    if (!descriptor.is_pe_export) {
+      descriptor.address = nullptr;
+      continue;
+    }
     const FARPROC address =
         GetProcAddress(module_.get(), descriptor.name.c_str());
     descriptor.address = address;
@@ -105,6 +114,25 @@ void EspApi::Unload() {
   }
 }
 
+bool EspApi::BindExport(std::string_view name, FARPROC address) noexcept {
+  const auto found =
+      std::ranges::find_if(exports_, [&](const ExportDescriptor& descriptor) {
+        return descriptor.name == name;
+      });
+  if (found == exports_.end()) {
+    return false;
+  }
+  found->address = address;
+  return true;
+}
+
+std::size_t EspApi::PeExportCount() const noexcept {
+  return static_cast<std::size_t>(
+      std::ranges::count_if(exports_, [](const ExportDescriptor& descriptor) {
+        return descriptor.is_pe_export;
+      }));
+}
+
 std::size_t EspApi::ResolvedCount() const noexcept {
   return static_cast<std::size_t>(
       std::ranges::count_if(exports_, [](const ExportDescriptor& descriptor) {
@@ -116,7 +144,7 @@ std::vector<std::string> EspApi::Missing() const {
   std::vector<std::string> missing;
   std::ranges::copy(
       exports_ | std::views::filter([](const ExportDescriptor& descriptor) {
-        return descriptor.address == nullptr;
+        return descriptor.is_pe_export && descriptor.address == nullptr;
       }) | std::views::transform([](const ExportDescriptor& descriptor) {
         return descriptor.name;
       }),
@@ -140,19 +168,20 @@ FARPROC EspApi::Resolve(std::string_view name) const noexcept {
 std::int64_t EspApi::Invoke(
     const ExportDescriptor& descriptor,
     const std::array<std::uintptr_t, kMaxArity>& arguments) const noexcept {
-  // Null address returns 0, which CallRaw/Record treat as S_OK if reached.
-  // RunInProcess skips unresolved; CallOne returns kModNotFound first.
   if (descriptor.address == nullptr) {
     return 0;
   }
-  const auto function = reinterpret_cast<RawExportFn>(descriptor.address);
-  // The export sweep calls every catalog entry with placeholder arguments,
-  // including objects an earlier call in the same process has already
-  // released. A catchable fault is the call's result so the sweep can
-  // continue. Isolated mode already records a child that dies with the
-  // same code. Rule install and monitor do not use Invoke.
+  const auto function = reinterpret_cast<RawExportFn5>(descriptor.address);
+  const bool is_void_export =
+      descriptor.name == "EspFreeMemory" ||
+      descriptor.name == "EspFreeEventNotification";
+  // Passes rcx, rdx, r8, r9, and stack slot [rsp+28h] (zero-initialized by
+  // callers when arity < 5). Void exports normalize non-throwing return to 0
+  // instead of reading undefined volatile RAX.
   __try {
-    return function(arguments[0], arguments[1], arguments[2], arguments[3]);
+    const std::int64_t raw = function(arguments[0], arguments[1], arguments[2],
+                                      arguments[3], arguments[4]);
+    return is_void_export ? 0 : raw;
   } __except (EXCEPTION_EXECUTE_HANDLER) {
     return static_cast<std::int64_t>(
         static_cast<std::int32_t>(GetExceptionCode()));

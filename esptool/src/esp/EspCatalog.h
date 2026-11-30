@@ -1,8 +1,11 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 
 namespace esptool::esp {
+
+inline constexpr const char* kUntypedFilterExport = "EspCreateFilter";
 
 inline constexpr auto kTypedFilterExports = std::to_array<const char*>({
     "",
@@ -23,6 +26,17 @@ inline constexpr auto kTypedFilterExports = std::to_array<const char*>({
     "EspCreateMailslotFilter",
     "EspCreateKtmTransactionFilter",
 });
+
+[[nodiscard]] constexpr const char* FilterCreateExportForSelector(
+    std::size_t selector) noexcept {
+  if (selector == 0) {
+    return kUntypedFilterExport;
+  }
+  if (selector < kTypedFilterExports.size()) {
+    return kTypedFilterExports[selector];
+  }
+  return nullptr;
+}
 
 inline constexpr auto kPropertyQueryExports = std::to_array<const char*>({
     "EspQueryClientProperties",

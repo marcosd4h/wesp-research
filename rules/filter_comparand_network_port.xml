@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-cmp-netport" altitude="412330"/>
+  <rules>
+    <rule name="focreate-loopback-port" event="FoCreate" eventType="2000"
+          lifetime="transient" action="1">
+      <filter type="0" field="RemoteClient.Port" comparisonType="16"
+              op="range" portStart="1" portEnd="65535"/>
+      <filter type="6" comparand="3" property="1"
+              op="contains" value="esptool_netport_pos.txt"/>
+    </rule>
+  </rules>
+</esptool>

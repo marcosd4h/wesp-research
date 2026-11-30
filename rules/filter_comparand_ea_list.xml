@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-cmp-ea" altitude="412240"/>
+  <rules>
+    <rule name="setea-contains-smoke" event="FsSetEa" eventType="3006"
+          lifetime="transient" action="1">
+      <filter type="0" field="ExtendedAttributes" comparisonType="7"
+              listOp="contains" eaName="WespSmokeEa" eaValue="1"/>
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_ea_target.txt"/>
+    </rule>
+  </rules>
+</esptool>

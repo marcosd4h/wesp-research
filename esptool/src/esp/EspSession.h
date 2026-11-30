@@ -3,21 +3,60 @@
 #include <array>
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "esp/EspApi.h"
 #include "esp/EspCall.h"
+#include "esp/EspComparandEncode.h"
+#include "esp/EspIoConfigAbi.h"
+#include "esp/EspPropertyDecode.h"
 #include "esp/EspRefAbi.h"
+#include "esp/EspRuleAbi.h"
 #include "esp/EspStatus.h"
 #include "esp/EspTypes.h"
 #include "model/RuleDocument.h"
 #include "util/UniqueHandle.h"
 
 namespace esptool::esp {
+
+constexpr ULONG_PTR kIocpCompletionKeyNotification = 0;
+constexpr ULONG_PTR kIocpCompletionKeyTeardown = 1;
+
+// RAII custom deleter for heap allocations returned by espclient.dll exports.
+struct EspBufferDeleter {
+  FreeMemoryFn free_fn = nullptr;
+  void operator()(void* ptr) const noexcept {
+    if (ptr != nullptr && free_fn != nullptr) {
+      free_fn(ptr);
+    }
+  }
+};
+
+using UniqueEspBuffer = std::unique_ptr<void, EspBufferDeleter>;
+
+// Decoded representation of ESP_CLIENT_DESCRIPTOR returned by
+// EspQueryClientDescriptor.
+struct ClientDescriptorInfo {
+  Guid id{};
+  std::wstring name;
+  std::wstring altitude;
+};
+
+// Decoded representation of one ESP_CONTEXT_KEY_INFO entry.
+struct DecodedContextKey {
+  std::int32_t key_id = 0;
+  std::uint32_t lifetime = 0;
+  std::uint32_t value_type = 0;
+  std::uint64_t u64_val = 0;
+  std::wstring str_val;
+  std::vector<std::uint8_t> bin_val;
+};
 
 // Result of one session operation.
 struct StepResult {
@@ -34,7 +73,12 @@ enum class InstallStatus {
   Complete,  // Every rule in the document was committed.
 };
 
-// Owns a client, an event queue, and the rule handles created during a run.
+[[nodiscard]] bool DocumentNeedsQueue(
+    const model::RuleDocument& document) noexcept;
+[[nodiscard]] std::uint32_t DocumentRequiredQueueLifetime(
+    const model::RuleDocument& document) noexcept;
+
+// Owns a client, an event queue, notifications, and handles created in a run.
 class EspSession {
  public:
   explicit EspSession(const EspApi& api) : api_(api) {}
@@ -45,32 +89,49 @@ class EspSession {
   EspSession(EspSession&&) = delete;
   EspSession& operator=(EspSession&&) = delete;
 
-  // Registers the client identity (opcode 1), then opens a session
-  // (opcode 3). Returns true when the client handle is non-null.
   [[nodiscard]] bool Connect(const model::ClientSpec& client);
-  // Connects to an existing registered client identity (opcode 3) without
-  // registering. Does not own registration lifecycle.
   [[nodiscard]] bool ConnectExisting(const Guid& id);
   void Disconnect();
 
   using QueueNotifyAbi = void (*)(void* notification, void* context);
+  using QueueStateChangeAbi = void(__stdcall*)(std::uint32_t state, void* data,
+                                               void* context);
 
-  [[nodiscard]] bool CreateQueue();
+  [[nodiscard]] bool CreateQueue(
+      std::uint32_t lifetime = kEventQueueLifetimeClientSession);
   [[nodiscard]] bool OpenQueue(const Guid& queue_id);
-  [[nodiscard]] bool ConnectQueueToIocp(HANDLE completion_port);
+  [[nodiscard]] bool ConnectQueueToIocp(std::uint32_t max_worker_threads,
+                                        UniqueHandle& out_iocp);
   [[nodiscard]] bool ConnectQueueToCallback(QueueNotifyAbi callback,
                                             EspSession* context);
+  [[nodiscard]] bool SetQueueStateChangeCallback(
+      std::uint8_t memory_threshold_pct, std::uint8_t recovery_threshold_pct);
+  [[nodiscard]] bool RemoveQueueStateChangeCallback();
+  [[nodiscard]] bool DisconnectQueue();
+  [[nodiscard]] bool AllocateAndArmNotification(Notification& out);
   [[nodiscard]] bool ArmNotification();
-  // Connects the session callback, then arms. Arm alone returns
-  // ERROR_INVALID_STATE on the current client.
+  [[nodiscard]] bool ArmNotification(Notification target);
   [[nodiscard]] bool ConnectAndArm();
   [[nodiscard]] bool CompleteNotification();
+  [[nodiscard]] bool CompleteNotification(Notification target);
   [[nodiscard]] bool ClearQueue();
+  [[nodiscard]] bool GetEventCapabilities(std::uint32_t event_type,
+                                          std::uint32_t& out_caps);
 
-  // Builds the predicate tree for each rule and installs the batch. A per-rule
-  // failure does not drop the batch: the rules that were created are committed,
-  // and the status distinguishes a complete install from a partial one.
-  [[nodiscard]] InstallStatus InstallRules(const model::RuleDocument& document);
+  [[nodiscard]] InstallStatus InstallRules(
+      const model::RuleDocument& document,
+      std::uint32_t update_type = kRuleUpdateTypeAdd,
+      std::uint32_t update_flags = kRuleUpdateFlagsNone);
+  [[nodiscard]] bool DeleteRulesByIds(const std::vector<Guid>& rule_ids);
+  [[nodiscard]] bool EnableRulesByIds(const std::vector<Guid>& rule_ids);
+  [[nodiscard]] bool DisableRulesByIds(const std::vector<Guid>& rule_ids);
+  [[nodiscard]] bool GetRuleId(Rule rule, Guid& out_id);
+  [[nodiscard]] const std::vector<Rule>& InstalledRules() const noexcept {
+    return rules_;
+  }
+  [[nodiscard]] EspResult AttachFilterToDescriptor(RuleDescriptor& descriptor,
+                                                   const model::RuleSpec& spec,
+                                                   Filter filter);
 
   [[nodiscard]] bool QueryAllProperties();
   [[nodiscard]] bool QueryFromNotification();
@@ -94,6 +155,8 @@ class EspSession {
   [[nodiscard]] bool CreateStreamByIdReference(
       const Guid& volume, const FileIdDescriptorRaw& file_id,
       const wchar_t* stream_name, ObjectReference& out);
+  [[nodiscard]] bool CreateEventObjectReference(const EventObject& view,
+                                                ObjectReference& out);
   [[nodiscard]] bool CreateEventObjectById(std::uint64_t event_object_id,
                                            ObjectReference& out);
   [[nodiscard]] bool UnwrapReference(const ObjectReference& ref,
@@ -103,16 +166,39 @@ class EspSession {
   [[nodiscard]] bool GetEventObjectId(const EventObject& view,
                                       std::uint64_t& id);
   [[nodiscard]] bool GetEventObjectType(const EventObject& view, int& type);
+
+  [[nodiscard]] bool SetClientContextKey(const EspContextKeyUpdateRaw& update);
+  [[nodiscard]] bool EnumerateClientContextKeys(
+      int& count, std::vector<DecodedContextKey>* out_keys = nullptr);
+  [[nodiscard]] bool SetEventObjectContextKey(
+      const EventObject& view, const EspContextKeyUpdateRaw& update);
+  [[nodiscard]] bool SetEventObjectContextKey(const EventObject& view);
   [[nodiscard]] bool SetEventObjectContextKey(const ObjectReference& ref);
   [[nodiscard]] bool EnumerateEventObjectContextKeys(
+      const EventObject& view, int* out_count = nullptr,
+      std::vector<DecodedContextKey>* out_keys = nullptr);
+  [[nodiscard]] bool EnumerateEventObjectContextKeys(
       const ObjectReference& ref);
+
   void CloseReference(ObjectReference& ref);
   [[nodiscard]] bool OpenNamedCollection(const Guid& id, Collection& out);
+  [[nodiscard]] bool UpdateCollection(Collection collection,
+                                      std::uint32_t flags,
+                                      std::uint32_t entry_count,
+                                      const void* entries);
+  [[nodiscard]] bool ClearCollectionEntries(Collection collection);
   [[nodiscard]] bool EnumerateCollectionIds(int lifetime, int& count,
                                             std::vector<Guid>* ids);
+  [[nodiscard]] bool EnumerateAllCollectionsForClient(
+      int& total_count, std::vector<Guid>* ids = nullptr);
+  [[nodiscard]] bool EnumerateEventQueueIds(int lifetime, int& count,
+                                            std::vector<Guid>* ids = nullptr);
+  [[nodiscard]] bool DeletePersistedCollection(const Guid& collection_id);
+  [[nodiscard]] bool DeletePersistedEventQueue(const Guid& queue_id);
   [[nodiscard]] bool InstallDocumentCollections(
       const model::RuleDocument& document);
   [[nodiscard]] Collection FindNamedCollection(std::string_view name) const;
+  [[nodiscard]] UniqueEspBuffer AdoptEspBuffer(void* raw);
   void FreeEspBuffer(void* buffer);
   [[nodiscard]] bool ExerciseCollections();
   [[nodiscard]] bool ExerciseCollectionsExtended(int lifetime, bool enum_ids,
@@ -123,10 +209,10 @@ class EspSession {
   [[nodiscard]] bool OpenQueueById(const Guid& queue_id);
   void CloseQueue();
 
-  // Connects the queue in callback mode, arms a read, and waits for
-  // notifications for the supplied duration in milliseconds.
   void PumpNotifications(unsigned milliseconds, unsigned max_notifications);
   void PumpNotificationsIocp(unsigned milliseconds, unsigned max_notifications);
+  void PumpConnectedIocp(HANDLE iocp_port, unsigned milliseconds,
+                         unsigned max_notifications);
 
   void SetUnregisterOnDisconnect(bool value) noexcept {
     unregister_on_disconnect_ = value;
@@ -135,23 +221,65 @@ class EspSession {
   void SetNotifyFallbackPath(std::wstring path) {
     notify_fallback_path_ = std::move(path);
   }
+  void AddNotifyQueryRecipe(std::uint32_t event_type,
+                            model::QueryRecipe recipe) {
+    notify_queries_.emplace_back(event_type, std::move(recipe));
+  }
+  [[nodiscard]] bool LastNotifyQueryOk() const noexcept {
+    return last_notify_query_ok_;
+  }
+  [[nodiscard]] unsigned StateChangesReceived() const noexcept {
+    return state_changes_received_;
+  }
   void SetIocpPump(bool value) noexcept { iocp_pump_ = value; }
   [[nodiscard]] bool IocpPump() const noexcept { return iocp_pump_; }
+  void SetQuietOutput(bool value) noexcept { quiet_output_ = value; }
+  [[nodiscard]] bool QuietOutput() const noexcept { return quiet_output_; }
 
-  // Opt-in for the espclient.dll EventModify::from_ffi compat patch. When set,
-  // InstallRules can install an enforcing (deny) rule for the driver-ready
-  // event types the unpatched client refuses. See esp/EspEnforceCompat.h.
-  void SetEnforceCompat(bool value) noexcept { enforce_compat_ = value; }
+  struct SupportedProbeResult {
+    std::string kind;
+    unsigned property_id = 0;
+    std::uint32_t supported = 0;
+    bool ok = false;
+  };
+
+  [[nodiscard]] const std::vector<DecodedEspProperty>& QueriedProperties()
+      const noexcept {
+    return queried_properties_;
+  }
+  [[nodiscard]] const std::vector<SupportedProbeResult>& SupportedProbes()
+      const noexcept {
+    return supported_probes_;
+  }
+  [[nodiscard]] const std::vector<DecodedCollectionEntry>& CollectionEntries()
+      const noexcept {
+    return decoded_collection_entries_;
+  }
+  [[nodiscard]] const std::vector<Guid>& EnumeratedCollectionIds()
+      const noexcept {
+    return enumerated_collection_ids_;
+  }
+  [[nodiscard]] const std::vector<DecodedContextKeyEntry>& DecodedContextKeys()
+      const noexcept {
+    return decoded_context_keys_;
+  }
 
   [[nodiscard]] bool EnumerateClients(int& count,
                                       std::vector<Guid>* ids = nullptr);
+  [[nodiscard]] bool EnumerateConnectedClients(
+      int& count, std::vector<Guid>* ids = nullptr);
+  [[nodiscard]] bool QueryClientDescriptor(const Guid& id,
+                                           ClientDescriptorInfo& out);
   [[nodiscard]] bool UnregisterClientId(const Guid& id);
-  [[nodiscard]] bool EnumerateRuleIds(int lifetime, int& count);
-  [[nodiscard]] bool EnumerateAllRules(int& count);
+  [[nodiscard]] bool EnumerateRuleIds(int lifetime, int& count,
+                                      std::vector<Guid>* ids = nullptr);
+  [[nodiscard]] bool EnumerateAllRules(int& count,
+                                       std::vector<Guid>* ids = nullptr);
   [[nodiscard]] bool RemoveAllRules();
   [[nodiscard]] bool RemoveRulesForLifetime(int lifetime);
   [[nodiscard]] bool GetQueueId(Guid& id);
-  [[nodiscard]] bool CreateIocpQueue(HANDLE& port);
+  [[nodiscard]] bool CreateIocpQueue(UniqueHandle& out_iocp,
+                                     std::uint32_t max_worker_threads = 0);
 
   [[nodiscard]] unsigned NotificationsReceived() const noexcept {
     return notifications_received_;
@@ -170,8 +298,6 @@ class EspSession {
   }
   [[nodiscard]] const Guid& ClientId() const noexcept { return client_id_; }
 
-  // Invokes a single export with the supplied arguments and records the
-  // result. Used by the exhaustion sweep.
   EspResult CallRaw(
       const ExportDescriptor& descriptor,
       const std::array<std::uintptr_t, EspApi::kMaxArity>& arguments);
@@ -188,22 +314,66 @@ class EspSession {
                                  : nullptr;
   }
 
-  // produce() must write the FFI out-slot, then return. Evaluating the
-  // handle in the same argument list as the FFI call can copy nullptr
-  // before the export fills it (argument evaluation is unsequenced).
+  template <typename Tag>
+  [[nodiscard]] static constexpr std::string_view CloserForTag() noexcept {
+    if constexpr (std::is_same_v<Tag, ClientTag>) {
+      return "EspDisconnectClient";
+    } else if constexpr (std::is_same_v<Tag, QueueTag>) {
+      return "EspCloseEventQueue";
+    } else if constexpr (std::is_same_v<Tag, ObjectReferenceTag>) {
+      return "EspCloseEventObjectReference";
+    } else if constexpr (std::is_same_v<Tag, CollectionTag>) {
+      return "EspCloseCollection";
+    } else if constexpr (std::is_same_v<Tag, FilterTag>) {
+      return "EspCloseFilter";
+    } else if constexpr (std::is_same_v<Tag, RuleTag>) {
+      return "EspCloseRule";
+    } else {
+      return {};
+    }
+  }
+
+  template <typename Tag>
+  void ReleasePreviousOwned(Opaque<Tag>& previous, void* next_raw) {
+    constexpr std::string_view closer = CloserForTag<Tag>();
+    if constexpr (!closer.empty()) {
+      if (previous && previous.get() != next_raw) {
+        const void* old_raw = previous.get();
+        CloseOne(previous, closer);
+        if constexpr (std::is_same_v<Tag, ObjectReferenceTag>) {
+          for (ObjectReference& stored : object_refs_) {
+            if (stored.get() == old_raw) {
+              stored.reset();
+            }
+          }
+        } else if constexpr (std::is_same_v<Tag, CollectionTag>) {
+          for (Collection& stored : collections_) {
+            if (stored.get() == old_raw) {
+              stored.reset();
+            }
+          }
+        }
+      }
+    }
+  }
+
   template <typename Tag, typename Produce>
   [[nodiscard]] bool Adopt(std::string_view step, Opaque<Tag>& out,
                            Produce&& produce) {
+    Opaque<Tag> previous = out;
     void* raw = nullptr;
     const EspResult result = produce(&raw);
     Record(std::string(step), result);
     if (Failed(result) || raw == nullptr) {
+      ReleasePreviousOwned(previous, nullptr);
       out.reset();
       return false;
     }
+    ReleasePreviousOwned(previous, raw);
     out = Opaque<Tag>{raw};
     return true;
   }
+
   template <typename Tag>
   void CloseOwned(std::vector<Opaque<Tag>>& handles, std::string_view closer) {
     for (Opaque<Tag>& handle : handles) {
@@ -228,8 +398,16 @@ class EspSession {
     handle.reset();
   }
 
-  [[nodiscard]] bool CreateStringCollection(const std::wstring& value,
-                                            Collection& collection);
+  [[nodiscard]] bool CreateStringCollection(
+      const std::wstring& value, Collection& collection,
+      std::uint32_t string_flags = kCollectionStringFlagSupportPatternMatch);
+  [[nodiscard]] bool CreateIntegerCollection(std::uint64_t value,
+                                             Collection& collection);
+  [[nodiscard]] bool CreateBinaryCollection(
+      const std::vector<std::uint8_t>& bytes, Collection& collection);
+  [[nodiscard]] bool ResolveFilterCollection(
+      const model::FilterNode& node, std::uint32_t expected_collection_type,
+      void*& out_collection_abi);
   [[nodiscard]] EspResult CreateLeafFilter(const model::FilterNode& node,
                                            Filter& out_filter);
   [[nodiscard]] EspResult CreateFilterTree(const model::FilterNode& node,
@@ -240,34 +418,41 @@ class EspSession {
   [[nodiscard]] EspResult CreateNotFilter(Filter child, Filter& out_filter);
   [[nodiscard]] bool TryBuildRuleFilter(const model::RuleSpec& spec,
                                         Filter& filter);
-  void AttachFilterToDescriptor(RuleDescriptor& descriptor,
-                                const model::RuleSpec& spec, Filter filter);
+  [[nodiscard]] EspResult BuildAndAttachRuleConfig(RuleDescriptor& descriptor,
+                                                   const model::RuleSpec& spec);
+  [[nodiscard]] EspResult EncodeRuleEventModify(RuleDescriptor& descriptor,
+                                                const model::RuleSpec& spec);
   [[nodiscard]] bool SubmitRuleBatch(
-      const std::vector<RuleUpdateEntry>& entries);
-
-  // Applies the enforce-compat patch at most once per session and caches the
-  // outcome. Returns true when the patch is in effect.
-  [[nodiscard]] bool EnsureEnforceCompatPatch();
+      const std::vector<RuleUpdateEntry>& entries,
+      std::uint32_t flags = kRuleUpdateFlagsNone);
+  [[nodiscard]] bool ApplyRuleIdUpdates(std::uint32_t update_type,
+                                        const std::vector<Guid>& rule_ids);
 
   static void OnQueueNotification(void* notification, void* context);
+  static void __stdcall OnQueueStateChange(std::uint32_t state, void* data,
+                                           void* context);
   void HandleQueueNotification(const Notification notification);
+  void HandleQueueStateChange(std::uint32_t state) noexcept;
+  void TeardownQueueGracefully();
   [[nodiscard]] bool ConsumeNotification(HANDLE wait_event,
                                          unsigned long long deadline,
                                          unsigned max_notifications);
-  [[nodiscard]] bool EmitCompleteAndRearm(unsigned max_notifications);
+  [[nodiscard]] bool EmitCompleteAndRearm(Notification delivered,
+                                          unsigned max_notifications);
   [[nodiscard]] static bool IsEmptyFilter(
       const model::FilterNode& node) noexcept;
   [[nodiscard]] static std::uint32_t ResolveActionSelector(
       std::uint64_t action) noexcept;
+  void TrackOwnedNotification(Notification notif);
+  void FreeOwnedNotifications();
   void UnregisterIfOwned();
 
   const EspApi& api_;
-  // True only after EspRegisterClient returns S_OK. ALREADY_EXISTS must not
-  // unregister.
   bool registered_this_session_ = false;
   Client client_handle_{};
   Queue queue_handle_{};
   Notification notification_{};
+  std::vector<Notification> owned_notifications_;
   HANDLE pump_event_ = nullptr;
   Guid client_id_{};
   unsigned notifications_received_ = 0;
@@ -275,6 +460,7 @@ class EspSession {
   std::vector<Filter> filters_;
   std::vector<Collection> collections_;
   std::vector<std::pair<std::string, Collection>> named_collections_;
+  std::vector<std::pair<std::string, std::uint32_t>> named_collection_types_;
   std::vector<ObjectReference> object_refs_;
   std::vector<std::pair<std::uint32_t, model::QueryRecipe>> notify_queries_;
   std::deque<std::wstring> path_storage_;
@@ -283,36 +469,39 @@ class EspSession {
   std::deque<CollectionIntegerUpdateEntry> integer_entries_;
   std::deque<CollectionBinaryUpdateEntry> binary_entries_;
   std::deque<std::wstring> filter_strings_;
-  std::deque<StringComparandRaw> filter_blobs_;
-  std::deque<NumericComparandRaw> numeric_blobs_;
-  std::deque<BoolComparandRaw> bool_blobs_;
-  std::deque<FilePathComparandRaw> file_path_blobs_;
-  std::deque<CollectionComparandRaw> collection_blobs_;
   std::deque<CollectionUpdateEntry> collection_entries_;
-  std::deque<EventModifyBlob> event_modify_blobs_;
-  std::deque<AccessMaskModification> access_masks_;
-  std::vector<void*> subrule_handles_;
+  ComparandArena comparand_arena_{};
+  std::deque<std::vector<EspAccessMaskModificationRaw>> access_mod_items_;
+  std::deque<EspAccessMaskModificationListRaw> access_mod_lists_;
+  std::deque<EspFsQueryOpenModifyRaw> fs_query_open_mods_;
+  std::deque<std::vector<EspPropertyBindingRaw>> property_bindings_;
+  std::deque<std::vector<EspContextKeyUpdateRaw>> context_updates_;
+  std::deque<std::vector<void*>> subrule_arrays_;
   std::deque<FoIoConfigBlob> fo_io_configs_;
   std::deque<std::vector<std::int32_t>> dynamic_queries_;
   PropertyQueryStore query_store_{};
   bool unregister_on_disconnect_ = true;
   bool iocp_pump_ = false;
-  bool enforce_compat_ = false;
-  bool enforce_compat_patch_attempted_ = false;
-  bool enforce_compat_patch_ok_ = false;
-  std::string enforce_compat_error_;
+  bool quiet_output_ = false;
+  bool queue_connected_ = false;
+  bool state_callback_installed_ = false;
+  bool last_notify_query_ok_ = true;
+  unsigned state_changes_received_ = 0;
   int notify_fallback_pid_ = 0;
   std::wstring notify_fallback_path_;
+  std::vector<DecodedEspProperty> queried_properties_;
+  std::vector<SupportedProbeResult> supported_probes_;
+  std::vector<DecodedCollectionEntry> decoded_collection_entries_;
+  std::vector<Guid> enumerated_collection_ids_;
+  std::vector<DecodedContextKeyEntry> decoded_context_keys_;
   std::vector<StepResult> steps_;
   std::vector<std::string> warnings_;
 };
 
-// True when the document contains an enforcing (deny/rewrite) rule for an event
-// type whose enforcing descriptor is constructible only with the in-memory
-// espclient.dll compat patch. A host that cannot enable the patch (the
-// ProtectedService IPC host) uses this to refuse the document explicitly
-// instead of letting the caller read a no-op install as a working denial.
-[[nodiscard]] bool DocumentRequiresEnforceCompat(
-    const model::RuleDocument& document);
+[[nodiscard]] bool MatchPatternWithApi(const EspApi& api,
+                                       std::wstring_view pattern,
+                                       std::wstring_view input,
+                                       bool ignore_case, bool& out_matched,
+                                       EspResult& out_result);
 
 }  // namespace esptool::esp

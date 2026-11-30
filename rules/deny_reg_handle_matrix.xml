@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-deny-regh" altitude="820360"/>
+  <rules>
+    <rule name="deny-reg-7002" event="RegDeleteKey" eventType="7002"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="8" comparand="3" property="1"
+              op="contains" value="esptool_deny_reghandle"/>
+    </rule>
+    <rule name="deny-reg-7003" event="RegSetValueKey" eventType="7003"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="8" comparand="3" property="1"
+              op="contains" value="esptool_deny_reghandle"/>
+    </rule>
+    <rule name="deny-reg-7004" event="RegDeleteValueKey" eventType="7004"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="8" comparand="3" property="1"
+              op="contains" value="esptool_deny_reghandle"/>
+    </rule>
+    <rule name="deny-reg-7005" event="RegRenameKey" eventType="7005"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="8" comparand="3" property="1"
+              op="contains" value="esptool_deny_reghandle"/>
+    </rule>
+    <rule name="deny-reg-7006" event="RegReplaceKey" eventType="7006"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="8" comparand="3" property="1"
+              op="contains" value="esptool_pend_tmp_"/>
+    </rule>
+    <rule name="deny-reg-7007" event="RegRestoreKey" eventType="7007"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="8" comparand="3" property="1"
+              op="contains" value="esptool_pend_tmp_"/>
+    </rule>
+    <rule name="deny-reg-7008" event="RegSetKeySecurity" eventType="7008"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="8" comparand="3" property="1"
+              op="contains" value="esptool_deny_reghandle"/>
+    </rule>
+    <rule name="deny-reg-7009" event="RegQueryKey" eventType="7009"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="8" comparand="3" property="1"
+              op="contains" value="esptool_deny_reghandle"/>
+    </rule>
+    <rule name="deny-reg-7010" event="RegQueryValueKey" eventType="7010"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="8" comparand="3" property="1"
+              op="contains" value="esptool_deny_reghandle"/>
+    </rule>
+    <rule name="deny-reg-7011" event="RegSaveKey" eventType="7011"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="8" comparand="3" property="1"
+              op="contains" value="esptool_deny_reghandle"/>
+    </rule>
+    <rule name="deny-reg-7012" event="RegLoadKey" eventType="7012"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="0" field="RootKeyName" comparand="3"
+              op="contains" value="esptool_deny_load_"/>
+    </rule>
+    <rule name="deny-reg-7013" event="RegEnumKey" eventType="7013"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="8" comparand="3" property="1"
+              op="contains" value="esptool_deny_reghandle"/>
+    </rule>
+    <rule name="deny-reg-7014" event="RegEnumValueKey" eventType="7014"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="8" comparand="3" property="1"
+              op="contains" value="esptool_deny_reghandle"/>
+    </rule>
+  </rules>
+</esptool>

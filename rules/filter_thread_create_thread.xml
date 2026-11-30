@@ -2,7 +2,11 @@
 <esptool>
   <client name="esptool-filt-thr" altitude="410000"/>
   <rules>
-    <rule name="thr-start" event="ThreadStart" eventType="2"
-          lifetime="transient" action="1"/>
+    <rule name="thr-create-user" event="ThreadCreate" eventType="1"
+          lifetime="transient" action="1">
+      <filter type="11" comparand="1" property="3" value="0"/>
+      <filter type="10" comparand="1" property="20"
+              value="$nt:C:\Windows\System32\cmd.exe"/>
+    </rule>
   </rules>
 </esptool>

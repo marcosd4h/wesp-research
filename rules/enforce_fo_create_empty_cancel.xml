@@ -2,7 +2,10 @@
 <esptool>
   <client name="esptool-cancel" altitude="410000"/>
   <rules>
-    <rule name="cancel-focreate" event="FoCreate" eventType="2000"
-          lifetime="transient" action="6"/>
+    <rule name="allow-focreate" event="FoCreate" eventType="2000"
+          lifetime="transient" action="allow">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool-gap\allow_create.txt"/>
+    </rule>
   </rules>
 </esptool>

@@ -1,8 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- BootLoadDriver (9000) requires lifetime="persisted-early-boot" (4) and is
+     evaluated by wesp_elam during early boot. Scoped via Comparand 14 (PATH)
+     on ImagePath to a non-existent probe driver and cleaned up in finally. -->
 <esptool>
   <client name="esptool-boot9000" altitude="410000"/>
   <rules>
-    <rule name="boot-load" event="BootLoadDriver" eventType="9000"
-          lifetime="transient" action="1"/>
+    <rule name="boot-load" id="{70900001-0000-4000-8000-000000000001}"
+          event="BootLoadDriver" eventType="9000"
+          lifetime="persisted-early-boot" action="1">
+      <filter type="0" field="ImagePath" comparisonType="14" format="nt"
+              comparand="1" value="$nt:C:\tools\esptool_nonexistent_boot_driver.sys"/>
+    </rule>
   </rules>
 </esptool>

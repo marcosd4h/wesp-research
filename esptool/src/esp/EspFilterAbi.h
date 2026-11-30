@@ -4,51 +4,75 @@
 #include <cstdint>
 #include <limits>
 
+#include "esp/EspFilterSchema.h"
+
 namespace esptool::esp {
 
 constexpr std::size_t kRuleEventFilterOffset = 40;
-constexpr std::int32_t kFilterCtorEvent = 4;
+constexpr std::size_t kRuleClientFilterOffset = 104;
+constexpr std::size_t kRuleThreadFilterOffset = 168;
+constexpr std::size_t kRuleThreadTokenFilterOffset = 232;
 constexpr std::size_t kRuleProcessFilterOffset = 688;
-constexpr std::int32_t kFilterCtorProcess = 10;
-constexpr std::int32_t kFilterCtorFileObject = 6;
-constexpr std::int32_t kFilterCtorRegistryKey = 8;
+constexpr std::size_t kRuleProcessTokenFilterOffset = 752;
 constexpr std::size_t kEventObjectConfigFilterOffset = 8;
+
 constexpr std::uint32_t kFileObjectStringPropertyMin = 1;
 constexpr std::uint32_t kFileObjectStringPropertyMax = 10;
 
-constexpr std::int32_t kStringPayloadSizeClass = 4;
-static_assert(kStringPayloadSizeClass == 4, "string payload size class is 32");
-constexpr std::int32_t kFilePathPayloadSizeClass = 5;
+constexpr std::int32_t kContextKeyPayloadSizeClass =
+    static_cast<std::int32_t>(EspComparisonType::ContextKey);
+constexpr std::int32_t kBoolPayloadSizeClass =
+    static_cast<std::int32_t>(EspComparisonType::Bool);
+constexpr std::int32_t kNumericPayloadSizeClass =
+    static_cast<std::int32_t>(EspComparisonType::Integer);
+constexpr std::int32_t kStringPayloadSizeClass =
+    static_cast<std::int32_t>(EspComparisonType::String);
+constexpr std::int32_t kStringListPayloadSizeClass =
+    static_cast<std::int32_t>(EspComparisonType::StringList);
+static_assert(kStringPayloadSizeClass == 4, "string comparison type is 4 (32B)");
+static_assert(kStringListPayloadSizeClass == 5,
+              "string-list comparison type is 5 (40B)");
+
 constexpr std::uint32_t kStringComparandMin = 1;
 constexpr std::uint32_t kStringComparandMax = 3;
 constexpr std::uint32_t kStringComparandCollection = 4;
 constexpr std::uint32_t kCollectionTypeString = 2;
 constexpr std::uint32_t kCollectionStringSubtype = 1;
 constexpr std::uint32_t kCollectionUpdateAdd = 1;
-constexpr std::int32_t kBoolPayloadSizeClass = 2;
+constexpr std::uint32_t kCollectionUpdateRemove = 2;
 constexpr std::uint32_t kBoolComparandEquals = 1;
+constexpr std::uint32_t kBoolComparandNotEquals = 2;
 constexpr std::uint32_t kBoolRhsKindImmediate = 1;
+constexpr std::uint32_t kBoolRhsKindBindingKey = 2;
 constexpr std::uint32_t kStringKindInlineUtf16 = 1;
+constexpr std::uint32_t kStringKindBindingKey = 2;
 constexpr std::uint64_t kMaxUtf16Bytes =
     std::numeric_limits<std::uint16_t>::max();
 
+// Official ESP_STRING_COMPARISON (32B, esptypes.h):
+// +0 ComparisonType (1=EQUALS, 2=NOT_EQUALS, 3=PATTERN_MATCH, 4=IS_IN_COLLECTION),
+// +8 SourceType (1=RAW ESP_UNICODE_STRING, 2=BINDING_KEY UINT64) or Collection,
+// +12 BOOL CaseSensitive (1 = case-sensitive, 0 = case-insensitive),
+// +16 ESP_UNICODE_STRING Raw (+16 Length, +24 Buffer) or UINT64 BindingKey.
 struct alignas(8) StringComparandRaw {
   std::uint32_t comparison = 0;
   std::uint32_t reserved0 = 0;
   std::uint32_t string_kind = 0;
-  std::uint32_t flags = 0;
+  std::uint32_t case_sensitive_bool = 0;
   std::uint64_t utf16_bytes = 0;
   const wchar_t* text = nullptr;
 };
-static_assert(sizeof(StringComparandRaw) == 32, "StringComparison raw size");
+static_assert(sizeof(StringComparandRaw) == 32, "ESP_STRING_COMPARISON is 32B");
+static_assert(offsetof(StringComparandRaw, case_sensitive_bool) == 12,
+              "ESP_STRING_COMPARISON CaseSensitive BOOL at +12");
 static_assert(alignof(StringComparandRaw) >= 8, "StringComparison raw align");
 
-constexpr std::int32_t kNumericPayloadSizeClass = 3;
 constexpr std::uint32_t kFileObjectNumericProperty18 = 18;
 constexpr std::uint32_t kFileObjectNumericProperty28 = 28;
 constexpr std::uint32_t kNumericOperatorMin = 1;
 constexpr std::uint32_t kNumericOperatorMax = 11;
 constexpr std::uint32_t kNumericRhsKindImmediate = 1;
+constexpr std::uint32_t kNumericRhsKindBindingKey = 2;
 constexpr std::uint64_t kFoNumericPipeTarget = 3;
 
 struct alignas(8) NumericComparandRaw {
@@ -64,45 +88,36 @@ struct alignas(8) NumericComparandRaw {
   std::uint64_t rhs_xform_ptr = 0;
   std::uint64_t value = 0;
 };
-static_assert(sizeof(NumericComparandRaw) == 56, "NumericComparison raw size");
+static_assert(sizeof(NumericComparandRaw) == 56,
+              "ESP_INTEGER_COMPARISON is 56B");
 static_assert(offsetof(NumericComparandRaw, rhs_kind) == 24, "numeric +24");
 static_assert(offsetof(NumericComparandRaw, value) == 48, "numeric +48");
 static_assert(alignof(NumericComparandRaw) >= 8, "NumericComparison raw align");
 
-constexpr std::int32_t kFilterCtorClient = 1;
-constexpr std::int32_t kFilterCtorDesktop = 2;
-constexpr std::int32_t kFilterCtorDisk = 3;
-constexpr std::int32_t kFilterCtorFile = 5;
-constexpr std::int32_t kFilterCtorFileStream = 7;
-constexpr std::int32_t kFilterCtorRegistryKeyObject = 9;
-constexpr std::int32_t kFilterCtorThread = 11;
-constexpr std::int32_t kFilterCtorToken = 12;
-constexpr std::int32_t kFilterCtorVolume = 13;
-constexpr std::int32_t kFilterCtorPipe = 14;
-constexpr std::int32_t kFilterCtorMailslot = 15;
-constexpr std::int32_t kFilterCtorKtm = 16;
-
-enum class LeafPayloadKind { None, String, Numeric, Bool };
-
 struct alignas(8) BoolComparandRaw {
   std::uint32_t comparison = kBoolComparandEquals;
   std::uint32_t rhs_kind = kBoolRhsKindImmediate;
-  std::uint32_t value = 0;
-  std::uint32_t reserved = 0;
+  std::uint64_t value = 0;
 };
-static_assert(sizeof(BoolComparandRaw) == 16, "BoolComparison raw size");
+static_assert(sizeof(BoolComparandRaw) == 16, "ESP_BOOL_COMPARISON is 16B");
+static_assert(offsetof(BoolComparandRaw, value) == 8, "bool value/key at +8");
 static_assert(alignof(BoolComparandRaw) >= 8, "BoolComparison raw align");
 
-constexpr std::uint32_t kFilePathWrapperKind = 1;
+constexpr std::uint32_t kListComparisonContains = 1;
+constexpr std::uint32_t kListComparisonDoesNotContain = 2;
 
-struct alignas(8) FilePathComparandRaw {
-  std::uint32_t kind = kFilePathWrapperKind;
+// Official ESP_STRING_LIST_COMPARISON (40B, Comparand 5):
+// +0 list_op (1=CONTAINS, 2=DOES_NOT_CONTAIN), +8 ESP_STRING_COMPARISON.
+struct alignas(8) EspStringListComparisonRaw {
+  std::uint32_t list_op = kListComparisonContains;
   std::uint32_t reserved = 0;
   StringComparandRaw string{};
 };
-static_assert(sizeof(FilePathComparandRaw) == 40, "File property 17 wrapper");
-static_assert(offsetof(FilePathComparandRaw, string) == 8,
-              "StringComparison at +8");
+static_assert(sizeof(EspStringListComparisonRaw) == 40,
+              "ESP_STRING_LIST_COMPARISON is 40B");
+static_assert(offsetof(EspStringListComparisonRaw, list_op) == 0);
+static_assert(offsetof(EspStringListComparisonRaw, string) == 8,
+              "ESP_STRING_COMPARISON at +8");
 
 struct alignas(8) CollectionComparandRaw {
   std::uint32_t comparison = kStringComparandCollection;
@@ -153,6 +168,28 @@ static_assert(offsetof(CollectionBinaryUpdateEntry, byte_count) == 8,
 static_assert(offsetof(CollectionBinaryUpdateEntry, data) == 16,
               "binary ptr at +16");
 
+enum class LeafPayloadKind {
+  None = 0,
+  ContextKey = 1,
+  Bool = 2,
+  Numeric = 3,
+  String = 4,
+  StringList = 5,
+  Binary = 6,
+  EaList = 7,
+  EcpList = 8,
+  ByteRange = 9,
+  RegData = 10,
+  Sid = 11,
+  TokenGroups = 12,
+  TokenPrivileges = 13,
+  Path = 14,
+  NetworkIpAddress = 15,
+  NetworkPort = 16,
+  MemoryAddressBasic = 17,
+  SecurityDescriptor = 18,
+};
+
 [[nodiscard]] constexpr std::uint32_t PropertyCeiling(
     std::int32_t constructor) noexcept {
   switch (constructor) {
@@ -188,73 +225,33 @@ static_assert(offsetof(CollectionBinaryUpdateEntry, data) == 16,
   }
 }
 
+[[nodiscard]] constexpr LeafPayloadKind LeafPayloadFromComparison(
+    EspComparisonType cmp) noexcept {
+  return static_cast<LeafPayloadKind>(static_cast<std::uint32_t>(cmp));
+}
+
+// Declarative lookup over the 143-property PropertySchema plus 0x80000000
+// CONTEXT_KEY macros across all 16 typed constructors. Token:1 returns None
+// (filter_supported == false -> E_NOTIMPL in filter compiler).
 [[nodiscard]] constexpr LeafPayloadKind LeafPayload(
     std::int32_t constructor, std::uint32_t property) noexcept {
-  if (property == 0 || property > PropertyCeiling(constructor)) {
+  if (constructor < kFilterCtorClient || constructor > kFilterCtorMax) {
     return LeafPayloadKind::None;
   }
-  if (constructor == kFilterCtorClient && property == 1) {
-    return LeafPayloadKind::Bool;
+  if (IsContextKeyPropertyId(property)) {
+    return LeafPayloadKind::ContextKey;
   }
-  if (constructor == kFilterCtorEvent && property == 1) {
-    return LeafPayloadKind::Bool;
+  const PropertySchemaEntry* entry = FindPropertySchema(constructor, property);
+  if (entry == nullptr || !entry->filter_supported) {
+    return LeafPayloadKind::None;
   }
-  if (constructor == kFilterCtorEvent && property == 2) {
-    return LeafPayloadKind::Numeric;
-  }
-  if (constructor == kFilterCtorFile && property == 17) {
-    return LeafPayloadKind::String;
-  }
-  if (constructor == kFilterCtorFile && property == 2) {
-    return LeafPayloadKind::Numeric;
-  }
-  if (constructor == kFilterCtorFileObject &&
-      property >= kFileObjectStringPropertyMin &&
-      property <= kFileObjectStringPropertyMax) {
-    return LeafPayloadKind::String;
-  }
-  if (constructor == kFilterCtorFileObject &&
-      (property == kFileObjectNumericProperty18 ||
-       property == kFileObjectNumericProperty28)) {
-    return LeafPayloadKind::Numeric;
-  }
-  if (constructor == kFilterCtorFileStream && property == 1) {
-    return LeafPayloadKind::String;
-  }
-  if (constructor == kFilterCtorRegistryKey &&
-      (property == 1 || property == 2)) {
-    return LeafPayloadKind::String;
-  }
-  if (constructor == kFilterCtorRegistryKeyObject && property == 1) {
-    return LeafPayloadKind::Bool;
-  }
-  if (constructor == kFilterCtorRegistryKeyObject && property == 2) {
-    return LeafPayloadKind::Numeric;
-  }
-  if (constructor == kFilterCtorProcess && property == 1) {
-    return LeafPayloadKind::String;
-  }
-  if (constructor == kFilterCtorThread && property == 1) {
-    return LeafPayloadKind::Numeric;
-  }
-  if (constructor == kFilterCtorToken && property == 3) {
-    return LeafPayloadKind::Numeric;
-  }
-  if ((constructor == kFilterCtorDesktop || constructor == kFilterCtorDisk ||
-       constructor == kFilterCtorVolume || constructor == kFilterCtorPipe ||
-       constructor == kFilterCtorMailslot) &&
-      property == 1) {
-    return LeafPayloadKind::String;
-  }
-  if (constructor == kFilterCtorKtm && property == 2) {
-    return LeafPayloadKind::Numeric;
-  }
-  return LeafPayloadKind::None;
+  return LeafPayloadFromComparison(entry->comparand);
 }
 
 [[nodiscard]] constexpr bool IsObservedStringProperty(
     std::int32_t constructor, std::uint32_t property) noexcept {
-  return LeafPayload(constructor, property) == LeafPayloadKind::String;
+  const LeafPayloadKind kind = LeafPayload(constructor, property);
+  return kind == LeafPayloadKind::String || kind == LeafPayloadKind::StringList;
 }
 
 [[nodiscard]] constexpr bool IsObservedNumericProperty(

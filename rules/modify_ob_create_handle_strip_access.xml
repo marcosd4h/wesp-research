@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-mod-obcreate" altitude="412190"/>
+  <rules>
+    <rule name="strip-desktop-switch" event="ObCreateHandle" eventType="8000"
+          lifetime="transient" action="1">
+      <modify type="ob-create" accessToSet="0x0" accessToClear="0x0100"/>
+      <filter type="2" comparand="3" property="1"
+              value="*esptool_mod_obcreate*"/>
+    </rule>
+  </rules>
+</esptool>

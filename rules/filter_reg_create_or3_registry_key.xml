@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-filt-or3" altitude="412130"/>
+  <rules>
+    <rule name="reg-or3" event="RegCreateKey" eventType="7000"
+          lifetime="transient" action="1">
+      <or>
+        <filter type="8" comparand="3" property="1"
+                op="contains" value="esptool_or3_a"/>
+        <filter type="8" comparand="3" property="1"
+                op="contains" value="esptool_or3_b"/>
+        <filter type="8" comparand="3" property="1"
+                op="contains" value="esptool_or3_c"/>
+      </or>
+    </rule>
+  </rules>
+</esptool>

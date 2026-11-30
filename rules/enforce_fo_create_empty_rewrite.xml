@@ -3,6 +3,10 @@
   <client name="esptool-rewrite" altitude="410000"/>
   <rules>
     <rule name="rewrite-focreate" event="FoCreate" eventType="2000"
-          lifetime="transient" action="5"/>
+          lifetime="transient" action="1">
+      <modify type="fo-create" accessToSet="0x80" accessToClear="0x2"/>
+      <filter type="6" property="1" op="eq"
+              value="$nt:C:\tools\esptool-gap\rewrite_create.txt"/>
+    </rule>
   </rules>
 </esptool>

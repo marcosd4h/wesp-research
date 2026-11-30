@@ -1,3 +1,2605 @@
 {
-  "count": 118
+  "count": 151,
+  "rules": [
+    {
+      "file": "action_allow_with_notify_queue.xml",
+      "sha256": "33510b6b17bc60f2161ba9e7314a34607de8a8ad45a2ee9f8b41c1ce84dc88bf",
+      "event_types": [
+        2000
+      ],
+      "ctors": [
+        6
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        5,
+        6
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "action_block_with_notify_queue.xml",
+      "sha256": "84d41be59f3e7694cb3a983e71bbe36d0130df8260b172e63546f8b99add1b8c",
+      "event_types": [
+        2000
+      ],
+      "ctors": [
+        6
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        5
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "action_continue_rule_and_subrule.xml",
+      "sha256": "22d8c3514fb3220e20760cbb6d23bd22bebb3c73a0bc36a642f1c1687de540b4",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        1,
+        4
+      ],
+      "actions": [
+        1,
+        7,
+        8,
+        9
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "action_ignore_process_create.xml",
+      "sha256": "1485f73091c43606e5fc3f0e1a156addf8e06045eb85b8d027478c99ba39c64b",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1,
+        4
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "action_no_notify_context_write.xml",
+      "sha256": "6e51363e3a82798428b5ef11ce4883c47cd90308e1d9e1b5da891b56c4ead1a6",
+      "event_types": [
+        2000
+      ],
+      "ctors": [
+        1,
+        6
+      ],
+      "comparands": [
+        1,
+        4
+      ],
+      "actions": [
+        1,
+        3
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "deny_boot_load_driver_9000.xml",
+      "sha256": "20d8aedc722d79fab7136debdfe4b3715a655d4c5c3071df262a68aa064cefc8",
+      "event_types": [
+        9000
+      ],
+      "ctors": [
+        0
+      ],
+      "comparands": [
+        14
+      ],
+      "actions": [
+        5
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "deny_file_create.xml",
+      "sha256": "d55ab2c7de5fa7c92ff2b180887d6faba69c5a2fb888f9afa5d7fe0c411f97f3",
+      "event_types": [
+        2000
+      ],
+      "ctors": [
+        6
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        5
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "deny_fo_io_matrix.xml",
+      "sha256": "82075953f0dabe3ea8c29e55c2f969cd85ab3d4cd66d57a202f9c1f49b71d8e2",
+      "event_types": [
+        2002,
+        2003
+      ],
+      "ctors": [
+        6
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        5
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "deny_fo_open_fileobject_deny.xml",
+      "sha256": "b384966c8a11cdcfc2ca965d2c99b6927bd2366ee4aa7a859ae76a8cfdca732f",
+      "event_types": [
+        2001
+      ],
+      "ctors": [
+        6
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        5
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "deny_fs_io_matrix.xml",
+      "sha256": "8a750a4b11f15fd68c553a57ff3412398501f4d79c28cd9f3403fc9045fce1d3",
+      "event_types": [
+        3000,
+        3001,
+        3002,
+        3003,
+        3004,
+        3005,
+        3006,
+        3008
+      ],
+      "ctors": [
+        6
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        5
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "deny_ipc_vol_regcreate_accept.xml",
+      "sha256": "ed90f9da78696995f837e03c2da387ee7b5dba291df8dd40571278c78a395852",
+      "event_types": [
+        4000,
+        4002,
+        5000,
+        6000,
+        7000,
+        7001
+      ],
+      "ctors": [
+        8,
+        10,
+        14,
+        15
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        5
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "deny_process_create.xml",
+      "sha256": "5eab148324478a17e9f89fe2003ce698798746816b3544405b9fab79a7972953",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        5
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "deny_reg_handle_matrix.xml",
+      "sha256": "17ec20751adfe0f02949dea855fb9c2c4ea01422d6f9428c7d99fd0ec10bfd41",
+      "event_types": [
+        7002,
+        7003,
+        7004,
+        7005,
+        7006,
+        7007,
+        7008,
+        7009,
+        7010,
+        7011,
+        7012,
+        7013,
+        7014
+      ],
+      "ctors": [
+        0,
+        8
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        5
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "deny_registry_create.xml",
+      "sha256": "1a0aeef9c819d9982227d318e2c591895fd12041f96baf617efc213a3255f0ae",
+      "event_types": [
+        7000
+      ],
+      "ctors": [
+        8
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        4
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "deny_registry_object.xml",
+      "sha256": "5f33d4a9d0a4fadf41fa7484b2e3808e5f19bf00b50c92e0b74fc576845d5240",
+      "event_types": [
+        8000
+      ],
+      "ctors": [
+        2
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        5
+      ],
+      "tier": "negative",
+      "negative_control": true
+    },
+    {
+      "file": "enforce_fo_create_empty_cancel.xml",
+      "sha256": "958e976fa7e1c004e0ef199d9da7ac484c2948a41fa4447979583798b4048c4b",
+      "event_types": [
+        2000
+      ],
+      "ctors": [
+        6
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        6
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "enforce_fo_create_empty_rewrite.xml",
+      "sha256": "04245c40e74fd7d838d7b4766cbd3d9814c24b55718f9218a196bfc15ef7bd84",
+      "event_types": [
+        2000
+      ],
+      "ctors": [
+        6
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "enforce_fo_create_fileobject_deny.xml",
+      "sha256": "42a75dc60558bc6f3e7a74dfb00538ff64e35bd69144967718d92b210f65efa8",
+      "event_types": [
+        2000
+      ],
+      "ctors": [
+        6
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        5
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "enforce_process_create_empty_queue_subrules.xml",
+      "sha256": "e065d713871e74889650ca6efa43657b785c5bfa2e1b6cf1926c05e0451701cc",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1,
+        7
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "enforce_process_create_process_deny.xml",
+      "sha256": "82fcbe5fd19ab49107f41d8edc96ea00c083e7d53c46457db080ff6aefac2d97",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        5
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_comparand_binary_writebuffer.xml",
+      "sha256": "4f050711afed55447c18b8c8dd592c708d2374c8e3d350872a3b4183114a3cb6",
+      "event_types": [
+        2003
+      ],
+      "ctors": [
+        0,
+        6
+      ],
+      "comparands": [
+        4,
+        6
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_comparand_byte_range.xml",
+      "sha256": "39650357a28cb761ec572826567f9d7ff50e1083ded152d7088fd57dc3e58b4b",
+      "event_types": [
+        2003
+      ],
+      "ctors": [
+        0,
+        6
+      ],
+      "comparands": [
+        4,
+        9
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_comparand_ea_list.xml",
+      "sha256": "3cfed3237d31a6273380795941eed6ffd453e2b834052cc46083b3c577e807e2",
+      "event_types": [
+        3006
+      ],
+      "ctors": [
+        0,
+        6
+      ],
+      "comparands": [
+        4,
+        7
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_comparand_ecp_list.xml",
+      "sha256": "7960a21431254b3c6bd56c69eef21db99308aa66d3fdf55a410ca5e1abdde84b",
+      "event_types": [
+        2000
+      ],
+      "ctors": [
+        0,
+        6
+      ],
+      "comparands": [
+        4,
+        8
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_comparand_integer_transforms.xml",
+      "sha256": "1fb0f4d2cb15a9a0f93e70f39650eecfd815ef913a4825d9ba9c9d33ed5b3f4e",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        3,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_comparand_memory_basic.xml",
+      "sha256": "d5c8a7c17aff9cecfa4e17638ffea70eb20a67231ee1473f342781d1d01f7ffd",
+      "event_types": [
+        1002
+      ],
+      "ctors": [
+        0,
+        10
+      ],
+      "comparands": [
+        4,
+        14,
+        17
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_comparand_network_ip.xml",
+      "sha256": "2d16e742af3bfe498e54d7967a5e01150bf3a74ec26dd9dd7882a2be014f48e0",
+      "event_types": [
+        2000
+      ],
+      "ctors": [
+        0,
+        6
+      ],
+      "comparands": [
+        4,
+        15
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_comparand_network_port.xml",
+      "sha256": "34fb6f766e4d396673cd5902bdad3b04169bbcc2b8f4ce8ca88285c43050ef96",
+      "event_types": [
+        2000
+      ],
+      "ctors": [
+        0,
+        6
+      ],
+      "comparands": [
+        4,
+        16
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_comparand_path_loadimage_1002.xml",
+      "sha256": "716f368dbd7483a25f165e45c2355d301f9b637d744fd1147f5c4a43d8ef3f62",
+      "event_types": [
+        1002
+      ],
+      "ctors": [
+        0,
+        10
+      ],
+      "comparands": [
+        4,
+        14
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_comparand_reg_data.xml",
+      "sha256": "a7460baba6c04379a1ccfd7e64907cff0139f4556e87f56a1653a6839c9b64e2",
+      "event_types": [
+        7003
+      ],
+      "ctors": [
+        0,
+        8
+      ],
+      "comparands": [
+        4,
+        10
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_comparand_security_descriptor.xml",
+      "sha256": "599f91111e8f3baf7a436728c115622005205cc6505b77e09cee3001cf9af7b4",
+      "event_types": [
+        2001
+      ],
+      "ctors": [
+        5,
+        6
+      ],
+      "comparands": [
+        4,
+        18
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_comparand_sid.xml",
+      "sha256": "fddb6b556f47c8755cb2822de707038a06d26d12a019db6c247173bcc13627ea",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10,
+        12
+      ],
+      "comparands": [
+        4,
+        11
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_comparand_token_groups.xml",
+      "sha256": "f381e3888e7611993e2f5f57d4bc57ff481e43fa665169f13edb22e3e1846f2c",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10,
+        12
+      ],
+      "comparands": [
+        4,
+        12
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_comparand_token_privileges.xml",
+      "sha256": "f326809d049a5b8186f4244be515055168a98b71d22054e45d8364942d489880",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10,
+        12
+      ],
+      "comparands": [
+        4,
+        13
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_fo_create_file.xml",
+      "sha256": "6027526abcb5df1a20baa511b04f8dd157fcd8474121be9f5ba1ecb02351301e",
+      "event_types": [
+        2001
+      ],
+      "ctors": [
+        5,
+        6
+      ],
+      "comparands": [
+        2,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_fo_create_file_prop17.xml",
+      "sha256": "168c4d2a1cfa3119a2501b581def4e4ea1f14fdbd3eef70eaca902b160b13ce8",
+      "event_types": [
+        2001
+      ],
+      "ctors": [
+        5,
+        6
+      ],
+      "comparands": [
+        4,
+        5
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_fo_create_fileobject_equals.xml",
+      "sha256": "346220aeeb23f013ff7bb911c3a6c43870309dd817d7d3c039acfc3877c27ea3",
+      "event_types": [
+        2000
+      ],
+      "ctors": [
+        6
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_fo_create_filestream.xml",
+      "sha256": "1ec1be56b9342fd073b59a7f82e42be1d987ccfec1171af7947902c6a4ba867a",
+      "event_types": [
+        2000
+      ],
+      "ctors": [
+        7
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_ktm_commit_ktm.xml",
+      "sha256": "9ae43357292e77ed73efd46e186c92502ad74254c9164988794c707ab3ddf7f4",
+      "event_types": [
+        3010
+      ],
+      "ctors": [
+        16
+      ],
+      "comparands": [
+        3
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_mailslot_create_mailslot.xml",
+      "sha256": "ddb2ba8258ae71ae07fab42fb369c8318025a0a88e08390f68c8b89f0b878cf2",
+      "event_types": [
+        6000
+      ],
+      "ctors": [
+        15
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_multi_process_or_registry_key_not_process.xml",
+      "sha256": "7aaacc1b17e926271485420881bf3b2a3b042608ec09f41004f606f94794ec25",
+      "event_types": [
+        1000,
+        7000
+      ],
+      "ctors": [
+        8,
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_ob_create_desktop.xml",
+      "sha256": "c0229d1c5452c70930971f5994ff09e45a960de8e48eb922282e489dc92ccfd2",
+      "event_types": [
+        8000
+      ],
+      "ctors": [
+        2
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_pipe_create_pipe.xml",
+      "sha256": "bdd949363cda0871d586a46ebd6351f98a91d9442e8216c592ca309e4ddbb054",
+      "event_types": [
+        5000
+      ],
+      "ctors": [
+        14
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_and3_process.xml",
+      "sha256": "f5327d70c4cf2cb6253e88e10adc367e6e2a6460b075d97bfc9ca3389f25a942",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        2,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_and_process.xml",
+      "sha256": "dde285cefff604de77a1b8c25cb201658f16f06799c69a5f1537178b74290c7b",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        2,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_client_bool.xml",
+      "sha256": "df0bd431f1f3ad3cb30259c2ebbfda515c7cacbd1647ae03ed54ebf9a1a98c64",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        1,
+        10
+      ],
+      "comparands": [
+        2,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_command_line.xml",
+      "sha256": "28ecf206d2c8915e07e10a577d9a97e6cfebe69dafdf138b61e0da3934ec7027",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_event.xml",
+      "sha256": "d0a11cb177ce945580bbe18bbfada6187aaee5f6b4007efde6230dadb40d7418",
+      "event_types": [
+        2000
+      ],
+      "ctors": [
+        4,
+        6
+      ],
+      "comparands": [
+        3,
+        4
+      ],
+      "actions": [
+        2,
+        3
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_event_bool.xml",
+      "sha256": "82f90ed7a5f5a4ae3c5673ad220a097987ffcfb166f87ded87d43c0f963a9e3b",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        4,
+        10
+      ],
+      "comparands": [
+        2,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_event_time.xml",
+      "sha256": "cb8e88f36313d8b6f89b0f8b84189c3b9b969ed4583b4f6d6efd297dc6d3499a",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        4,
+        10
+      ],
+      "comparands": [
+        3,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_not_process.xml",
+      "sha256": "f9ea8dc4b67661a9c8c600f2903b59dee8bc2c9897e93df7e28c0cff47db3db7",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_process_collection.xml",
+      "sha256": "7ea413e061811e95218b5daea35375f28a8d20f5046cba702252c5eee356deac",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_process_collection_binary.xml",
+      "sha256": "481d4d64f3be4317ce98fb3042cf736ba0fe005ca12683b1e2c7e9f473932295",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        1,
+        4
+      ],
+      "actions": [
+        1,
+        8
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_process_collection_integer.xml",
+      "sha256": "dec509c3b775b4511152ead33cf0e3f56a58cd68f3cca218912798f984d2af75",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10,
+        12
+      ],
+      "comparands": [
+        3,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_process_collection_named.xml",
+      "sha256": "1152cea5908db545d0def7de9da51cb61945ed66cf765d3f52316a00c559d3c7",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_process_implicit_and.xml",
+      "sha256": "378ebec717ebff384154e8ab1a7e6b0507319c4affa215da33fa69cafc9e73c4",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        1,
+        10
+      ],
+      "comparands": [
+        2,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_process_ntpath.xml",
+      "sha256": "9fc1ff1fe5fbffab2585d2730612d2ac131896553cda899d6eb01147ea61627f",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_process_ntpath_labeled.xml",
+      "sha256": "0036b43203da8e44adf91876ccf82698a5c04c509c10cf49d83e8bfcd2fdbab9",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_process_ntpath_ne.xml",
+      "sha256": "af25ae632182ce874805af3a583128e3e0a7619071ab4584a498a7cdc549e23c",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_process_ntpath_neg.xml",
+      "sha256": "9007bb61b65a7d9f19c2d4085e4dbb8400b1a47d8718007e381deac7ac688a31",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_process_pattern.xml",
+      "sha256": "7d742f42f69886e28fcca4e8d0303c1a841500dcc560be3f54db8a9c81e22d06",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_token.xml",
+      "sha256": "ed5f290d6b160bf98b44433e95ce7549b4c5ed264162d9757c9974c4a0bb42cf",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10,
+        12
+      ],
+      "comparands": [
+        3,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_xor_process.xml",
+      "sha256": "028b329ff1bf814ceca8433bfbc00c87e622140ece278f7a5a73ed2314fb2535",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_reg_create_or3_registry_key.xml",
+      "sha256": "6b0015d278b56237739deb5aa9703f732356b3ae0862c1b8774d607c8c6c9cfb",
+      "event_types": [
+        7000
+      ],
+      "ctors": [
+        8
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_reg_create_or_registry_key.xml",
+      "sha256": "9a249bb7a8d36ab65e1dfd1155707437d0171ebb49991e83e05053a3df6dfeee",
+      "event_types": [
+        7000
+      ],
+      "ctors": [
+        8
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_reg_create_registry_key_ntpath.xml",
+      "sha256": "0c048b10d8dbd0663668670ace27792fbd518ee3261b327139cd4879b62e85e7",
+      "event_types": [
+        7000
+      ],
+      "ctors": [
+        8
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_reg_delete_registry_key_object.xml",
+      "sha256": "bd9d734011785a3f2555b66f23c953e9ceda87db53c70d954aab11c598e6c2d9",
+      "event_types": [
+        7002
+      ],
+      "ctors": [
+        8,
+        9
+      ],
+      "comparands": [
+        2,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_thread_create_thread.xml",
+      "sha256": "a3b3d316e04292dea1fe41a5ac5dbdcd7b5615e6900ea0f41484e5be474f82a7",
+      "event_types": [
+        1
+      ],
+      "ctors": [
+        10,
+        11
+      ],
+      "comparands": [
+        2,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_vol_fsctl_disk.xml",
+      "sha256": "b503e011f6c0b56695579db01e6adf968fe9984d1819b53dc03a24c94a31c577",
+      "event_types": [
+        4002
+      ],
+      "ctors": [
+        3,
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_vol_fsctl_volume.xml",
+      "sha256": "6b9ceee033ad5d229c1580a0240fb62e557b02c50c621955e427cc9885615ffc",
+      "event_types": [
+        4002
+      ],
+      "ctors": [
+        10,
+        13
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "fixture_collection_open_missing_guid.xml",
+      "sha256": "e751b571842ead434855335e52dfb85f9bec2154a94f8c66b6cfa59661f9041f",
+      "event_types": [
+        1000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "negative",
+      "negative_control": true
+    },
+    {
+      "file": "fixture_combinator_invalid_eventtype.xml",
+      "sha256": "67522bc3aa70b59d9779d8622964a041e147368c1be54db842744d7fb6eb3361",
+      "event_types": [
+        1,
+        12,
+        30
+      ],
+      "ctors": [
+        5,
+        9,
+        10
+      ],
+      "comparands": [
+        2,
+        3,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "negative",
+      "negative_control": true
+    },
+    {
+      "file": "fixture_process_create_process_bad_eventtype.xml",
+      "sha256": "6f53e49f38de1b3ffd5629174faa03f467a89315cc070279efa343c0cf4dd119",
+      "event_types": [],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        3
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "negative",
+      "negative_control": true
+    },
+    {
+      "file": "modify_fs_query_open_veto_binding.xml",
+      "sha256": "03d1caaadb40afd7a49e042a4fe068a92625c794e572b8f9db4503462c6a75fc",
+      "event_types": [
+        3007
+      ],
+      "ctors": [
+        6
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "modify_ob_create_handle_strip_access.xml",
+      "sha256": "8d2c8219788d7a67acec669873de76763b7a3c25a9e3b71cd1a395af2073f3cc",
+      "event_types": [
+        8000
+      ],
+      "ctors": [
+        2
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "modify_ob_duplicate_handle_strip_access.xml",
+      "sha256": "bbb0951a3ab06a56172e8eaf24a90fbb9626e5bb43bc1c717f1848e9384475a4",
+      "event_types": [
+        8001
+      ],
+      "ctors": [
+        2
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "monitor_boot_load_driver.xml",
+      "sha256": "a265939a7057671c6a8e7b42a41cea66121e19ab5aaa35173a8f88590e19bfa1",
+      "event_types": [
+        9000
+      ],
+      "ctors": [
+        0
+      ],
+      "comparands": [
+        14
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_context_ops_1_to_5.xml",
+      "sha256": "768eed35826551ce6fe1fc0ee6a066afb9cce7c510b2ff1b8a7b4261d19313ff",
+      "event_types": [
+        2000
+      ],
+      "ctors": [
+        1,
+        6
+      ],
+      "comparands": [
+        1,
+        4
+      ],
+      "actions": [
+        1,
+        3
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_create_trio.xml",
+      "sha256": "6654e50178a1fd79b0e3ddb525175eef81fe19f67ba090d0b81ba3d25e8aef25",
+      "event_types": [
+        1000,
+        2000,
+        7000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_create_trio_action0.xml",
+      "sha256": "156bf0f132c9f4aceed2ff9d14a2358c42275ec40dcfa943cc36b8f4ca9e53a5",
+      "event_types": [
+        1000,
+        2000,
+        7000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_create_trio_named.xml",
+      "sha256": "9474d8fdbaabb201a245fb4daecf9e2c16e2aee4c4dc93d6b951e088ace65e73",
+      "event_types": [],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_file_create_notify.xml",
+      "sha256": "b6e636cf09c83c816d4ade26b0b89e076e0d2bbe458107440338d8eeeebf7dfb",
+      "event_types": [
+        2000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fo_cleanup.xml",
+      "sha256": "37c13869be22ad2e40cfa478fe2767a1632661b4db14803489e7d0b0315e33b5",
+      "event_types": [
+        2004
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fo_create.xml",
+      "sha256": "e0c4716b238d335ac7ac520f83e7c004c9b25a1b319c3e80deff050b54f5fd85",
+      "event_types": [
+        2000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fo_create_query_file.xml",
+      "sha256": "3ebdbcebb708de41d8bc4e92f9d0b0506d8df1f76b61bdaf5c9f5304c97d5c80",
+      "event_types": [
+        2001
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fo_create_query_fileobject.xml",
+      "sha256": "a75cc19f0e58a46332c86e40cf54bb116ccad80936dd188d8a76391d31032dd8",
+      "event_types": [
+        2000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fo_create_query_filestream.xml",
+      "sha256": "0959fc6676d9567d415b7c1f8d1d92bd7bff01a72b82206dc94db009dec9ba64",
+      "event_types": [
+        2001
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fo_create_query_stream.xml",
+      "sha256": "b084c4829eb9ad6f06131d0673ac65db107b59f55d8a9baa0b9554ccc07b4601",
+      "event_types": [
+        2001
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fo_open.xml",
+      "sha256": "b18e81dd568213c46dd809c6b077ff9316e089d1311dd58139e3fd4654ab5cc7",
+      "event_types": [
+        2001
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fo_read.xml",
+      "sha256": "b5a8fc64cddc8204956bc4310e8337dcf70d625686fc81b256505a6548546a70",
+      "event_types": [
+        2002
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fo_write.xml",
+      "sha256": "b92995f464b2bf7491f20b8bf012100ee808d097cd8b5346e21a93a72d9f15a1",
+      "event_types": [
+        2003
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fs_dir.xml",
+      "sha256": "a32899b599f52bf9cfeac26ae7690345023ffa4975e7331da12b52c1efe39922",
+      "event_types": [
+        3004
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fs_fsctl.xml",
+      "sha256": "0b0620d1446182a26abf1cbb836a96010e7adceabceb628204ecf30c65392036",
+      "event_types": [
+        3005
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fs_ktm.xml",
+      "sha256": "54e5b6a9723a430770b3166e75d83af947772c5088df1b42d9ca090f7494a59c",
+      "event_types": [
+        3000,
+        3001,
+        3002,
+        3003,
+        3004,
+        3005,
+        3006,
+        3007,
+        3008,
+        3009,
+        3010,
+        3011
+      ],
+      "ctors": [
+        6
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fs_lock.xml",
+      "sha256": "f75d29396cf50a8485bf469a4dc7c28797a7a3c44358b5802eb0e85a2ffc6b91",
+      "event_types": [
+        3008
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fs_queryinfo.xml",
+      "sha256": "b9ee14536378e1068e4670c9328b5d2d72736676f26d55954a81a9733bd89b6c",
+      "event_types": [
+        3001
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fs_queryopen.xml",
+      "sha256": "d9a2a614197d63cdd1916cc7201defe22f118f1830af7023bffc4e548eee4b80",
+      "event_types": [
+        3007
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fs_section.xml",
+      "sha256": "2e4b680ba8bd8da379611519336ea921453408529c9851e843a68a0481e2e9ad",
+      "event_types": [
+        3000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fs_security.xml",
+      "sha256": "b204b86ce75c2366f6b763891dc582ffc43051ede2c62638a489adeb88faac98",
+      "event_types": [
+        3003
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fs_setea.xml",
+      "sha256": "723ab869cf0ff6a41effc0535b0bc53269c41e8a181ef7668dba37a57e64cf19",
+      "event_types": [
+        3006
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fs_setinfo.xml",
+      "sha256": "e4aec2ce25095b2d9cbc32191d82e4907b506834f6ba055e31afa625fac952ce",
+      "event_types": [
+        3002
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_fs_unlock.xml",
+      "sha256": "bde63bb6127aba25943cad08bb8f0fbe8824278d9b49ee547c4855166d89a6a3",
+      "event_types": [
+        3009
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_ktm_commit.xml",
+      "sha256": "600cd3dd2f2be4f8c4f26eb3a57cc4e41c889afba9617333d8dccacc47187d3f",
+      "event_types": [
+        3010
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_ktm_commit_query_ktm.xml",
+      "sha256": "495051ff79a4409dba701302d4f859b28c4814d5eb6935545f0d1c3157d7f832",
+      "event_types": [
+        3010
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_ktm_rollback.xml",
+      "sha256": "cb7a861a26018f9594215e5236218d56587fbd307dffedb6e6376fbb80ca28d2",
+      "event_types": [
+        3011
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_leftover_families.xml",
+      "sha256": "19b0172f6b3bdd41f90a2ca0e4dd8bf8fd9ff615e329c2d4dcaa70fd5fc4fdea",
+      "event_types": [
+        2001,
+        3006,
+        5000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_mailslot_create_query_mailslot.xml",
+      "sha256": "0727c8f3d827107f160e69ee7bf113fc8d4c90dd85064f33ea7a19b28024b8bf",
+      "event_types": [
+        6000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_ob_create_query_desktop.xml",
+      "sha256": "251e56868901b590c78ceb7e60a736c8be448fade4b646adff4fd29cfabb9ea9",
+      "event_types": [
+        8000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_ob_dup.xml",
+      "sha256": "86cd9c709dacafb00fd2a19bb1de64de5d2618627f0efa1cdaa2422e0733bb89",
+      "event_types": [
+        8001
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_pipe_create_query_pipe.xml",
+      "sha256": "1458159b9314c0309f763896750ab1d5019c05cd09f3c3598ef42442f02c3850",
+      "event_types": [
+        5000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_pipe_mailslot.xml",
+      "sha256": "0922b5e5df3a888203405f5d39c8f9713f5bfc6cc73dcb3f1982482f2fc02c9f",
+      "event_types": [
+        5000,
+        6000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_process_create.xml",
+      "sha256": "0de8ad8c39d96eb1f3cbe706b8686d3d4a9ed8421cce8686d4e2af063be801ab",
+      "event_types": [
+        1000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_process_create_query_client.xml",
+      "sha256": "d03a8b2b4bd534eff03f4d2ccb809f39d017f16a03791ed131186177d8d107ac",
+      "event_types": [
+        1000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_process_create_query_event.xml",
+      "sha256": "4c8f136efa0acaf2fd2d28c5380956d3df4115049be26e245068bcb33ad65e5c",
+      "event_types": [
+        1000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_process_create_query_process.xml",
+      "sha256": "f8873e90b0c7f4019d58e6a15b97b7ce36daa60fccb80118e9d67f7bc7ffdc3d",
+      "event_types": [
+        1000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_process_create_query_process_token.xml",
+      "sha256": "4e79ebfbc2ae2678231e7dbe920c42fe779164d5d84f0216fcc5902cfe991d1b",
+      "event_types": [
+        1000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_process_create_query_token.xml",
+      "sha256": "d47afbb6b5bbd80e5f27d951e81e9239c2aa4c1890215978da13e9fd758f7602",
+      "event_types": [
+        1000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_process_create_type0.xml",
+      "sha256": "b3885ebf9b10d25de7897019aaaa4784dfe3d2788d74041554b903a9b734a9c2",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        0
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_process_fo_reg_mixed.xml",
+      "sha256": "f5436ea994f912f6baeb2b42c58c86e6a0e50c9f2d0c3cb8c75a12ecdb45b3d5",
+      "event_types": [
+        1001,
+        1002,
+        2001,
+        2003,
+        2004,
+        7001,
+        7003,
+        7010
+      ],
+      "ctors": [
+        6,
+        8,
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_process_loadimage.xml",
+      "sha256": "03bca5973c13a32bd2ce04b6f71f29eb40b947c85ff065571e50edb8e0933f28",
+      "event_types": [
+        1002
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_process_terminate.xml",
+      "sha256": "7daa056fa55d126198ed806de04293feac5106abcbdd53a820e2b54260ff81e8",
+      "event_types": [
+        1001
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_reg_create.xml",
+      "sha256": "958b87b7d23ac1060b324e6d7867aa6d11a578a43c6237463548735688b766e5",
+      "event_types": [
+        7000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_reg_create_query_registry.xml",
+      "sha256": "c3685c52cb4c2b0d152199a2d2f3f185cda2b64a933787e1248582e7cac9b410",
+      "event_types": [
+        7000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_reg_delete.xml",
+      "sha256": "5a17f8476a57af8aa1e9fbd0a2ad03e58cec208bccffc758f4fdbe370401896a",
+      "event_types": [
+        7002
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_reg_delete_query_registry_key_object.xml",
+      "sha256": "1f8c337803c7b67e9aebb3e81ff6fcacf386bdf8691f6aa94ec98efa0b3e2011",
+      "event_types": [
+        7002
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_reg_deletevalue.xml",
+      "sha256": "4815b41f70155a1aada9c70279a941d210ebc03a67191b4b57be12cb79b7e7a0",
+      "event_types": [
+        7004
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_reg_enumkey.xml",
+      "sha256": "babecc2be655d7393c45081449c7f91bbc28abda81d45e004d390563b6df5622",
+      "event_types": [
+        7013
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_reg_enumvalue.xml",
+      "sha256": "8b2926d6c432472ed011a02ea9e44ee786188b987a81f16f5e53cf6900d2acc2",
+      "event_types": [
+        7014
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_reg_load.xml",
+      "sha256": "7bd3c734515cfeca3687779659ffa9b70ad60e897958734eadee58b730b75618",
+      "event_types": [
+        7012
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_reg_open.xml",
+      "sha256": "cee8a627740748a81da42718c54cd0609111774a557854f0edfc049f2d22bb64",
+      "event_types": [
+        7001
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_reg_querykey.xml",
+      "sha256": "9dbb7e414b4fcd1bd97b10408c19a678298fd1d43128de4c97a7623302a1bb94",
+      "event_types": [
+        7009
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_reg_queryvalue.xml",
+      "sha256": "5746fe4cdf4dacc4588c042db0e92d2fe154d5aa1da21c95443dc570c2687e3d",
+      "event_types": [
+        7010
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_reg_remainder.xml",
+      "sha256": "42166e5a15b0e310fcc7d421eb4983064b36db4f3ea954a18fe76b99928a71fe",
+      "event_types": [
+        7002,
+        7004,
+        7005,
+        7006,
+        7007,
+        7008,
+        7009,
+        7010,
+        7011,
+        7012,
+        7013,
+        7014
+      ],
+      "ctors": [
+        8
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_reg_rename.xml",
+      "sha256": "7a33fdc834875c2b613fd6407a872ab1d5ef49f2e653f8feef25dab3db7d6d2a",
+      "event_types": [
+        7005
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_reg_replace.xml",
+      "sha256": "79796b5aed40294c95cfc5568c5160921da02d883e6ca6b190e0fda64668b1d8",
+      "event_types": [
+        7006
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_reg_restore.xml",
+      "sha256": "fe61d08f0012490d230c8113a8e63d1de3f49db72f2bdaa0e73d37c6c9044249",
+      "event_types": [
+        7007
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_reg_save.xml",
+      "sha256": "04f6f45044dd783f2f7563e690d5ea13692957607b43d7def2377378d2631e08",
+      "event_types": [
+        7011
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_reg_setsec.xml",
+      "sha256": "00d740943a61f82edbf309b84944ea850c5554e1714def2d17c886030663cfa9",
+      "event_types": [
+        7008
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_reg_setvalue.xml",
+      "sha256": "cf6dce3260827b7d2cd0af6a62fa78754092c82aa755dd1523c0fa2578c001f4",
+      "event_types": [
+        7003
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_thread_handle.xml",
+      "sha256": "b73764a892acfaa93a9b3115124072493cd347e7f404674e6a76f57ec40cb572",
+      "event_types": [
+        1,
+        2,
+        3,
+        8000,
+        8001
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_thread_start.xml",
+      "sha256": "f0d9c3a7a73e0e3f38cfc8a56e4d94ef3078272b67feaa8bff67e0771f88c0a4",
+      "event_types": [
+        2
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_thread_start_query_thread.xml",
+      "sha256": "6644657e5b4f3129fae747f5532bbbf6366b1c71f64dff9a494a37cbe5ca7240",
+      "event_types": [
+        2
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_thread_terminate.xml",
+      "sha256": "323ce57e4943dea415ce9ed50c7f8336a85b6d8d268cb55236f9fd14a2a4bc94",
+      "event_types": [
+        3
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_vol_dismount.xml",
+      "sha256": "687ae5e9330563ae6a89f1a4778f8cc44831f16860b376e02c38c17eb3dd5fce",
+      "event_types": [
+        4001
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_vol_fsctl_query_disk.xml",
+      "sha256": "fa8e8e83c069e42926128609ae275b7db12989a7348c7e27b16c8aa6413a6ddc",
+      "event_types": [
+        4002
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_vol_fsctl_query_volume.xml",
+      "sha256": "edacc785bbef0b86673169bf1bae174fa5ab3a3e8918a4529669deb15cea879f",
+      "event_types": [
+        4002
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_vol_mount.xml",
+      "sha256": "d6875272afc52f316ff8738cf27de7145bb92b1aaec92be0ea7263fbb2724b9d",
+      "event_types": [
+        4000
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_volume_set.xml",
+      "sha256": "b2dbbcf8cde6e562a1be7503266392290f268ccd722c4c641435abf82f50c3ef",
+      "event_types": [
+        4000,
+        4001,
+        4002
+      ],
+      "ctors": [],
+      "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "persist_boot_session_notify.xml",
+      "sha256": "043bdd705e66ed86dd78de7bd7f5ad4b28724bf9ad8f9d5279be4d843e8cc720",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        3
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "persist_process_create_empty_deny.xml",
+      "sha256": "0ea204b4563c98180676296313a29984dcb63920d6e2dc40db450cd25e34a07e",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        5
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "recipe_mprtp_pipe_create_empty_fo_open_fileobject_pipe.xml",
+      "sha256": "587f7dc67d2cf28da3bde516b9ddff96e950abe40ee996b97d3a54382ee369e9",
+      "event_types": [
+        2001,
+        5000
+      ],
+      "ctors": [
+        6,
+        14
+      ],
+      "comparands": [
+        3,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    }
+  ]
 }

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-filt-and3" altitude="412120"/>
+  <rules>
+    <rule name="proc-and3" event="ProcessCreate" eventType="1000"
+          lifetime="transient" action="1">
+      <and>
+        <filter type="10" comparand="1" property="20"
+                value="$nt:C:\Windows\System32\cmd.exe"/>
+        <filter type="10" comparand="1" property="11" value="0"/>
+        <filter type="10" comparand="3" property="1"
+                op="contains" value="esptool-and3-pos"/>
+      </and>
+    </rule>
+  </rules>
+</esptool>

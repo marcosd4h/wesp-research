@@ -1,5 +1,5 @@
-// CreateProcessW of this image. LaunchWorker is the parent hop; Dispatch
-// only decides whether to call it.
+// CreateProcessW of this image, deduplicated PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+// and pre-`--` Win32 worker flag splicing.
 
 #include "process/SameImage.h"
 
@@ -24,107 +24,29 @@ namespace esptool::process {
 namespace {
 
 constexpr wchar_t kWorkerFlag[] = L"--worker";
+constexpr wchar_t kWorkerStageFlag[] = L"--worker-stage";
+constexpr wchar_t kWorkerStageEqPrefix[] = L"--worker-stage=";
+constexpr wchar_t kNoElevateFlag[] = L"--no-elevate";
+constexpr wchar_t kForceHopFlag[] = L"--force-hop";
+constexpr wchar_t kDoubleDash[] = L"--";
 constexpr DWORD kTerminateDrainMs = 5000;
 
-[[nodiscard]] bool IsExactWorkerFlag(std::wstring_view token) noexcept {
-  return token == kWorkerFlag;
-}
-
-// Microsoft argv quoting: wrap when empty or when space/tab/newline/quote
-// appears; double backslashes that precede a quote or the closing quote.
-[[nodiscard]] std::wstring QuoteArgument(std::wstring_view argument) {
-  const bool needs_quotes =
-      argument.empty() ||
-      argument.find_first_of(L" \t\n\v\"") != std::wstring_view::npos;
-  if (!needs_quotes) {
-    return std::wstring(argument);
-  }
-
-  std::wstring quoted;
-  quoted.push_back(L'"');
-  std::size_t backslashes = 0;
-  for (const wchar_t ch : argument) {
-    if (ch == L'\\') {
-      ++backslashes;
-      continue;
-    }
-    if (ch == L'"') {
-      quoted.append(backslashes * 2 + 1, L'\\');
-      quoted.push_back(L'"');
-      backslashes = 0;
-      continue;
-    }
-    quoted.append(backslashes, L'\\');
-    quoted.push_back(ch);
-    backslashes = 0;
-  }
-  quoted.append(backslashes * 2, L'\\');
-  quoted.push_back(L'"');
-  return quoted;
-}
-
-}  // namespace
-
-std::wstring CurrentImagePath() {
-  std::wstring buffer(MAX_PATH, L'\0');
-  for (;;) {
-    const DWORD length = GetModuleFileNameW(nullptr, buffer.data(),
-                                            static_cast<DWORD>(buffer.size()));
-    if (length == 0) {
-      return {};
-    }
-    if (static_cast<std::size_t>(length) < buffer.size()) {
-      buffer.resize(length);
-      return buffer;
-    }
-    buffer.resize(buffer.size() * 2);
-  }
-}
-
-namespace {
-
-[[nodiscard]] std::wstring BuildCommandLine(
-    const std::wstring& image, std::span<const std::wstring> arguments) {
-  std::wstring command_line = QuoteArgument(image);
-  for (const std::wstring& argument : arguments) {
-    command_line.push_back(L' ');
-    command_line.append(QuoteArgument(argument));
-  }
-  return command_line;
-}
-
-[[nodiscard]] std::vector<std::wstring> WorkerArguments(
-    std::span<const std::wstring> tokens) {
-  std::vector<std::wstring> arguments;
-  arguments.reserve(tokens.size() + 1);
-  arguments.emplace_back(kWorkerFlag);
-  for (const std::wstring& token : tokens) {
-    if (!IsExactWorkerFlag(token)) {
-      arguments.push_back(token);
-    }
-  }
-  return arguments;
+[[nodiscard]] constexpr bool IsCmdSpace(wchar_t ch) noexcept {
+  return ch == L' ' || ch == L'\t';
 }
 
 [[nodiscard]] bool UsableStdHandle(HANDLE handle) noexcept {
   return handle != nullptr && handle != INVALID_HANDLE_VALUE;
 }
 
-[[nodiscard]] bool MarkInheritable(HANDLE handle, std::string& error) {
-  DWORD flags = 0;
-  if (!GetHandleInformation(handle, &flags)) {
-    error = text::Win32Message("GetHandleInformation failed", GetLastError());
-    return false;
+[[nodiscard]] std::wstring BuildCommandLine(
+    const std::wstring& image, std::span<const std::wstring> arguments) {
+  std::wstring command_line = QuoteCommandArgument(image);
+  for (const std::wstring& argument : arguments) {
+    command_line.push_back(L' ');
+    command_line.append(QuoteCommandArgument(argument));
   }
-  if ((flags & HANDLE_FLAG_INHERIT) != 0) {
-    return true;
-  }
-  if (!SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)) {
-    error = text::Win32Message(
-        "SetHandleInformation(HANDLE_FLAG_INHERIT) failed", GetLastError());
-    return false;
-  }
-  return true;
+  return command_line;
 }
 
 [[nodiscard]] UniqueLaunchAttributeList MakeHandleList(
@@ -156,7 +78,309 @@ namespace {
   return owned;
 }
 
+void SpliceFlagsIntoPreDashList(std::vector<std::wstring>& pre_dash,
+                                std::wstring_view worker_stage,
+                                std::span<const std::wstring> extra_flags) {
+  const std::wstring effective_stage =
+      worker_stage.empty() ? std::wstring(L"worker")
+                           : std::wstring(worker_stage);
+  pre_dash.emplace_back(kWorkerStageFlag);
+  pre_dash.push_back(effective_stage);
+  pre_dash.emplace_back(kNoElevateFlag);
+
+  for (const std::wstring& flag : extra_flags) {
+    if (flag.empty()) {
+      continue;
+    }
+    if (std::find(pre_dash.begin(), pre_dash.end(), flag) == pre_dash.end()) {
+      pre_dash.push_back(flag);
+    }
+  }
+}
+
 }  // namespace
+
+std::wstring QuoteCommandArgument(std::wstring_view argument) {
+  const bool needs_quotes =
+      argument.empty() ||
+      argument.find_first_of(L" \t\n\v\"") != std::wstring_view::npos;
+  if (!needs_quotes) {
+    return std::wstring(argument);
+  }
+
+  std::wstring quoted;
+  quoted.push_back(L'"');
+  std::size_t backslashes = 0;
+  for (const wchar_t ch : argument) {
+    if (ch == L'\\') {
+      ++backslashes;
+      continue;
+    }
+    if (ch == L'"') {
+      quoted.append(backslashes * 2 + 1, L'\\');
+      quoted.push_back(L'"');
+      backslashes = 0;
+      continue;
+    }
+    quoted.append(backslashes, L'\\');
+    quoted.push_back(ch);
+    backslashes = 0;
+  }
+  quoted.append(backslashes * 2, L'\\');
+  quoted.push_back(L'"');
+  return quoted;
+}
+
+std::vector<ParsedCommandToken> TokenizeWin32CommandLine(
+    std::wstring_view command_line) {
+  std::vector<ParsedCommandToken> tokens;
+  std::size_t pos = 0;
+  const std::size_t len = command_line.size();
+
+  while (pos < len && IsCmdSpace(command_line[pos])) {
+    ++pos;
+  }
+  if (pos >= len) {
+    return tokens;
+  }
+
+  // Parse argv[0] per CommandLineToArgvW rules.
+  {
+    ParsedCommandToken exe_token;
+    if (command_line[pos] == L'"') {
+      exe_token.was_quoted = true;
+      ++pos;
+      while (pos < len && command_line[pos] != L'"') {
+        exe_token.value.push_back(command_line[pos++]);
+      }
+      if (pos < len && command_line[pos] == L'"') {
+        ++pos;
+      }
+    } else {
+      while (pos < len && !IsCmdSpace(command_line[pos])) {
+        exe_token.value.push_back(command_line[pos++]);
+      }
+    }
+    tokens.push_back(std::move(exe_token));
+  }
+
+  // Parse argv[1..] with standard 2n / 2n+1 backslash-before-quote rules.
+  for (;;) {
+    while (pos < len && IsCmdSpace(command_line[pos])) {
+      ++pos;
+    }
+    if (pos >= len) {
+      break;
+    }
+
+    ParsedCommandToken current;
+    bool in_quotes = false;
+    std::size_t backslashes = 0;
+
+    while (pos < len) {
+      const wchar_t ch = command_line[pos];
+      if (ch == L'\\') {
+        ++backslashes;
+        ++pos;
+        continue;
+      }
+      if (ch == L'"') {
+        current.value.append(backslashes / 2, L'\\');
+        if ((backslashes % 2) == 0) {
+          current.was_quoted = true;
+          if (in_quotes && (pos + 1 < len) && command_line[pos + 1] == L'"') {
+            current.value.push_back(L'"');
+            pos += 2;
+          } else {
+            in_quotes = !in_quotes;
+            ++pos;
+          }
+        } else {
+          current.value.push_back(L'"');
+          ++pos;
+        }
+        backslashes = 0;
+        continue;
+      }
+
+      current.value.append(backslashes, L'\\');
+      backslashes = 0;
+      if (!in_quotes && IsCmdSpace(ch)) {
+        break;
+      }
+      current.value.push_back(ch);
+      ++pos;
+    }
+
+    current.value.append(backslashes, L'\\');
+    tokens.push_back(std::move(current));
+  }
+
+  return tokens;
+}
+
+std::wstring SpliceWorkerCommandLine(
+    std::wstring_view command_line, std::wstring_view worker_stage,
+    std::span<const std::wstring> extra_flags) {
+  const std::vector<ParsedCommandToken> parsed =
+      TokenizeWin32CommandLine(command_line);
+  if (parsed.empty()) {
+    return {};
+  }
+
+  std::vector<std::wstring> pre_dash;
+  std::vector<ParsedCommandToken> post_dash;
+  bool seen_double_dash = false;
+
+  for (std::size_t i = 1; i < parsed.size(); ++i) {
+    const ParsedCommandToken& tok = parsed[i];
+    if (seen_double_dash) {
+      post_dash.push_back(tok);
+      continue;
+    }
+    if (!tok.was_quoted && tok.value == kDoubleDash) {
+      seen_double_dash = true;
+      continue;
+    }
+    if (tok.value == kWorkerFlag || tok.value == kNoElevateFlag ||
+        tok.value == kForceHopFlag ||
+        std::wstring_view(tok.value).starts_with(kWorkerStageEqPrefix)) {
+      continue;
+    }
+    if (tok.value == kWorkerStageFlag) {
+      if (i + 1 < parsed.size() &&
+          !(!parsed[i + 1].was_quoted && parsed[i + 1].value == kDoubleDash)) {
+        ++i;
+      }
+      continue;
+    }
+    pre_dash.push_back(tok.value);
+  }
+
+  SpliceFlagsIntoPreDashList(pre_dash, worker_stage, extra_flags);
+
+  std::wstring rebuilt = QuoteCommandArgument(parsed[0].value);
+  for (const std::wstring& arg : pre_dash) {
+    rebuilt.push_back(L' ');
+    rebuilt.append(QuoteCommandArgument(arg));
+  }
+  if (seen_double_dash) {
+    rebuilt.append(L" --");
+    for (const ParsedCommandToken& arg : post_dash) {
+      rebuilt.push_back(L' ');
+      if (arg.was_quoted && arg.value == kDoubleDash) {
+        rebuilt.append(L"\"--\"");
+      } else {
+        rebuilt.append(QuoteCommandArgument(arg.value));
+      }
+    }
+  }
+  return rebuilt;
+}
+
+std::vector<std::wstring> BuildWorkerArguments(
+    const cli::Options& options, std::wstring_view worker_stage) {
+  std::vector<std::wstring> pre_dash;
+  std::vector<std::wstring> post_dash;
+  bool seen_double_dash = false;
+
+  for (std::size_t i = 0; i < options.tokens.size(); ++i) {
+    const std::wstring& tok = options.tokens[i];
+    if (seen_double_dash) {
+      post_dash.push_back(tok);
+      continue;
+    }
+    if (tok == kDoubleDash) {
+      seen_double_dash = true;
+      continue;
+    }
+    if (tok == kWorkerFlag || tok == kNoElevateFlag || tok == kForceHopFlag ||
+        std::wstring_view(tok).starts_with(kWorkerStageEqPrefix)) {
+      continue;
+    }
+    if (tok == kWorkerStageFlag) {
+      if (i + 1 < options.tokens.size() && options.tokens[i + 1] != kDoubleDash) {
+        ++i;
+      }
+      continue;
+    }
+    pre_dash.push_back(tok);
+  }
+
+  std::vector<std::wstring> extra;
+  if (options.no_provision) {
+    extra.emplace_back(L"--no-provision");
+  }
+  if (options.clear_attribute) {
+    extra.emplace_back(L"--clear-attribute");
+  }
+  if (options.no_auto_provision) {
+    extra.emplace_back(L"--no-auto-provision");
+  }
+  if (options.force_provision) {
+    extra.emplace_back(L"--force-provision");
+  }
+
+  SpliceFlagsIntoPreDashList(pre_dash, worker_stage, extra);
+
+  if (seen_double_dash) {
+    pre_dash.emplace_back(kDoubleDash);
+    pre_dash.insert(pre_dash.end(), post_dash.begin(), post_dash.end());
+  }
+  return pre_dash;
+}
+
+bool CollectUniqueStdHandles(std::span<const HANDLE> candidates,
+                             bool mark_inheritable,
+                             std::vector<HANDLE>& out_handles,
+                             std::string& error) {
+  error.clear();
+  out_handles.clear();
+  out_handles.reserve(candidates.size());
+
+  for (const HANDLE handle : candidates) {
+    if (!UsableStdHandle(handle)) {
+      continue;
+    }
+    DWORD flags = 0;
+    if (!GetHandleInformation(handle, &flags)) {
+      // Skip non-kernel / invalid pseudo-handles rather than aborting valid
+      // sibling handles; if none remain valid, PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+      // is cleanly omitted.
+      continue;
+    }
+    if (std::find(out_handles.begin(), out_handles.end(), handle) !=
+        out_handles.end()) {
+      continue;
+    }
+    if (mark_inheritable && (flags & HANDLE_FLAG_INHERIT) == 0) {
+      if (!SetHandleInformation(handle, HANDLE_FLAG_INHERIT,
+                                HANDLE_FLAG_INHERIT)) {
+        error = text::Win32Message(
+            "SetHandleInformation(HANDLE_FLAG_INHERIT) failed", GetLastError());
+        return false;
+      }
+    }
+    out_handles.push_back(handle);
+  }
+  return true;
+}
+
+std::wstring CurrentImagePath() {
+  std::wstring buffer(MAX_PATH, L'\0');
+  for (;;) {
+    const DWORD length = GetModuleFileNameW(nullptr, buffer.data(),
+                                            static_cast<DWORD>(buffer.size()));
+    if (length == 0) {
+      return {};
+    }
+    if (static_cast<std::size_t>(length) < buffer.size()) {
+      buffer.resize(length);
+      return buffer;
+    }
+    buffer.resize(buffer.size() * 2);
+  }
+}
 
 LaunchOutcome RunSameImage(std::span<const std::wstring> arguments,
                            const LaunchOptions& options) {
@@ -181,29 +405,30 @@ LaunchOutcome RunSameImage(std::span<const std::wstring> arguments,
   const HANDLE std_error = GetStdHandle(STD_ERROR_HANDLE);
 
   if (options.inherit_stdio) {
-    std::array<HANDLE, 3> inherit{};
-    std::size_t count = 0;
     const std::array<HANDLE, 3> candidates{std_input, std_output, std_error};
-    for (const HANDLE handle : candidates) {
-      if (!UsableStdHandle(handle)) {
-        continue;
-      }
-      if (!MarkInheritable(handle, outcome.error)) {
-        return outcome;
-      }
-      inherit[count++] = handle;
+    std::vector<HANDLE> inherited_handles;
+    if (!CollectUniqueStdHandles(candidates, true, inherited_handles,
+                                 outcome.error)) {
+      return outcome;
     }
-    if (count > 0) {
-      attribute_list = MakeHandleList(std::span<HANDLE>(inherit.data(), count),
-                                      attribute_buffer, outcome.error);
+    if (!inherited_handles.empty()) {
+      attribute_list = MakeHandleList(
+          std::span<HANDLE>(inherited_handles.data(), inherited_handles.size()),
+          attribute_buffer, outcome.error);
       if (!attribute_list) {
         return outcome;
       }
+      const auto valid_or_null = [&](HANDLE h) noexcept -> HANDLE {
+        return std::find(inherited_handles.begin(), inherited_handles.end(),
+                         h) != inherited_handles.end()
+                   ? h
+                   : nullptr;
+      };
       startup_ex.StartupInfo.cb = sizeof(startup_ex);
       startup_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-      startup_ex.StartupInfo.hStdInput = std_input;
-      startup_ex.StartupInfo.hStdOutput = std_output;
-      startup_ex.StartupInfo.hStdError = std_error;
+      startup_ex.StartupInfo.hStdInput = valid_or_null(std_input);
+      startup_ex.StartupInfo.hStdOutput = valid_or_null(std_output);
+      startup_ex.StartupInfo.hStdError = valid_or_null(std_error);
       startup_ex.lpAttributeList = attribute_list.get();
       creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
       inherit_handles = TRUE;
@@ -261,31 +486,15 @@ LaunchOutcome LaunchWorker(const cli::Options& options) {
     outcome.error = "internal error: worker process attempted a parent hop";
     return outcome;
   }
-  std::vector<std::wstring> arguments = WorkerArguments(options.tokens);
-  const auto has_arg = [&](std::wstring_view flag) {
-    return std::ranges::any_of(
-        arguments, [&](const std::wstring& arg) { return arg == flag; });
-  };
-  if (options.no_provision && !has_arg(L"--no-provision")) {
-    arguments.emplace_back(L"--no-provision");
-  }
-  if (options.clear_attribute && !has_arg(L"--clear-attribute")) {
-    arguments.emplace_back(L"--clear-attribute");
-  }
-  if (options.no_auto_provision && !has_arg(L"--no-auto-provision")) {
-    arguments.emplace_back(L"--no-auto-provision");
-  }
-  if (options.force_provision && !has_arg(L"--force-provision")) {
-    arguments.emplace_back(L"--force-provision");
-  }
+  const std::vector<std::wstring> arguments =
+      BuildWorkerArguments(options, L"worker");
   LaunchOptions launch;
   launch.inherit_stdio = true;
   launch.wait_ms = INFINITE;
   outcome = RunSameImage(arguments, launch);
   if (!outcome.created) {
-    // Session 0 SYSTEM parents often have std handles that cannot join a
-    // HANDLE_LIST. Retry with inherit-none; that is not an inherit-all
-    // fallback.
+    // Session 0 SYSTEM parents can have restricted desktop/console state.
+    // Retry with inherit-none; never inherit-all.
     launch.inherit_stdio = false;
     LaunchOutcome retry = RunSameImage(arguments, launch);
     if (retry.created) {

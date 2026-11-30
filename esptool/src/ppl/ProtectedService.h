@@ -1,27 +1,121 @@
 #pragma once
 
+#include <Windows.h>
+
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <string_view>
+
+#include "ipc/PipeChannel.h"
+#include "util/UniqueHandle.h"
+
+namespace esptool::esp {
+class EspApi;
+class EspSession;
+}  // namespace esptool::esp
 
 namespace esptool::ppl {
 
-// Creates a demand-start Win32 service that runs the supplied binary.
-// CreateService only.
+struct ServiceConfig {
+  std::wstring service_name = L"esptool";
+  std::wstring pipe_name = L"esptool";
+  std::wstring dll_path;
+  bool provision = true;
+  bool require_system_tcb = false;
+  DWORD pipe_connect_timeout_ms = 60000;
+  DWORD pipe_io_timeout_ms = 15000;
+  std::function<std::unique_ptr<esp::EspApi>(const std::wstring&)> api_factory;
+};
+
+// Synchronized ProtectedService runtime owning PipeServer, stop_event_, and
+// mutex-guarded EspApi / EspSession state.
+class ProtectedService {
+ public:
+  explicit ProtectedService(ServiceConfig config);
+  ~ProtectedService();
+
+  ProtectedService(const ProtectedService&) = delete;
+  ProtectedService& operator=(const ProtectedService&) = delete;
+  ProtectedService(ProtectedService&&) = delete;
+  ProtectedService& operator=(ProtectedService&&) = delete;
+
+  // Starts the pipe listener and session, blocking until RequestStop() is
+  // signaled or a fatal bind/provisioning error occurs. Returns ERROR_SUCCESS
+  // (0) on clean run+stop, or a non-zero Win32 error code on startup failure.
+  [[nodiscard]] DWORD Run();
+
+  // Signals stop_event_ and stops PipeServer without touching session_ or api_
+  // directly (safe to invoke from ServiceCtrlHandlerEx or another thread).
+  void RequestStop() noexcept;
+
+  // Blocks until PipeServer::Start() has completed (either running or failed).
+  [[nodiscard]] bool WaitUntilReady(DWORD timeout_ms = 5000) const noexcept;
+
+  [[nodiscard]] bool IsRunning() const noexcept { return server_.IsRunning(); }
+  [[nodiscard]] std::wstring PipeSddl() const { return server_.Sddl(); }
+
+  static DWORD WINAPI ServiceCtrlHandlerEx(DWORD control, DWORD event_type,
+                                           LPVOID event_data,
+                                           LPVOID context) noexcept;
+
+ private:
+  ServiceConfig config_;
+  ipc::PipeServer server_;
+  UniqueHandle stop_event_;
+  UniqueHandle ready_event_;
+  std::atomic<bool> stop_requested_{false};
+  std::mutex session_mutex_;
+  bool session_connected_ = false;
+  std::unique_ptr<esp::EspApi> api_;
+  std::unique_ptr<esp::EspSession> session_;
+};
+
+// Builds the quoted lpBinaryPathName command line registered with CreateServiceW:
+// `"<exe>" service run --service "<service>" --pipe "<pipe>" [--dll "<dll>"] --log "<exe>.log" [--no-provision]`
+[[nodiscard]] std::wstring BuildServiceBinaryPathName(
+    std::wstring_view service_name, std::wstring_view pipe_name,
+    std::wstring_view dll_path, std::wstring_view binary_path,
+    bool no_provision);
+
+// Dispatches a single IPC service request against the provided EspApi and
+// EspSession without requiring SCM or pipe state.
+void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
+                          bool connected, const ipc::Request& request,
+                          ipc::Response& response,
+                          HANDLE stop_event = nullptr);
+
+// Creates a demand-start Win32 service that runs the supplied binary with
+// quoted --service, --pipe, and optional --dll arguments.
+[[nodiscard]] bool Install(const std::wstring& service_name,
+                           const std::wstring& pipe_name,
+                           const std::wstring& dll_path,
+                           const std::wstring& binary_path,
+                           const std::wstring& display_name, bool no_provision,
+                           std::string& error);
+
+// Backward-compatible overload defaulting pipe_name to service_name and empty dll_path.
 [[nodiscard]] bool Install(const std::wstring& service_name,
                            const std::wstring& binary_path,
                            const std::wstring& display_name, bool no_provision,
                            std::string& error);
 
-// Stops and deletes a service created by Install.
+// Stops a service, polls QueryServiceStatusEx until SERVICE_STOPPED, and deletes it.
 [[nodiscard]] bool Uninstall(const std::wstring& service_name,
                              std::string& error);
 
-// Connects to the service control manager and runs the service dispatcher.
-// Returns 0 on success, the Win32 error otherwise.
+// Connects to the SCM and runs the service dispatcher.
+[[nodiscard]] int RunService(const std::wstring& service_name,
+                             const std::wstring& pipe_name,
+                             const std::wstring& dll_path, bool provision);
 [[nodiscard]] int RunService(const std::wstring& service_name, bool provision);
 
-// Runs the service serve loop in the current process without the service
-// control manager. Useful for debugging and for exercising the IPC path on a
-// host where the service is not installed.
+// Runs the service serve loop in the current process without SCM.
+// Returns 0 on clean run, or Win32 error code on failure.
+[[nodiscard]] int RunForeground(const std::wstring& pipe_name,
+                                const std::wstring& dll_path, bool provision);
 [[nodiscard]] int RunForeground(const std::wstring& pipe_name, bool provision);
 
 }  // namespace esptool::ppl

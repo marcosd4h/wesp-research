@@ -4,7 +4,7 @@
   <rules>
     <rule name="proc-nt-zzz" event="ProcessCreate" eventType="1000"
           lifetime="transient" action="1">
-      <filter type="10" comparand="1" property="1"
+      <filter type="10" comparand="1" property="20"
               value="$nt:C:\Windows\System32\zzz_no_such.exe"/>
     </rule>
   </rules>

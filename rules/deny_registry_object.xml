@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- ObCreateHandle (8000) and ObDuplicateHandle (8001) cannot be enforced.
-     On 10.0.29641 the capability mask is 0x19 (bit 0x02 clear). The client
-     may accept a descriptor; the driver rejects the batch. action="deny"
-     is refused by esptool before install. -->
+<!-- Intentional negative fixture: ObCreateHandle (8000) and ObDuplicateHandle
+     (8001) have capability mask 0x19 / 0x09 (ESP_EVENT_CAPABILITY_BLOCK 0x02
+     is clear), so Action = 5 (BLOCK / deny) is refused fail-closed before
+     driver submission. Positive 8000/8001 access-mask stripping via
+     ESP_EVENT_MODIFY 1..2 is covered by modify_ob_create_handle_strip_access.xml
+     and modify_ob_duplicate_handle_strip_access.xml. -->
 <esptool>
   <client name="esptool-deny-regob" altitude="820320"/>
   <rules>

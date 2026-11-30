@@ -4,8 +4,10 @@
   <rules>
     <rule name="proc-ne-zzz" event="ProcessCreate" eventType="1000"
           lifetime="transient" action="1">
-      <filter type="10" comparand="2" property="1"
+      <filter type="10" comparand="2" property="20"
               value="$nt:C:\Windows\System32\zzz_no_such.exe"/>
+      <filter type="10" comparand="3" property="1"
+              op="contains" value="esptool-ne-scope"/>
     </rule>
   </rules>
 </esptool>

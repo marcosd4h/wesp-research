@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-cmp-binwb" altitude="412230"/>
+  <rules>
+    <rule name="writebuf-magic-esp" event="FoWrite" eventType="2003"
+          lifetime="transient" action="1">
+      <filter type="0" field="WriteBuffer" comparisonType="6" op="eq"
+              lhsOffset="0" lhsLength="3" value="65-73-70"/>
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_bin_write.txt"/>
+    </rule>
+  </rules>
+</esptool>

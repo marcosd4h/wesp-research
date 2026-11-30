@@ -5,6 +5,7 @@
 #include <winternl.h>
 
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <vector>
 
@@ -61,7 +62,7 @@ struct FileNameInformationBuf {
 }
 
 [[nodiscard]] std::wstring DevicePrefixFromFinalPath(std::wstring_view nt) {
-  // \Device\HarddiskVolumeN\... → \Device\HarddiskVolumeN
+  // \Device\HarddiskVolumeN\... -> \Device\HarddiskVolumeN
   if (nt.size() < 9 || nt[0] != L'\\') {
     return {};
   }
@@ -116,11 +117,93 @@ struct FileNameInformationBuf {
   return result;
 }
 
+[[nodiscard]] bool MatchHivePrefixWide(std::wstring_view wide,
+                                       std::wstring_view hive,
+                                       std::wstring_view& out_tail) noexcept {
+  if (wide.size() < hive.size() ||
+      _wcsnicmp(wide.data(), hive.data(), hive.size()) != 0) {
+    return false;
+  }
+  if (wide.size() > hive.size() && wide[hive.size()] != L'\\') {
+    return false;
+  }
+  out_tail = wide.substr(hive.size());
+  if (!out_tail.empty() && out_tail.front() == L'\\') {
+    out_tail.remove_prefix(1);
+  }
+  return true;
+}
+
+[[nodiscard]] bool MatchHivePrefixAscii(std::string_view text,
+                                        std::string_view hive) noexcept {
+  if (text.size() < hive.size() ||
+      _strnicmp(text.data(), hive.data(), hive.size()) != 0) {
+    return false;
+  }
+  return text.size() == hive.size() || text[hive.size()] == '\\';
+}
+
+[[nodiscard]] std::wstring AppendRegistryTail(std::wstring root,
+                                              std::wstring_view tail) {
+  if (!tail.empty()) {
+    root.push_back(L'\\');
+    root.append(tail);
+  }
+  return root;
+}
+
+[[nodiscard]] std::wstring QueryCurrentUserSidString() {
+  HANDLE raw = nullptr;
+  UniqueHandle token;
+  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) {
+    token = UniqueHandle(raw);
+  }
+  std::wstring sid = L".DEFAULT";
+  if (token) {
+    DWORD needed = 0;
+    GetTokenInformation(token.get(), TokenUser, nullptr, 0, &needed);
+    if (needed > 0) {
+      std::vector<std::uint8_t> buffer(needed);
+      if (GetTokenInformation(token.get(), TokenUser, buffer.data(), needed,
+                              &needed)) {
+        const auto* user = reinterpret_cast<const TOKEN_USER*>(buffer.data());
+        LPWSTR sid_text = nullptr;
+        if (user != nullptr && user->User.Sid != nullptr &&
+            ConvertSidToStringSidW(user->User.Sid, &sid_text)) {
+          sid = sid_text;
+          LocalFree(sid_text);
+        }
+      }
+    }
+  }
+  return sid;
+}
+
 }  // namespace
 
 bool LooksLikeNtPathPrefix(std::string_view value) noexcept {
   return value.size() > kNtPathPrefix.size() &&
          value.substr(0, kNtPathPrefix.size()) == kNtPathPrefix;
+}
+
+bool LooksLikeRegPathPrefix(std::string_view value) noexcept {
+  return value.size() > kRegPathPrefix.size() &&
+         value.substr(0, kRegPathPrefix.size()) == kRegPathPrefix;
+}
+
+bool LooksLikeRegistryHivePrefix(std::string_view value) noexcept {
+  return MatchHivePrefixAscii(value, "HKLM") ||
+         MatchHivePrefixAscii(value, "HKEY_LOCAL_MACHINE") ||
+         MatchHivePrefixAscii(value, "HKU") ||
+         MatchHivePrefixAscii(value, "HKEY_USERS") ||
+         MatchHivePrefixAscii(value, "HKCU") ||
+         MatchHivePrefixAscii(value, "HKEY_CURRENT_USER") ||
+         MatchHivePrefixAscii(value, "HKCR") ||
+         MatchHivePrefixAscii(value, "HKEY_CLASSES_ROOT") ||
+         MatchHivePrefixAscii(value, "HKCC") ||
+         MatchHivePrefixAscii(value, "HKEY_CURRENT_CONFIG") ||
+         (value.size() >= 10 &&
+          _strnicmp(value.data(), "\\Registry\\", 10) == 0);
 }
 
 std::wstring ExpandWin32ToNtDevice(std::string_view win32) {
@@ -171,7 +254,9 @@ std::wstring ExpandWin32ToNtDevice(std::string_view win32) {
 
 std::wstring ExpandRegistryPath(std::string_view value) {
   std::string_view body = value;
-  if (LooksLikeNtPathPrefix(body)) {
+  if (LooksLikeRegPathPrefix(body)) {
+    body = body.substr(kRegPathPrefix.size());
+  } else if (LooksLikeNtPathPrefix(body)) {
     body = body.substr(kNtPathPrefix.size());
   }
   const std::wstring wide = text::ToUtf16(body);
@@ -179,116 +264,58 @@ std::wstring ExpandRegistryPath(std::string_view value) {
       _wcsnicmp(wide.c_str(), L"\\Registry\\", 10) == 0) {
     return wide;
   }
-  auto strip_prefix = [&](std::wstring_view prefix) -> std::wstring_view {
-    if (wide.size() >= prefix.size() &&
-        _wcsnicmp(wide.c_str(), prefix.data(), prefix.size()) == 0) {
-      std::wstring_view rest = std::wstring_view(wide).substr(prefix.size());
-      if (!rest.empty() && rest.front() == L'\\') {
-        rest.remove_prefix(1);
-      }
-      return rest;
-    }
-    return {};
-  };
-  if (const std::wstring_view rest = strip_prefix(L"HKLM");
-      rest.data() != nullptr || wide.size() >= 4) {
-    if (_wcsnicmp(wide.c_str(), L"HKLM", 4) == 0) {
-      std::wstring out = L"\\Registry\\Machine";
-      const std::wstring_view tail = strip_prefix(L"HKLM");
-      if (!tail.empty()) {
-        out.push_back(L'\\');
-        out.append(tail);
-      }
-      return out;
-    }
+  std::wstring_view tail;
+  if (MatchHivePrefixWide(wide, L"HKLM", tail) ||
+      MatchHivePrefixWide(wide, L"HKEY_LOCAL_MACHINE", tail)) {
+    return AppendRegistryTail(L"\\Registry\\Machine", tail);
   }
-  if (wide.size() >= 18 &&
-      _wcsnicmp(wide.c_str(), L"HKEY_LOCAL_MACHINE", 18) == 0) {
-    std::wstring out = L"\\Registry\\Machine";
-    std::wstring_view rest = std::wstring_view(wide).substr(18);
-    if (!rest.empty() && rest.front() == L'\\') {
-      rest.remove_prefix(1);
-    }
-    if (!rest.empty()) {
-      out.push_back(L'\\');
-      out.append(rest);
-    }
-    return out;
+  if (MatchHivePrefixWide(wide, L"HKU", tail) ||
+      MatchHivePrefixWide(wide, L"HKEY_USERS", tail)) {
+    return AppendRegistryTail(L"\\Registry\\User", tail);
   }
-  if (wide.size() >= 4 && _wcsnicmp(wide.c_str(), L"HKCR", 4) == 0) {
-    std::wstring out = L"\\Registry\\Machine\\Software\\Classes";
-    std::wstring_view rest = std::wstring_view(wide).substr(4);
-    if (!rest.empty() && rest.front() == L'\\') {
-      rest.remove_prefix(1);
-    }
-    if (!rest.empty()) {
-      out.push_back(L'\\');
-      out.append(rest);
-    }
-    return out;
+  if (MatchHivePrefixWide(wide, L"HKCR", tail) ||
+      MatchHivePrefixWide(wide, L"HKEY_CLASSES_ROOT", tail)) {
+    return AppendRegistryTail(L"\\Registry\\Machine\\Software\\Classes", tail);
   }
-  if (wide.size() >= 3 && _wcsnicmp(wide.c_str(), L"HKU", 3) == 0) {
-    std::wstring out = L"\\Registry\\User";
-    std::wstring_view rest = std::wstring_view(wide).substr(3);
-    if (!rest.empty() && rest.front() == L'\\') {
-      rest.remove_prefix(1);
-    }
-    if (!rest.empty()) {
-      out.push_back(L'\\');
-      out.append(rest);
-    }
-    return out;
+  if (MatchHivePrefixWide(wide, L"HKCC", tail) ||
+      MatchHivePrefixWide(wide, L"HKEY_CURRENT_CONFIG", tail)) {
+    return AppendRegistryTail(
+        L"\\Registry\\Machine\\System\\CurrentControlSet\\Hardware Profiles\\Current",
+        tail);
   }
-  if ((wide.size() >= 4 && _wcsnicmp(wide.c_str(), L"HKCU", 4) == 0) ||
-      (wide.size() >= 17 &&
-       _wcsnicmp(wide.c_str(), L"HKEY_CURRENT_USER", 17) == 0)) {
-    HANDLE raw = nullptr;
-    UniqueHandle token;
-    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw)) {
-      token = UniqueHandle(raw);
-    }
-    std::wstring sid = L".DEFAULT";
-    if (token) {
-      DWORD needed = 0;
-      GetTokenInformation(token.get(), TokenUser, nullptr, 0, &needed);
-      if (needed > 0) {
-        std::vector<std::uint8_t> buffer(needed);
-        if (GetTokenInformation(token.get(), TokenUser, buffer.data(), needed,
-                                &needed)) {
-          const auto* user = reinterpret_cast<TOKEN_USER*>(buffer.data());
-          LPWSTR sid_text = nullptr;
-          if (user != nullptr && user->User.Sid != nullptr &&
-              ConvertSidToStringSidW(user->User.Sid, &sid_text)) {
-            sid = sid_text;
-            LocalFree(sid_text);
-          }
-        }
-      }
-    }
-    std::wstring out = L"\\Registry\\User\\";
-    out.append(sid);
-    std::wstring_view rest = wide.size() >= 17 &&
-                                     _wcsnicmp(wide.c_str(),
-                                               L"HKEY_CURRENT_USER", 17) == 0
-                                 ? std::wstring_view(wide).substr(17)
-                                 : std::wstring_view(wide).substr(4);
-    if (!rest.empty() && rest.front() == L'\\') {
-      rest.remove_prefix(1);
-    }
-    if (!rest.empty()) {
-      out.push_back(L'\\');
-      out.append(rest);
-    }
-    return out;
+  if (MatchHivePrefixWide(wide, L"HKCU", tail) ||
+      MatchHivePrefixWide(wide, L"HKEY_CURRENT_USER", tail)) {
+    std::wstring root = L"\\Registry\\User\\";
+    root.append(QueryCurrentUserSidString());
+    return AppendRegistryTail(std::move(root), tail);
   }
   return wide;
 }
 
-std::wstring ExpandFilterValue(std::string_view value) {
-  if (LooksLikeNtPathPrefix(value)) {
+std::wstring ExpandFilterValue(std::string_view value,
+                               bool is_registry_nt_path) {
+  if (LooksLikeRegPathPrefix(value)) {
     std::wstring expanded =
-        ExpandWin32ToNtDevice(value.substr(kNtPathPrefix.size()));
+        ExpandRegistryPath(value.substr(kRegPathPrefix.size()));
+    Log::Info(std::format("filter-regpath {}", text::ToUtf8(expanded)));
+    return expanded;
+  }
+  if (LooksLikeNtPathPrefix(value)) {
+    const std::string_view body = value.substr(kNtPathPrefix.size());
+    if (is_registry_nt_path || LooksLikeRegistryHivePrefix(body)) {
+      std::wstring expanded = ExpandRegistryPath(body);
+      Log::Info(std::format("filter-regpath {}", text::ToUtf8(expanded)));
+      return expanded;
+    }
+    std::wstring expanded = ExpandWin32ToNtDevice(body);
     Log::Info(std::format("filter-ntpath {}", text::ToUtf8(expanded)));
+    return expanded;
+  }
+  if (is_registry_nt_path) {
+    std::wstring expanded = ExpandRegistryPath(value);
+    if (expanded != text::ToUtf16(value)) {
+      Log::Info(std::format("filter-regpath {}", text::ToUtf8(expanded)));
+    }
     return expanded;
   }
   return text::ToUtf16(value);

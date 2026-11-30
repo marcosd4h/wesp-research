@@ -1,43 +1,13 @@
-// wmain parses options, sets the log, enters a COM apartment for XmlLite,
-// then Dispatch. Worker hop and DLL load are not here. The service and
-// isolated children re-enter wmain independently.
+// Thin wmain entry point: parses CLI options, configures logging, enters a COM
+// apartment for XmlLite, and delegates to DispatchCommand.
 
-#include <Windows.h>
-
-#include <algorithm>
-#include <array>
 #include <cstdio>
-#include <ranges>
 #include <string>
-#include <string_view>
-#include <utility>
 
 #include "cli/Commands.h"
 #include "cli/Options.h"
 #include "util/Log.h"
-#include "util/StrHelpers.h"
 #include "util/UniqueWin.h"
-
-namespace {
-
-[[nodiscard]] esptool::LogLevel ParseLevel(std::string_view value) {
-  constexpr std::array kLevels =
-      std::to_array<std::pair<std::string_view, esptool::LogLevel>>({
-          {"trace", esptool::LogLevel::Trace},
-          {"debug", esptool::LogLevel::Debug},
-          {"warn", esptool::LogLevel::Warn},
-          {"error", esptool::LogLevel::Error},
-      });
-  const auto found = std::ranges::find_if(kLevels, [&](const auto& entry) {
-    return esptool::text::EqualsIgnoreCase(value, entry.first);
-  });
-  if (found != kLevels.end()) {
-    return found->second;
-  }
-  return esptool::LogLevel::Info;
-}
-
-}  // namespace
 
 int wmain(int argc, wchar_t** argv) {
   esptool::cli::Options options;
@@ -50,25 +20,22 @@ int wmain(int argc, wchar_t** argv) {
     std::printf("%s\n", esptool::cli::Usage().c_str());
     return options.help ? 0 : 2;
   }
-
-  esptool::LogLevel level = esptool::LogLevel::Info;
-  if (!options.level.empty()) {
-    level = ParseLevel(options.level);
-  } else if (options.verbose) {
-    level = esptool::LogLevel::Debug;
+  esptool::LogLevel level =
+      options.verbose ? esptool::LogLevel::Debug : esptool::LogLevel::Info;
+  if (!options.level.empty() && !esptool::ParseLevel(options.level, level)) {
+    std::fprintf(stderr, "invalid value for --level: %s\n",
+                 options.level.c_str());
+    return 2;
   }
   esptool::Log::SetLevel(level);
-  if (!options.log_path.empty()) {
-    if (!esptool::Log::AttachFile(options.log_path)) {
-      std::fprintf(stderr, "could not open the log file: %s\n",
-                   options.log_path.c_str());
-    }
+  if ((options.log_set || !options.log_path.empty()) &&
+      !esptool::Log::AttachFile(options.log_path)) {
+    std::fprintf(stderr, "could not open the log file: %s\n",
+                 options.log_path.c_str());
+    return 2;
   }
-
-  // XmlLite in the rule parser needs a COM apartment; the service and the
-  // isolated child processes reenter here independently.
   esptool::UniqueComApartment apartment;
-  const int status = esptool::cli::Dispatch(options);
+  const int status = esptool::cli::DispatchCommand(options);
   esptool::Log::DetachFile();
   return status;
 }

@@ -5,9 +5,12 @@
     <rule name="proc-not-csrss" event="ProcessCreate" eventType="1000"
           lifetime="transient" action="1">
       <not>
-        <filter type="10" comparand="1" operand="0" property="1"
-                propertyName="imageName" op="equals" value="csrss.exe"/>
+        <filter type="10" comparand="1" operand="0" property="20"
+                propertyName="imageFileNtPath" op="equals"
+                value="$nt:C:\Windows\System32\csrss.exe"/>
       </not>
+      <filter type="10" comparand="3" property="1"
+              op="contains" value="esptool-not-scope"/>
     </rule>
   </rules>
 </esptool>

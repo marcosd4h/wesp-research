@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-act-ignore" altitude="412150"/>
+  <rules>
+    <rule name="ignore-skip" orderGroup="1"
+          event="ProcessCreate" eventType="1000"
+          lifetime="transient" action="ignore">
+      <filter type="10" comparand="1" property="20"
+              value="$nt:C:\Windows\System32\cmd.exe"/>
+      <filter type="10" comparand="3" property="1"
+              op="contains" value="esptool-ignore-skip"/>
+    </rule>
+    <rule name="notify-hit" orderGroup="2"
+          event="ProcessCreate" eventType="1000"
+          lifetime="transient" action="notify">
+      <filter type="10" comparand="1" property="20"
+              value="$nt:C:\Windows\System32\cmd.exe"/>
+      <filter type="10" comparand="3" property="1"
+              op="contains" value="esptool-ignore-scope"/>
+    </rule>
+  </rules>
+</esptool>

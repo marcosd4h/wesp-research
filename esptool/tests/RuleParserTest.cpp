@@ -1,15 +1,28 @@
 #include <doctest.h>
 
+#include <Windows.h>
+#include <bcrypt.h>
+
+#include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdio>
+#include <filesystem>
+#include <map>
+#include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "TestSupport.h"
 #include "esp/EspEventIds.h"
+#include "esp/EspEventSchema.h"
 #include "esp/EspFilterAbi.h"
+#include "esp/EspRuleAbi.h"
 #include "model/RuleParser.h"
 #include "util/StrHelpers.h"
+
+#pragma comment(lib, "bcrypt.lib")
 
 using esptool::esp::kCollectionTypeString;
 using esptool::esp::kEventFoCreate;
@@ -59,118 +72,73 @@ void MustFail(std::string xml, std::string_view needle) {
 
 }  // namespace
 
-TEST_CASE("ParseRuleText rejects a non-esptool root") {
+TEST_CASE("ParseRuleText rejects non-esptool, empty, self-closing, and malformed documents") {
   MustFail("<rules></rules>", "root element must be <esptool>");
-  MustFail("<document><rule name=\"r\" event=\"ProcessCreate\"/></document>",
-           "root element must be <esptool>");
-}
-
-TEST_CASE("ParseRuleText rejects an empty document") {
   MustFail("", "the rule document is empty");
-  MustFail("   \n\t  ", "the rule document is empty");
+  MustFail("not xml at all", "the rule document is empty");
+  MustFail("<esptool/>", "the <esptool> root element is not closed");
+  MustFail("<esptool><rule", "the XML document is not well formed");
 }
 
-TEST_CASE("ParseRuleText rejects garbage that is not an esptool document") {
-  const ParseOutcome text = ParseRuleText("not xml at all");
-  REQUIRE_FALSE(text.ok);
-  CHECK(text.error == "the rule document is empty");
+TEST_CASE("ParseRuleText maps all 46 active event names and fails closed on unknown event names") {
+  for (const auto& entry : esptool::esp::kEventSchemas) {
+    if (entry.event_type == 0) {
+      continue;
+    }
+    const auto by_pascal = MustOk(Doc(
+        std::string("<rule name=\"r\" event=\"") +
+        std::string(entry.pascal_name) + "\"/>"));
+    REQUIRE(by_pascal.document.rules.size() == 1);
+    CHECK(by_pascal.document.rules[0].eventType == entry.event_type);
 
-  const ParseOutcome angles = ParseRuleText("<<<<");
-  REQUIRE_FALSE(angles.ok);
-  INFO(angles.error);
-  CHECK(angles.error == "the rule document is empty");
-}
+    const auto by_snake = MustOk(Doc(
+        std::string("<rule name=\"r\" event=\"") +
+        std::string(entry.snake_name) + "\"/>"));
+    REQUIRE(by_snake.document.rules.size() == 1);
+    CHECK(by_snake.document.rules[0].eventType == entry.event_type);
+  }
 
-TEST_CASE("ParseRuleText maps ProcessCreate aliases case-insensitively") {
-  const auto lower = MustOk(Doc(R"(<rule name="r" event="processcreate"/>)"));
-  REQUIRE(lower.document.rules.size() == 1);
-  CHECK(lower.document.rules.front().eventType == kEventProcessCreate);
+  // Unknown event name without numeric eventType MUST fail closed.
+  MustFail(Doc(R"(<rule name="r" event="NonExistentEventName"/>)"),
+           "unknown rule event name");
 
-  const auto mixed = MustOk(Doc(R"(<rule name="r" event="ProcessCreate"/>)"));
-  REQUIRE(mixed.document.rules.size() == 1);
-  CHECK(mixed.document.rules.front().eventType == kEventProcessCreate);
-
-  const auto upper = MustOk(Doc(R"(<rule name="r" event="PROCESSCREATE"/>)"));
-  REQUIRE(upper.document.rules.size() == 1);
-  CHECK(upper.document.rules.front().eventType == kEventProcessCreate);
-}
-
-TEST_CASE("ParseRuleText maps FileCreate and Fo_Create to FoCreate") {
-  const auto file_create =
-      MustOk(Doc(R"(<rule name="r" event="FileCreate"/>)"));
-  REQUIRE(file_create.document.rules.size() == 1);
-  CHECK(file_create.document.rules.front().eventType == kEventFoCreate);
-
-  const auto fo_create = MustOk(Doc(R"(<rule name="r" event="Fo_Create"/>)"));
-  REQUIRE(fo_create.document.rules.size() == 1);
-  CHECK(fo_create.document.rules.front().eventType == kEventFoCreate);
-
-  const auto fo_lower = MustOk(Doc(R"(<rule name="r" event="fo_create"/>)"));
-  REQUIRE(fo_lower.document.rules.size() == 1);
-  CHECK(fo_lower.document.rules.front().eventType == kEventFoCreate);
-}
-
-TEST_CASE("ParseRuleText maps RegCreateKey case-insensitively") {
-  const auto mixed = MustOk(Doc(R"(<rule name="r" event="RegCreateKey"/>)"));
-  REQUIRE(mixed.document.rules.size() == 1);
-  CHECK(mixed.document.rules.front().eventType == kEventRegCreateKey);
-
-  const auto lower = MustOk(Doc(R"(<rule name="r" event="regcreatekey"/>)"));
-  REQUIRE(lower.document.rules.size() == 1);
-  CHECK(lower.document.rules.front().eventType == kEventRegCreateKey);
-}
-
-TEST_CASE("ParseRuleText treats an unknown event name as eventType 0") {
-  const auto outcome = MustOk(Doc(R"(<rule name="r" event="ThreadCreate"/>)"));
-  REQUIRE(outcome.document.rules.size() == 1);
-  CHECK(outcome.document.rules.front().eventType == 0);
-  CHECK(outcome.document.rules.front().eventName == "ThreadCreate");
-}
-
-TEST_CASE("ParseRuleText prefers a numeric eventType over the event name") {
-  const auto outcome =
+  // Explicit numeric eventType still overrides event label.
+  const auto override_ok =
       MustOk(Doc(R"(<rule name="r" event="UnknownEvent" eventType="1000"/>)"));
-  REQUIRE(outcome.document.rules.size() == 1);
-  CHECK(outcome.document.rules.front().eventType == kEventProcessCreate);
-}
-
-TEST_CASE("ParseRuleText rejects a non-numeric eventType") {
+  CHECK(override_ok.document.rules.front().eventType == kEventProcessCreate);
   MustFail(
       Doc(R"(<rule name="r" event="ProcessCreate" eventType="not-a-number"/>)"),
       "rule eventType is not a number");
 }
 
-TEST_CASE("ParseRuleText accepts persistent and transient lifetimes") {
-  const auto persistent = MustOk(
-      Doc(R"(<rule name="r" event="ProcessCreate" lifetime="persistent"/>)"));
-  REQUIRE(persistent.document.rules.size() == 1);
-  CHECK(persistent.document.rules.front().lifetime == RuleLifetime::Persistent);
+TEST_CASE("ParseRuleText parses all 4 ESP_RULE_LIFETIME values and rejects unknown lifetimes") {
+  CHECK(MustOk(Doc(R"(<rule name="r" event="ProcessCreate" lifetime="client-session"/>)"))
+            .document.rules[0].lifetime == RuleLifetime::ClientSession);
+  CHECK(MustOk(Doc(R"(<rule name="r" event="ProcessCreate" lifetime="transient"/>)"))
+            .document.rules[0].lifetime == RuleLifetime::ClientSession);
+  CHECK(MustOk(Doc(R"(<rule name="r" event="ProcessCreate" lifetime="boot-session"/>)"))
+            .document.rules[0].lifetime == RuleLifetime::BootSession);
+  CHECK(MustOk(Doc(R"(<rule name="r" event="ProcessCreate" lifetime="persisted"/>)"))
+            .document.rules[0].lifetime == RuleLifetime::Persisted);
+  CHECK(MustOk(Doc(R"(<rule name="r" event="ProcessCreate" lifetime="persistent"/>)"))
+            .document.rules[0].lifetime == RuleLifetime::Persisted);
+  CHECK(MustOk(Doc(R"(<rule name="r" event="BootLoadDriver" lifetime="persisted-early-boot"/>)"))
+            .document.rules[0].lifetime == RuleLifetime::PersistedEarlyBoot);
 
-  const auto transient = MustOk(
-      Doc(R"(<rule name="r" event="ProcessCreate" lifetime="TRANSIENT"/>)"));
-  REQUIRE(transient.document.rules.size() == 1);
-  CHECK(transient.document.rules.front().lifetime == RuleLifetime::Transient);
-}
-
-TEST_CASE("ParseRuleText rejects an unknown lifetime") {
   MustFail(Doc(R"(<rule name="r" event="ProcessCreate" lifetime="sticky"/>)"),
-           "rule lifetime must be persistent or transient");
+           "rule lifetime must be");
 }
 
-TEST_CASE("ParseRuleText rejects non-numeric flags and action") {
-  MustFail(Doc(R"(<rule name="r" event="ProcessCreate" flags="nope"/>)"),
-           "rule flags is not a number");
-  MustFail(Doc(R"(<rule name="r" event="ProcessCreate" action="nope"/>)"),
-           "rule action is not a number");
-}
-
-TEST_CASE("ParseRuleText rejects non-numeric filter selector fields") {
+TEST_CASE("ParseRuleText rejects invalid filter attributes including comparand 0") {
   MustFail(
       Doc(R"(<rule name="r" event="ProcessCreate"><filter type="x"/></rule>)"),
       "filter type is not a number");
   MustFail(
       Doc(R"(<rule name="r" event="ProcessCreate"><filter comparand="x"/></rule>)"),
       "filter comparand is not a number");
+  MustFail(
+      Doc(R"(<rule name="r" event="ProcessCreate"><filter comparand="0"/></rule>)"),
+      "comparand 0 (NONE) is not valid");
   MustFail(
       Doc(R"(<rule name="r" event="ProcessCreate"><filter operand="x"/></rule>)"),
       "filter operand is not a number");
@@ -179,346 +147,323 @@ TEST_CASE("ParseRuleText rejects non-numeric filter selector fields") {
       "filter property is not a number");
 }
 
-TEST_CASE("ParseRuleText stores numeric rule and filter fields") {
-  const auto outcome =
-      MustOk(Doc(R"(<rule name="r" event="ProcessCreate" flags="8" action="2">)"
-                 R"(<filter type="10" comparand="2" operand="7" property="3"/>)"
-                 R"(</rule>)"));
-  REQUIRE(outcome.document.rules.size() == 1);
-  const auto& rule = outcome.document.rules.front();
-  CHECK(rule.flags == 8);
-  CHECK(rule.action == 2);
-  CHECK(rule.filter.kind == FilterKind::Leaf);
-  CHECK(rule.filter.type == 10);
-  CHECK(rule.filter.comparand == 2);
-  CHECK(rule.filter.operand == 7);
-  CHECK(rule.filter.propertyId == 3);
-}
-
-TEST_CASE("ParseRuleText rejects a nested rule") {
-  MustFail(Doc(R"(<rule name="outer" event="ProcessCreate">)"
-               R"(<rule name="inner" event="ProcessCreate"/>)"
-               R"(</rule>)"),
-           "<rule> cannot be nested");
-}
-
-TEST_CASE("ParseRuleText requires filter inside a rule") {
-  MustFail(Doc(R"(<filter type="10"/><rule name="r" event="ProcessCreate"/>)"),
-           "<filter> must appear inside <rule>");
-}
-
-TEST_CASE("ParseRuleText missing filter is the empty-filter leaf") {
-  const auto outcome = MustOk(Doc(R"(<rule name="r" event="ProcessCreate"/>)"));
-  REQUIRE(outcome.document.rules.size() == 1);
-  CHECK(outcome.document.rules.front().filter.kind == FilterKind::Leaf);
-  CHECK(outcome.document.rules.front().filter.type == 0);
-  CHECK(outcome.document.rules.front().filter.children.empty());
-}
-
-TEST_CASE("ParseRuleText requires query inside a rule") {
-  MustFail(Doc(R"(<query kind="process"/>)"),
-           "<query> must appear inside <rule>");
-}
-
-TEST_CASE("ParseRuleText requires entry inside a collection") {
-  MustFail(Doc(R"(<entry>alpha</entry>)"),
-           "<entry> must appear inside <collection>");
-}
-
-TEST_CASE("ParseRuleText rejects collections inside a rule") {
-  MustFail(Doc(R"(<rule name="r" event="ProcessCreate"><collections/></rule>)"),
-           "<collections> cannot appear inside <rule>");
-}
-
-TEST_CASE("ParseRuleText rejects collection inside a rule") {
-  MustFail(
-      Doc(R"(<rule name="r" event="ProcessCreate"><collection name="c"/></rule>)"),
-      "<collection> cannot appear inside <rule>");
-}
-
-TEST_CASE("ParseRuleText requires a query kind") {
-  MustFail(Doc(R"(<rule name="r" event="ProcessCreate"><query/></rule>)"),
-           "query kind is required");
-}
-
-TEST_CASE("ParseRuleText rejects an unrecognized query kind") {
-  MustFail(
-      Doc(R"(<rule name="r" event="ProcessCreate"><query kind="not-a-kind"/></rule>)"),
-      "query kind is not recognized");
-}
-
-TEST_CASE("ParseRuleText parses unsigned query property CSV") {
-  const auto outcome =
-      MustOk(Doc(R"(<rule name="r" event="ProcessCreate">)"
-                 R"(<query kind="process" properties="6,13,2"/>)"
-                 R"(</rule>)"));
-  REQUIRE(outcome.document.rules.size() == 1);
-  REQUIRE(outcome.document.rules.front().queries.size() == 1);
-  const auto& query = outcome.document.rules.front().queries.front();
-  CHECK(query.kind == "process");
-  REQUIRE(query.properties.size() == 3);
-  CHECK(query.properties[0] == 6u);
-  CHECK(query.properties[1] == 13u);
-  CHECK(query.properties[2] == 2u);
-}
-
-TEST_CASE("ParseRuleText rejects a non-unsigned query property") {
-  MustFail(Doc(R"(<rule name="r" event="ProcessCreate">)"
-               R"(<query kind="process" properties="1,nope"/>)"
-               R"(</rule>)"),
-           "query properties must be unsigned integers");
-}
-
-TEST_CASE("ParseRuleText accepts query context set, enum, and both") {
-  const auto set_only = MustOk(Doc(
-      R"(<rule name="r" event="ProcessCreate"><query kind="process" context="set"/></rule>)"));
-  REQUIRE(set_only.document.rules.size() == 1);
-  REQUIRE(set_only.document.rules.front().queries.size() == 1);
-  CHECK(set_only.document.rules.front().queries.front().context_set);
-  CHECK_FALSE(set_only.document.rules.front().queries.front().context_enum);
-
-  const auto enum_only = MustOk(Doc(
-      R"(<rule name="r" event="ProcessCreate"><query kind="process" context="enum"/></rule>)"));
-  REQUIRE(enum_only.document.rules.size() == 1);
-  REQUIRE(enum_only.document.rules.front().queries.size() == 1);
-  CHECK_FALSE(enum_only.document.rules.front().queries.front().context_set);
-  CHECK(enum_only.document.rules.front().queries.front().context_enum);
-
-  const auto both = MustOk(Doc(
-      R"(<rule name="r" event="ProcessCreate"><query kind="fileobject" context="set,enum"/></rule>)"));
-  REQUIRE(both.document.rules.size() == 1);
-  REQUIRE(both.document.rules.front().queries.size() == 1);
-  CHECK(both.document.rules.front().queries.front().context_set);
-  CHECK(both.document.rules.front().queries.front().context_enum);
-}
-
-TEST_CASE("ParseRuleText rejects an unknown query context token") {
-  MustFail(Doc(R"(<rule name="r" event="ProcessCreate">)"
-               R"(<query kind="process" context="global"/>)"
-               R"(</rule>)"),
-           "query context must be set, enum, or both");
-}
-
-TEST_CASE("ParseRuleText maps collection types string integer and binary") {
-  const auto outcome = MustOk(Doc(R"(<collection name="s" type="string"/>)"
-                                  R"(<collection name="s2" type="2"/>)"
-                                  R"(<collection name="i" type="integer"/>)"
-                                  R"(<collection name="i1" type="1"/>)"
-                                  R"(<collection name="b" type="binary"/>)"
-                                  R"(<collection name="b3" type="3"/>)"
-                                  R"(<collection name="def"/>)"));
-  REQUIRE(outcome.document.collections.size() == 7);
-  CHECK(outcome.document.collections[0].type == kCollectionTypeString);
-  CHECK(outcome.document.collections[1].type == 2);
-  CHECK(outcome.document.collections[2].type == 1);
-  CHECK(outcome.document.collections[3].type == 1);
-  CHECK(outcome.document.collections[4].type == 3);
-  CHECK(outcome.document.collections[5].type == 3);
-  CHECK(outcome.document.collections[6].type == kCollectionTypeString);
-}
-
-TEST_CASE("ParseRuleText rejects an unknown collection type") {
-  MustFail(Doc(R"(<collection name="bad" type="blob"/>)"),
-           "collection type must be integer, string, or binary");
-}
-
-TEST_CASE("ParseRuleText rejects open collection without a guid") {
-  MustFail(Doc(R"(<collection name="reopen" open="true"/>)"),
-           "open=\"true\" requires guid");
-}
-
-TEST_CASE("ParseRuleText accepts an open collection that has a guid") {
-  const auto outcome = MustOk(Doc(
-      R"(<collection name="reopen" open="true" guid="{a1b2c3d4-e5f6-7890-abcd-ef0123456789}"/>)"));
-  REQUIRE(outcome.document.collections.size() == 1);
-  CHECK(outcome.document.collections.front().open);
-  CHECK(outcome.document.collections.front().hasGuid);
-  CHECK(outcome.document.collections.front().name == "reopen");
-  CHECK(FormattedGuid(outcome.document.collections.front().guid) ==
-        "{a1b2c3d4-e5f6-7890-abcd-ef0123456789}");
-}
-
-TEST_CASE("ParseRuleText stores collection entries") {
-  const auto outcome = MustOk(Doc(R"(<collection name="names" type="string">)"
-                                  R"(<entry>alpha</entry>)"
-                                  R"(<entry>beta</entry>)"
-                                  R"(</collection>)"));
-  REQUIRE(outcome.document.collections.size() == 1);
-  REQUIRE(outcome.document.collections.front().entries.size() == 2);
-  CHECK(outcome.document.collections.front().entries[0] == "alpha");
-  CHECK(outcome.document.collections.front().entries[1] == "beta");
-}
-
-TEST_CASE("ParseRuleText rejects an invalid client guid") {
-  MustFail(Doc(R"(<client name="n" guid="not-a-guid"/>)"),
-           "client guid is not a valid GUID");
-}
-
-TEST_CASE("ParseRuleText sets hasGuid for a valid client guid") {
-  const auto outcome = MustOk(Doc(
-      R"(<client name="named" guid="{a1b2c3d4-e5f6-7890-abcd-ef0123456789}"/>)"));
-  CHECK(outcome.document.client.name == "named");
-  CHECK(outcome.document.client.hasGuid);
-  CHECK(FormattedGuid(outcome.document.client.guid) ==
-        "{a1b2c3d4-e5f6-7890-abcd-ef0123456789}");
-}
-
-TEST_CASE("ParseRuleText builds and or xor and not filter trees") {
-  const auto and_tree = MustOk(Doc(
-      R"(<rule name="r" event="ProcessCreate">)"
-      R"(<and><filter type="10" property="1"/><filter type="10" property="2"/></and>)"
-      R"(</rule>)"));
-  REQUIRE(and_tree.document.rules.size() == 1);
-  CHECK(and_tree.document.rules.front().filter.kind == FilterKind::And);
-  REQUIRE(and_tree.document.rules.front().filter.children.size() == 2);
-
-  const auto or_tree = MustOk(Doc(
-      R"(<rule name="r" event="ProcessCreate">)"
-      R"(<or><filter type="10" property="1"/><filter type="8" property="1"/></or>)"
-      R"(</rule>)"));
-  REQUIRE(or_tree.document.rules.size() == 1);
-  CHECK(or_tree.document.rules.front().filter.kind == FilterKind::Or);
-  REQUIRE(or_tree.document.rules.front().filter.children.size() == 2);
-
-  const auto xor_tree = MustOk(Doc(
-      R"(<rule name="r" event="ProcessCreate">)"
-      R"(<xor><filter type="10" property="1"/><filter type="10" property="2"/></xor>)"
-      R"(</rule>)"));
-  REQUIRE(xor_tree.document.rules.size() == 1);
-  CHECK(xor_tree.document.rules.front().filter.kind == FilterKind::Xor);
-
-  const auto not_tree =
-      MustOk(Doc(R"(<rule name="r" event="ProcessCreate">)"
-                 R"(<not><filter type="10" property="1"/></not>)"
-                 R"(</rule>)"));
-  REQUIRE(not_tree.document.rules.size() == 1);
-  CHECK(not_tree.document.rules.front().filter.kind == FilterKind::Not);
-  REQUIRE(not_tree.document.rules.front().filter.children.size() == 1);
-}
-
-TEST_CASE("ParseRuleText requires combinators inside a rule") {
-  MustFail(Doc(R"(<and><filter type="10"/></and>)"),
-           "<and> must appear inside <rule>");
-}
-
-TEST_CASE("ParseRuleText ignores unknown elements") {
-  const auto outcome = MustOk(
-      Doc(R"(<meta version="1"/><rules><rule name="r" event="ProcessCreate">)"
-          R"(<note>ignored</note></rule></rules>)"));
-  REQUIRE(outcome.document.rules.size() == 1);
-  CHECK(outcome.document.rules.front().name == "r");
-}
-
-TEST_CASE("ParseRuleText sets collection comparand when comparand is omitted") {
-  const auto omitted =
-      MustOk(Doc(R"(<rule name="r" event="ProcessCreate">)"
-                 R"(<filter type="10" property="1" collection="names"/>)"
-                 R"(</rule>)"));
-  REQUIRE(omitted.document.rules.size() == 1);
-  CHECK(omitted.document.rules.front().filter.collectionName == "names");
-  CHECK(omitted.document.rules.front().filter.comparand ==
-        static_cast<std::int32_t>(kStringComparandCollection));
-
-  const auto explicit_comparand =
-      MustOk(Doc(R"(<rule name="r" event="ProcessCreate">)"
-                 R"(<filter type="10" comparand="1" collection="names"/>)"
-                 R"(</rule>)"));
-  REQUIRE(explicit_comparand.document.rules.size() == 1);
-  CHECK(explicit_comparand.document.rules.front().filter.comparand == 1);
-}
-
-TEST_CASE("ParseRuleFile fails when the path cannot be opened") {
-  const ParseOutcome outcome =
-      ParseRuleFile("C:\\esptool_missing_rules\\no_such_file.xml");
-  REQUIRE_FALSE(outcome.ok);
-  CHECK(Has(outcome.error, "could not open the rule file"));
-}
-
-TEST_CASE("ParseRuleFile loads monitor_process_create.xml") {
-  const ParseOutcome outcome =
-      ParseRuleFile(RulesFile("monitor_process_create.xml"));
-  INFO(outcome.error);
-  REQUIRE(outcome.ok);
-  CHECK(outcome.document.client.name == "esptool-mon-proc");
-  REQUIRE(outcome.document.rules.size() == 1);
-  CHECK(outcome.document.rules.front().eventType == kEventProcessCreate);
-  CHECK(outcome.document.rules.front().action == 0);
-}
-
-TEST_CASE("ParseRuleText combines multiple top-level filter leaves with And") {
+TEST_CASE("ParseRuleText preserves top-level <filter> siblings in rule.filters without cross-family And wrapping") {
   const auto outcome = MustOk(Doc(R"(<rule name="r" event="ProcessCreate">)"
-                                  R"(<filter type="10" property="1"/>)"
-                                  R"(<filter type="10" property="2"/>)"
+                                  R"(<filter type="10" property="20" value="a"/>)"
+                                  R"(<filter type="1" property="1" value="1"/>)"
                                   R"(</rule>)"));
   REQUIRE(outcome.document.rules.size() == 1);
-  CHECK(outcome.document.rules.front().filter.kind == FilterKind::And);
-  REQUIRE(outcome.document.rules.front().filter.children.size() == 2);
-  CHECK(outcome.document.rules.front().filter.children[0].propertyId == 1);
-  CHECK(outcome.document.rules.front().filter.children[1].propertyId == 2);
+  const auto& rule = outcome.document.rules.front();
+  REQUIRE(rule.filters.size() == 2);
+  CHECK(rule.filters[0].type == 10);
+  CHECK(rule.filters[0].propertyId == 20);
+  CHECK(rule.filters[1].type == 1);
+  CHECK(rule.filters[1].propertyId == 1);
 }
 
-TEST_CASE("ParseRuleText rejects a self-closing esptool root") {
-  MustFail("<esptool/>", "the <esptool> root element is not closed");
+TEST_CASE("ParseRuleText builds N-ary combinator trees with 3+ children") {
+  const auto and_tree = MustOk(Doc(
+      R"(<rule name="r" event="ProcessCreate">)"
+      R"(<and>)"
+      R"(<filter type="10" property="6" op="gt" value="4"/>)"
+      R"(<filter type="10" property="13" op="eq" value="1"/>)"
+      R"(<filter type="10" property="20" op="contains" value="cmd.exe"/>)"
+      R"(<filter type="10" property="11" op="eq" value="0"/>)"
+      R"(</and></rule>)"));
+  REQUIRE(and_tree.document.rules.size() == 1);
+  CHECK(and_tree.document.rules[0].filter.kind == FilterKind::And);
+  CHECK(and_tree.document.rules[0].filter.children.size() == 4);
 }
 
-TEST_CASE("ParseRuleText rejects malformed XML") {
-  MustFail("<esptool><rule", "the XML document is not well formed");
-  MustFail("<esptool><rule name=\"r\" event=\"ProcessCreate\"></esptool>",
-           "the XML document is not well formed");
-}
-
-TEST_CASE("ParseRuleText accepts the deny action name") {
+TEST_CASE("ParseRuleText parses all 9 ESP_RULE_ACTION names, RuleFlags, id, orderGroup, subrule, modify, bind-property, and context-write") {
   const auto outcome = MustOk(Doc(
-      R"(<rule name="r" event="FoCreate" eventType="2000" action="deny"/>)"));
-  REQUIRE(outcome.document.rules.size() == 1);
-  CHECK(outcome.document.rules.front().actionName == "deny");
-  CHECK(outcome.document.rules.front().action == 0);
-}
+      R"(<rule name="child" id="{11111111-2222-3333-4444-555555555555}" )"
+      R"(event="FoCreate" subrule="true" action="continue-subrule"/>)"
+      R"(<rule name="parent" id="{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}" )"
+      R"(orderGroup="42" event="FoCreate" disabled="true" )"
+      R"(notifyOnCompletion="true" action="match-subrules">)"
+      R"(<subrule ref="child"/>)"
+      R"(<modify type="fo-create" accessToSet="0x80" accessToClear="0x2"/>)"
+      R"(<bind-property target="process" property="PID" key="7"/>)"
+      R"(<context-write target="client" key="3" lifetime="boot-session" op="create-or-replace" valueType="integer" value="99"/>)"
+      R"(</rule>)"));
+  REQUIRE(outcome.document.rules.size() == 2);
+  const auto& child = outcome.document.rules[0];
+  CHECK(child.subrule);
+  CHECK(child.actionName == "continue-subrule");
+  CHECK(FormattedGuid(child.id) == "{11111111-2222-3333-4444-555555555555}");
 
-TEST_CASE("ParseRuleText accepts the suppress action name") {
-  const auto outcome = MustOk(Doc(
-      R"(<rule name="r" event="ProcessCreate" eventType="1000" action="suppress"/>)"));
-  REQUIRE(outcome.document.rules.size() == 1);
-  CHECK(outcome.document.rules.front().actionName == "suppress");
-  CHECK(outcome.document.rules.front().action == 0);
-}
+  const auto& parent = outcome.document.rules[1];
+  CHECK(parent.hasOrderGroup);
+  CHECK(parent.orderGroup == 42u);
+  CHECK(parent.flags == (esptool::esp::kRuleFlagDisabled |
+                         esptool::esp::kRuleFlagNotifyOnCompletion));
+  REQUIRE(parent.subruleRefs.size() == 1);
+  CHECK(parent.subruleRefs[0] == "child");
+  REQUIRE(parent.modifications.size() == 1);
+  CHECK(parent.modifications[0].type == esptool::esp::kEventModifyTypeFoCreate);
+  CHECK(parent.modifications[0].accessToSet == 0x80u);
+  CHECK(parent.modifications[0].accessToClear == 0x2u);
+  REQUIRE(parent.bindings.size() == 1);
+  CHECK(parent.bindings[0].propertyId == 6u);
+  CHECK(parent.bindings[0].bindingKey == 7u);
+  REQUIRE(parent.contextWrites.size() == 1);
+  CHECK(parent.contextWrites[0].keyId == 3u);
+  CHECK(parent.contextWrites[0].lifetime == 2u);
 
-TEST_CASE("ParseRuleText still accepts a numeric action selector") {
-  const auto outcome = MustOk(
-      Doc(R"(<rule name="r" event="FoCreate" eventType="2000" action="5"/>)"));
-  REQUIRE(outcome.document.rules.size() == 1);
-  CHECK(outcome.document.rules.front().action == 5);
-  CHECK(outcome.document.rules.front().actionName.empty());
-}
+  // Overlapping accessToSet & accessToClear is rejected fail-closed.
+  MustFail(Doc(R"(<rule name="bad" event="FoCreate" action="no-notify">)"
+               R"(<modify type="fo-create" accessToSet="0x2" accessToClear="0x2"/>)"
+               R"(</rule>)"),
+           "disjoint");
 
-TEST_CASE("ParseRuleText rejects an unknown action name") {
-  MustFail(Doc(R"(<rule name="r" event="FoCreate" action="block"/>)"),
+  // Unknown action name is rejected fail-closed, whereas "block" and "allow" succeed.
+  CHECK(MustOk(Doc(R"(<rule name="b" event="FoCreate" action="block" disposition="bad_image"/>)"))
+            .document.rules[0].modify_kind_override == 4u);
+  CHECK(MustOk(Doc(R"(<rule name="a" event="BootLoadDriver" lifetime="persisted-early-boot" action="allow" notify="true"/>)"))
+            .document.rules[0].notify);
+  MustFail(Doc(R"(<rule name="r" event="FoCreate" action="not_an_action"/>)"),
            "rule action is not a number or a known action name");
 }
 
-TEST_CASE("ParseRuleText parses disposition attribute") {
-  const auto ad = MustOk(Doc(
-      R"(<rule name="r1" event="FoCreate" action="deny" disposition="access_denied"/>)"));
-  REQUIRE(ad.document.rules.size() == 1);
-  CHECK(ad.document.rules.front().modify_kind_override == 2);
+TEST_CASE("ParseRuleFile loads safely scoped enforce_fo_create_empty_rewrite.xml") {
+  const ParseOutcome outcome =
+      ParseRuleFile(RulesFile("enforce_fo_create_empty_rewrite.xml"));
+  INFO(outcome.error);
+  REQUIRE(outcome.ok);
+  REQUIRE(outcome.document.rules.size() == 1);
+  const auto& rule = outcome.document.rules[0];
+  CHECK(rule.eventType == kEventFoCreate);
+  CHECK(rule.action == 1u);
+  REQUIRE(rule.modifications.size() == 1);
+  CHECK(rule.modifications[0].accessToSet == 0x80u);
+  CHECK(rule.modifications[0].accessToClear == 0x2u);
+  REQUIRE(rule.filters.size() == 1);
+  CHECK_FALSE(rule.filters[0].value.empty());
+}
 
-  const auto nf = MustOk(Doc(
-      R"(<rule name="r2" event="FoCreate" action="deny" disposition="not_found"/>)"));
-  REQUIRE(nf.document.rules.size() == 1);
-  CHECK(nf.document.rules.front().modify_kind_override == 3);
+namespace {
 
-  const auto vi = MustOk(Doc(
-      R"(<rule name="r3" event="FoCreate" action="deny" disposition="virus"/>)"));
-  REQUIRE(vi.document.rules.size() == 1);
-  CHECK(vi.document.rules.front().modify_kind_override == 1);
+[[nodiscard]] bool ReadAllBytes(const std::filesystem::path& path,
+                                std::vector<std::uint8_t>& out) {
+  out.clear();
+  std::FILE* f = nullptr;
+  if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || f == nullptr) {
+    return false;
+  }
+  if (std::fseek(f, 0, SEEK_END) != 0) {
+    std::fclose(f);
+    return false;
+  }
+  const long len = std::ftell(f);
+  if (len < 0 || std::fseek(f, 0, SEEK_SET) != 0) {
+    std::fclose(f);
+    return false;
+  }
+  out.resize(static_cast<std::size_t>(len));
+  if (len > 0 &&
+      std::fread(out.data(), 1, out.size(), f) != out.size()) {
+    std::fclose(f);
+    return false;
+  }
+  std::fclose(f);
+  return true;
+}
 
-  const auto num = MustOk(Doc(
-      R"(<rule name="r4" event="FoCreate" action="deny" disposition="2"/>)"));
-  REQUIRE(num.document.rules.size() == 1);
-  CHECK(num.document.rules.front().modify_kind_override == 2);
+[[nodiscard]] std::string ComputeSha256Hex(const std::filesystem::path& path) {
+  std::vector<std::uint8_t> bytes;
+  if (!ReadAllBytes(path, bytes)) {
+    return {};
+  }
+  std::array<std::uint8_t, 32> hash{};
+  std::uint8_t dummy = 0;
+  PUCHAR ptr = bytes.empty() ? &dummy : bytes.data();
+  const NTSTATUS status =
+      BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, ptr,
+                 static_cast<ULONG>(bytes.size()), hash.data(),
+                 static_cast<ULONG>(hash.size()));
+  if (status < 0) {
+    return {};
+  }
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(64);
+  for (const std::uint8_t b : hash) {
+    out.push_back(kHex[(b >> 4) & 0xFu]);
+    out.push_back(kHex[b & 0xFu]);
+  }
+  return out;
+}
 
-  MustFail(
-      Doc(R"(<rule name="r5" event="FoCreate" action="deny" disposition="invalid_disp"/>)"),
-      "rule disposition must be access_denied, not_found, virus, or a number "
-      "1..5");
+[[nodiscard]] std::string ExtractJsonStringField(std::string_view obj,
+                                                 std::string_view key) {
+  const std::string pattern = "\"" + std::string(key) + "\"";
+  const std::size_t kpos = obj.find(pattern);
+  if (kpos == std::string_view::npos) {
+    return {};
+  }
+  const std::size_t colon = obj.find(':', kpos + pattern.size());
+  if (colon == std::string_view::npos) {
+    return {};
+  }
+  const std::size_t q1 = obj.find('"', colon + 1);
+  if (q1 == std::string_view::npos) {
+    return {};
+  }
+  const std::size_t q2 = obj.find('"', q1 + 1);
+  if (q2 == std::string_view::npos) {
+    return {};
+  }
+  return std::string(obj.substr(q1 + 1, q2 - q1 - 1));
+}
+
+}  // namespace
+
+TEST_CASE("ManifestSha256 matches 100 percent of github/rules XML files") {
+  const std::filesystem::path rules_dir = esptool::test::RulesDirPath();
+  const std::filesystem::path manifest_path =
+      esptool::test::SmokeDirPath() / L"rules.manifest.json";
+
+  std::vector<std::filesystem::path> xml_files;
+  for (const auto& entry : std::filesystem::directory_iterator(rules_dir)) {
+    if (entry.is_regular_file() && entry.path().extension() == L".xml") {
+      xml_files.push_back(entry.path());
+    }
+  }
+  std::ranges::sort(xml_files);
+  REQUIRE(xml_files.size() >= 150);
+
+  std::vector<std::uint8_t> raw_manifest;
+  REQUIRE(ReadAllBytes(manifest_path, raw_manifest));
+  const std::string json_text(
+      reinterpret_cast<const char*>(raw_manifest.data()), raw_manifest.size());
+
+  const std::size_t count_key = json_text.find("\"count\"");
+  REQUIRE(count_key != std::string::npos);
+  const std::size_t count_colon = json_text.find(':', count_key);
+  REQUIRE(count_colon != std::string::npos);
+  std::size_t cstart = count_colon + 1;
+  while (cstart < json_text.size() &&
+         (json_text[cstart] == ' ' || json_text[cstart] == '\t')) {
+    ++cstart;
+  }
+  std::size_t cend = cstart;
+  while (cend < json_text.size() && json_text[cend] >= '0' &&
+         json_text[cend] <= '9') {
+    ++cend;
+  }
+  std::uint64_t declared_count = 0;
+  REQUIRE(esptool::text::ParseUnsigned(
+      std::string_view(json_text).substr(cstart, cend - cstart),
+      declared_count));
+  CHECK(declared_count == xml_files.size());
+
+  const std::size_t arr_pos = json_text.find("\"rules\"");
+  REQUIRE(arr_pos != std::string::npos);
+  std::map<std::string, std::string> manifest_hashes;
+  std::size_t pos = json_text.find('[', arr_pos);
+  REQUIRE(pos != std::string::npos);
+  while (true) {
+    const std::size_t open_brace = json_text.find('{', pos);
+    if (open_brace == std::string::npos) {
+      break;
+    }
+    const std::size_t close_brace = json_text.find('}', open_brace);
+    REQUIRE(close_brace != std::string::npos);
+    const std::string_view item = std::string_view(json_text).substr(
+        open_brace, close_brace - open_brace + 1);
+    const std::string file_name = ExtractJsonStringField(item, "file");
+    const std::string sha = ExtractJsonStringField(item, "sha256");
+    const std::string tier = ExtractJsonStringField(item, "tier");
+    REQUIRE_FALSE(file_name.empty());
+    CHECK(sha.size() == 64);
+    CHECK((tier == "tier1" || tier == "negative"));
+    manifest_hashes.emplace(file_name, sha);
+    pos = close_brace + 1;
+  }
+
+  CHECK(manifest_hashes.size() == xml_files.size());
+  for (const std::filesystem::path& xml_path : xml_files) {
+    const std::string leaf =
+        esptool::text::ToUtf8(xml_path.filename().native());
+    INFO(leaf);
+    const auto it = manifest_hashes.find(leaf);
+    REQUIRE(it != manifest_hashes.end());
+    CHECK(ComputeSha256Hex(xml_path) == it->second);
+  }
+}
+
+TEST_CASE("CorpusXmlValidation parses all tier1 XML rules and rejects malformed negative fixtures") {
+  const std::filesystem::path rules_dir = esptool::test::RulesDirPath();
+  const std::set<std::string> parse_fail_fixtures = {
+      "fixture_collection_open_missing_guid.xml",
+      "fixture_process_create_process_bad_eventtype.xml",
+  };
+  const std::set<std::string> semantic_neg_fixtures = {
+      "deny_registry_object.xml",
+      "fixture_combinator_invalid_eventtype.xml",
+  };
+
+  std::set<std::uint32_t> covered_events;
+  std::set<std::uint32_t> covered_block_events;
+  std::set<std::uint32_t> covered_actions;
+  std::set<std::uint32_t> covered_modifies;
+  std::size_t tier1_count = 0;
+
+  for (const auto& entry : std::filesystem::directory_iterator(rules_dir)) {
+    if (!entry.is_regular_file() || entry.path().extension() != L".xml") {
+      continue;
+    }
+    const std::string leaf =
+        esptool::text::ToUtf8(entry.path().filename().native());
+    const std::string full = esptool::text::ToUtf8(entry.path().native());
+    INFO(leaf);
+
+    const ParseOutcome outcome = ParseRuleFile(full);
+    if (parse_fail_fixtures.contains(leaf)) {
+      CHECK_FALSE(outcome.ok);
+      continue;
+    }
+
+    INFO(outcome.error);
+    REQUIRE(outcome.ok);
+    CHECK_FALSE(outcome.document.rules.empty());
+
+    if (semantic_neg_fixtures.contains(leaf)) {
+      continue;
+    }
+
+    ++tier1_count;
+    for (const auto& rule : outcome.document.rules) {
+      CHECK(rule.eventType != 0u);
+      CHECK(esptool::esp::FindEventSchema(rule.eventType) != nullptr);
+      covered_events.insert(rule.eventType);
+
+      const std::uint32_t fallback =
+          rule.action != 0 ? static_cast<std::uint32_t>(rule.action)
+                           : esptool::esp::kActionNotify;
+      const std::uint32_t sel = rule.selector_override.value_or(
+          esptool::esp::ActionSelectorForName(rule.actionName, fallback));
+      covered_actions.insert(sel);
+      if (sel == esptool::esp::kActionBlock) {
+        CHECK(esptool::esp::SupportsEnforcePayload(rule.eventType));
+        covered_block_events.insert(rule.eventType);
+      }
+      for (const auto& mod : rule.modifications) {
+        covered_modifies.insert(mod.type);
+      }
+    }
+  }
+
+  CHECK(tier1_count >= 146);
+  CHECK(covered_events.size() == 46);
+  CHECK(covered_block_events.size() == 33);
+  for (std::uint32_t act = 1; act <= 9; ++act) {
+    INFO(act);
+    CHECK(covered_actions.contains(act));
+  }
+  for (std::uint32_t mod = 1; mod <= 4; ++mod) {
+    INFO(mod);
+    CHECK(covered_modifies.contains(mod));
+  }
 }

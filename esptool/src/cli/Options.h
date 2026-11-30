@@ -22,9 +22,9 @@ struct Options {
   std::string pipe_name = esp::kDefaultClientName;
   std::string service_name = esp::kDefaultClientName;
   std::string level;
-  std::string target;
   std::string permission;
   std::string guid;
+  std::string collection_id;
   std::string kind;
   std::string pid;
   std::string tid;
@@ -36,6 +36,19 @@ struct Options {
   std::string event_id;
   std::string properties;
   std::string supported;
+  std::string client_name;
+  std::string altitude;
+  std::string mvi_guid;
+  std::string ifeo_tag;
+  std::string worker_stage;
+  std::string state_callback;
+  std::string event_filter;
+  std::string pattern;
+  std::string pattern_input;
+  std::string rule_id;
+  std::string remove_rule;
+  std::string enable_rule;
+  std::string disable_rule;
   unsigned duration_ms = kDefaultDurationMs;
   unsigned max_notifications = kDefaultMaxNotifications;
   unsigned collection_type = 2;
@@ -43,6 +56,14 @@ struct Options {
   bool duration_set = false;
   bool max_notifications_set = false;
   bool collection_type_set = false;
+  bool lifetime_set = false;
+  bool collection_lifetime_set = false;
+  bool log_set = false;
+  bool client_name_set = false;
+  bool pattern_set = false;
+  bool input_set = false;
+  bool mvi_guid_requested = false;
+  bool permission_none = false;
   bool isolated = false;
   bool json = false;
   bool help = false;
@@ -52,13 +73,22 @@ struct Options {
   bool force_provision = false;
   bool force_hop = false;
   bool no_hop = false;
+  bool no_elevate = false;
   bool clear_attribute = false;
   bool iocp = false;
   bool enforce_compat = false;
   bool bypass_eventtype = false;
+  bool add_or_replace = false;
+  bool replace_all = false;
   bool fresh = false;
   bool worker = false;
+  bool raw_exit = false;
   bool all = false;
+  bool all_client = false;
+  bool connected = false;
+  bool descriptor = false;
+  bool clear_queue = false;
+  bool ignore_case = false;
   bool from_notify = false;
   bool duplicate = false;
   bool context_set = false;
@@ -100,9 +130,17 @@ struct TrustPlan {
 [[nodiscard]] std::optional<unsigned> ParsePermission(std::string_view value);
 [[nodiscard]] unsigned ResolvePermission(const Options& options);
 [[nodiscard]] bool CommandNeedsWorker(const Options& options);
+[[nodiscard]] bool CommandConnectsClient(const Options& options) noexcept;
 
 [[nodiscard]] bool EvaluateTrustPlan(const Options& options,
                                      const ProvisioningContext& ctx,
                                      TrustPlan& plan, std::string& error);
+[[nodiscard]] bool ValidateRetailMviGate(
+    const Options& options, const ProvisioningContext& ctx,
+    const TrustPlan& plan, std::string& error,
+    const esp::Guid* xml_client_guid = nullptr);
+[[nodiscard]] bool HasEffectiveTier0Capability(
+    const Options& options, const ProvisioningContext& ctx,
+    const TrustPlan& plan) noexcept;
 
 }  // namespace esptool::cli

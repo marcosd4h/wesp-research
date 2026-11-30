@@ -4,8 +4,9 @@
   <rules>
     <rule name="rko-num" event="RegDeleteKey" eventType="7002"
           lifetime="transient" action="1">
-      <filter type="9" comparand="1" property="1"
-              value="1"/>
+      <filter type="9" comparand="1" property="1" value="1"/>
+      <filter type="8" comparand="3" property="1"
+              op="contains" value="esptool_rko_ktm"/>
     </rule>
   </rules>
 </esptool>

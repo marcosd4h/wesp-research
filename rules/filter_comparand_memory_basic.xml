@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-cmp-mbi" altitude="412340"/>
+  <rules>
+    <rule name="loadimage-mbi-committed" event="ProcessLoadImage"
+          eventType="1002" lifetime="transient" action="1">
+      <filter type="0" field="ImageBaseBasic" comparisonType="17"
+              state="eq:4096"/>
+      <filter type="0" field="ImagePath" comparisonType="14" format="nt"
+              op="contains" value="kernel32.dll"/>
+      <filter type="10" comparand="1" property="20"
+              value="$nt:C:\Windows\System32\cmd.exe"/>
+    </rule>
+  </rules>
+</esptool>

@@ -4,8 +4,9 @@
   <rules>
     <rule name="cli-bool" event="ProcessCreate" eventType="1000"
           lifetime="transient" action="1">
-      <filter type="1" comparand="1" property="1"
-              value="1"/>
+      <filter type="1" comparand="1" property="1" value="1"/>
+      <filter type="10" comparand="1" property="20"
+              value="$nt:C:\Windows\System32\cmd.exe"/>
     </rule>
   </rules>
 </esptool>

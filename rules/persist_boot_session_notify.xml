@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-bootsess" altitude="412360"/>
+  <rules>
+    <rule name="bootsess-create" id="{70200002-0000-4000-8000-000000000002}"
+          event="ProcessCreate" eventType="1000"
+          lifetime="boot-session" action="no-notify">
+      <filter type="10" comparand="1" property="20"
+              value="$nt:C:\tools\esptool_bootsess_probe_nonexistent.exe"/>
+    </rule>
+  </rules>
+</esptool>

@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Action = 5 (BLOCK) capability-bearing events 4000, 4002, 5000, 6000, 7000,
+     and 7001, each scoped strictly to scratch test tokens. -->
+<esptool>
+  <client name="esptool-deny-ipcvolreg" altitude="820370"/>
+  <rules>
+    <rule name="deny-vol-mount-4000" event="VolumeMount" eventType="4000"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="10" scope="requestor" comparand="3" property="1"
+              op="contains" value="esptool_deny_volmount"/>
+    </rule>
+    <rule name="deny-vol-fsctl-4002" event="VolumeFsctl" eventType="4002"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="10" scope="requestor" comparand="3" property="1"
+              op="contains" value="esptool_deny_volfsctl"/>
+    </rule>
+    <rule name="deny-pipe-5000" event="PipeCreate" eventType="5000"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="14" comparand="3" property="1"
+              value="*esptool_deny_pipe*"/>
+    </rule>
+    <rule name="deny-mailslot-6000" event="MailslotCreate" eventType="6000"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="15" comparand="3" property="1"
+              value="*esptool_deny_mailslot*"/>
+    </rule>
+    <rule name="deny-reg-create-7000" event="RegCreateKey" eventType="7000"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="8" comparand="3" property="1"
+              op="contains" value="esptool_deny_reg7000"/>
+    </rule>
+    <rule name="deny-reg-open-7001" event="RegOpenKey" eventType="7001"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="8" comparand="3" property="1"
+              op="contains" value="esptool_deny_reg7001"/>
+    </rule>
+  </rules>
+</esptool>

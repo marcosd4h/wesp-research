@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-cmp-regdata" altitude="412270"/>
+  <rules>
+    <rule name="regset-data-string" event="RegSetValueKey" eventType="7003"
+          lifetime="transient" action="1">
+      <filter type="0" field="NewData.Data" comparisonType="10"
+              regDataType="string" op="contains" value="esptool_regdata_pos"/>
+      <filter type="8" comparand="3" property="1"
+              op="contains" value="esptool_regdata_probe"/>
+    </rule>
+  </rules>
+</esptool>

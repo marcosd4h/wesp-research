@@ -1,12 +1,17 @@
-# Creates a named pipe and a mailslot so PipeCreate / MailslotCreate can fire.
+# Creates a named pipe and a mailslot so PipeCreate (5000) and MailslotCreate
+# (6000) fire cleanly under Windows PowerShell 5.1+.
+param(
+    [string]$ObjectName = 'esptool_gap',
+    [int]$HoldSeconds = 0
+)
 $ErrorActionPreference = 'Continue'
-$pipe = [System.IO.Pipes.NamedPipeServerStream]::new(
-    'esptool-smoke-pipe',
+$pipe = New-Object System.IO.Pipes.NamedPipeServerStream(
+    $ObjectName,
     [System.IO.Pipes.PipeDirection]::InOut,
-    1)
-$pipe.Dispose()
+    2)
 
-Add-Type -TypeDefinition @'
+if (-not ('SmokeMailslot' -as [type])) {
+    Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class SmokeMailslot {
@@ -17,9 +22,19 @@ public static class SmokeMailslot {
     public static extern bool CloseHandle(IntPtr handle);
 }
 '@
-$handle = [SmokeMailslot]::CreateMailslot(
-    '\\.\mailslot\esptool-smoke-mslot', 0, [uint32]::MaxValue, [IntPtr]::Zero)
-if ($handle -ne [IntPtr]::Zero -and $handle.ToInt64() -ne -1) {
-    [void][SmokeMailslot]::CloseHandle($handle)
 }
-Write-Output 'ipc-object trigger done'
+$handle = [SmokeMailslot]::CreateMailslot(
+    ('\\.\mailslot\' + $ObjectName), 0, [uint32]::MaxValue, [IntPtr]::Zero)
+try {
+    if ($HoldSeconds -gt 0) {
+        Write-Output ('ipc-object holding name=' + $ObjectName + ' sec=' + $HoldSeconds)
+        Start-Sleep -Seconds $HoldSeconds
+    }
+} finally {
+    if ($handle -ne [IntPtr]::Zero -and $handle.ToInt64() -ne -1) {
+        [void][SmokeMailslot]::CloseHandle($handle)
+    }
+    $pipe.Dispose()
+}
+Write-Output ('ipc-object trigger done name=' + $ObjectName)
+exit 0

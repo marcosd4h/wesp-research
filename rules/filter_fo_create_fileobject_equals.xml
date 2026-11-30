@@ -5,7 +5,7 @@
     <rule name="fo-eq-create" event="FoCreate" eventType="2000"
           lifetime="transient" action="1">
       <filter type="6" comparand="1" property="1"
-              value="REPLACE_FO_EQUALS"/>
+              value="$nt:C:\tools\esptool-gap\fo_equals.txt"/>
     </rule>
   </rules>
 </esptool>

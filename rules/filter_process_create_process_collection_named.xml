@@ -9,7 +9,7 @@
   <rules>
     <rule name="proc-coll-named" event="ProcessCreate" eventType="1000"
           lifetime="transient" action="1">
-      <filter type="10" comparand="4" property="1" collection="cmd-images"/>
+      <filter type="10" comparand="4" property="20" collection="cmd-images"/>
     </rule>
   </rules>
 </esptool>

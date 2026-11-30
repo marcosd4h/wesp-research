@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-cmp-tgrp" altitude="412290"/>
+  <rules>
+    <rule name="token-groups-admins" event="ProcessCreate" eventType="1000"
+          lifetime="transient" action="1">
+      <filter type="12" comparisonType="12" property="4"
+              listOp="contains" value="S-1-5-32-544"/>
+      <filter type="10" comparand="3" property="1"
+              op="contains" value="esptool-tgrp-pos"/>
+    </rule>
+  </rules>
+</esptool>

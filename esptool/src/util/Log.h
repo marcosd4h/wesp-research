@@ -13,6 +13,10 @@ enum class LogLevel : int {
   Error = 4,
 };
 
+// Parses a case-insensitive log level token (trace|debug|info|warn|error).
+// Returns false without modifying out when text is empty or unrecognized.
+[[nodiscard]] bool ParseLevel(std::string_view text, LogLevel& out) noexcept;
+
 // Process-wide logger. Writes to stderr and, when attached, to a log file.
 // Thread-safe: the service and the notification listener both log.
 class Log {

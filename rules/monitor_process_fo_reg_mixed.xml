@@ -1,26 +1,41 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Additional event families. Empty filters. action 0 is rewritten to
-  queue-backed selector 1.
+  Mixed process, file-object, and registry event families scoped to test probes.
 -->
 <esptool>
   <client name="esptool-more" altitude="385000"/>
   <rules>
     <rule name="process-terminate" event="ProcessTerminate" eventType="1001"
-          lifetime="transient" action="0"/>
+          lifetime="transient" action="0">
+      <filter type="10" comparand="3" property="20" op="contains" value="esptool-sm-trig-"/>
+    </rule>
     <rule name="process-load-image" event="ProcessLoadImage" eventType="1002"
-          lifetime="transient" action="0"/>
+          lifetime="transient" action="0">
+      <filter type="10" comparand="3" property="20" op="contains" value="esptool-sm-trig-"/>
+    </rule>
     <rule name="file-open" event="FoOpen" eventType="2001"
-          lifetime="transient" action="0"/>
+          lifetime="transient" action="0">
+      <filter type="6" comparand="3" property="1" op="contains" value="esptool-sm-xfo-"/>
+    </rule>
     <rule name="file-write" event="FoWrite" eventType="2003"
-          lifetime="transient" action="0"/>
+          lifetime="transient" action="0">
+      <filter type="6" comparand="3" property="1" op="contains" value="esptool-sm-xfo-"/>
+    </rule>
     <rule name="file-cleanup" event="FoCleanup" eventType="2004"
-          lifetime="transient" action="0"/>
+          lifetime="transient" action="0">
+      <filter type="6" comparand="3" property="1" op="contains" value="esptool-sm-xfo-"/>
+    </rule>
     <rule name="reg-open" event="RegOpenKey" eventType="7001"
-          lifetime="transient" action="0"/>
+          lifetime="transient" action="0">
+      <filter type="8" comparand="3" property="1" op="contains" value="esptool-sm-reg-"/>
+    </rule>
     <rule name="reg-set-value" event="RegSetValueKey" eventType="7003"
-          lifetime="transient" action="0"/>
+          lifetime="transient" action="0">
+      <filter type="8" comparand="3" property="1" op="contains" value="esptool-sm-reg-"/>
+    </rule>
     <rule name="reg-query-value" event="RegQueryValueKey" eventType="7010"
-          lifetime="transient" action="0"/>
+          lifetime="transient" action="0">
+      <filter type="8" comparand="3" property="1" op="contains" value="esptool-sm-reg-"/>
+    </rule>
   </rules>
 </esptool>

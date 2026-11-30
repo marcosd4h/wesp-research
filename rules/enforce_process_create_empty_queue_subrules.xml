@@ -2,9 +2,15 @@
 <esptool>
   <client name="esptool-subrules" altitude="410000"/>
   <rules>
-    <rule name="sub-notify" event="ProcessCreate" eventType="1000"
-          lifetime="transient" action="1"/>
-    <rule name="match-sub" event="ProcessCreate" eventType="1000"
-          lifetime="transient" action="7"/>
+    <rule name="sub-notify" id="{70100001-0000-4000-8000-000000000001}"
+          event="ProcessCreate" eventType="1000"
+          subrule="true" lifetime="transient" action="1"/>
+    <rule name="match-sub" id="{70100002-0000-4000-8000-000000000002}"
+          event="ProcessCreate" eventType="1000"
+          lifetime="transient" action="match-subrules">
+      <subrule ref="sub-notify"/>
+      <filter type="10" comparand="1" property="20"
+              value="$nt:C:\Windows\System32\cmd.exe"/>
+    </rule>
   </rules>
 </esptool>

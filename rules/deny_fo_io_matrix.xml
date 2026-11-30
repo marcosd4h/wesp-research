@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-deny-fo-io" altitude="820340"/>
+  <rules>
+    <rule name="deny-fo-read" event="FoRead" eventType="2002"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool-deny\fo_io_target.txt"/>
+    </rule>
+    <rule name="deny-fo-write" event="FoWrite" eventType="2003"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool-deny\fo_io_target.txt"/>
+    </rule>
+  </rules>
+</esptool>

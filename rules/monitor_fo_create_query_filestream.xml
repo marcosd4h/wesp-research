@@ -2,7 +2,7 @@
 <esptool>
   <client name="esptool-mon-q-stream" altitude="386900"/>
   <rules>
-    <rule name="fo-create-query-stream" event="FoCreate" eventType="2000"
+    <rule name="fo-open-query-stream" event="FoOpen" eventType="2001"
           lifetime="transient" action="0">
       <query kind="filestream" properties="1"/>
     </rule>

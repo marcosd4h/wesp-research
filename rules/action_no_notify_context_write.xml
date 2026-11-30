@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-act-nonotify" altitude="412140"/>
+  <rules>
+    <rule name="seed-ctx-silent" orderGroup="1"
+          event="FoCreate" eventType="2000"
+          lifetime="transient" action="no-notify">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_ctx_seed.txt"/>
+      <context-write target="client" key="42" lifetime="client-session"
+                     op="create-or-replace" valueType="integer" value="777"/>
+    </rule>
+    <rule name="check-ctx-notify" orderGroup="2"
+          event="FoCreate" eventType="2000"
+          lifetime="transient" action="notify">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_ctx_check.txt"/>
+      <filter type="1" comparisonType="1" property="context:42"
+              contextOp="integer" comparand="1" value="777"/>
+    </rule>
+  </rules>
+</esptool>

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-cmp-tpriv" altitude="412300"/>
+  <rules>
+    <rule name="token-priv-changenotify" event="ProcessCreate" eventType="1000"
+          lifetime="transient" action="1">
+      <filter type="12" comparisonType="13" property="7"
+              listOp="contains" value="SeChangeNotifyPrivilege"/>
+      <filter type="10" comparand="3" property="1"
+              op="contains" value="esptool-tpriv-pos"/>
+    </rule>
+  </rules>
+</esptool>

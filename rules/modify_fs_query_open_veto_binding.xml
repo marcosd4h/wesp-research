@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-mod-queryopen" altitude="412210"/>
+  <rules>
+    <rule name="veto-queryopen-binding" event="FsQueryOpenFile"
+          eventType="3007" lifetime="transient" action="1">
+      <modify type="fs-query-open" shouldVetoBinding="true"/>
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool-gap\veto_queryopen.txt"/>
+    </rule>
+  </rules>
+</esptool>

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-deny-boot9000" altitude="820380"/>
+  <rules>
+    <rule name="deny-boot-driver" id="{70900002-0000-4000-8000-000000000002}"
+          event="BootLoadDriver" eventType="9000"
+          lifetime="persisted-early-boot" action="block"
+          disposition="bad_image">
+      <filter type="0" field="ImagePath" comparisonType="14" format="nt"
+              comparand="1" value="$nt:C:\tools\esptool_nonexistent_boot_deny.sys"/>
+    </rule>
+  </rules>
+</esptool>

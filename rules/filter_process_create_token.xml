@@ -4,8 +4,10 @@
   <rules>
     <rule name="tok-int" event="ProcessCreate" eventType="1000"
           lifetime="transient" action="1">
-      <filter type="12" comparand="1" property="3"
-              value="0"/>
+      <filter type="12" comparand="6" property="11" op="ge"
+              value="12288"/>
+      <filter type="10" comparand="1" property="20"
+              value="$nt:C:\Windows\System32\cmd.exe"/>
     </rule>
   </rules>
 </esptool>

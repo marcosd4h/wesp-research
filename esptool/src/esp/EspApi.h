@@ -12,12 +12,15 @@
 
 namespace esptool::esp {
 
-// One resolved (or unresolved) export of espclient.dll.
+// One resolved (or unresolved) catalog entry of espclient.dll.
+// is_pe_export is true for all 120 PE exports and false only for the
+// non-exported PE entry point (_DllMainCRTStartup).
 struct ExportDescriptor {
   std::string name;
   std::uint8_t arity = 0;
   std::string signature;
   FARPROC address = nullptr;
+  bool is_pe_export = true;
 };
 
 // Runtime linker for espclient.dll.
@@ -27,8 +30,10 @@ struct ExportDescriptor {
 // compatible espclient.dll found at run time.
 class EspApi {
  public:
-  // Maximum recovered export arity. Four pointer-sized slots cover every case.
-  static constexpr std::size_t kMaxArity = 4;
+  // Maximum verified export arity across all 120 espclient.dll PE exports.
+  // Five pointer-sized Win64 slots (rcx, rdx, r8, r9, [rsp+28h]) cover every
+  // export, zero-initializing [rsp+28h] when arity < 5.
+  static constexpr std::size_t kMaxArity = 5;
 
   EspApi() = default;
   ~EspApi();
@@ -43,6 +48,10 @@ class EspApi {
   // LastErrorMessage for the reason.
   [[nodiscard]] bool Load(const std::wstring& explicit_path = {});
   void Unload();
+
+  // Binds or clears an in-memory stub address for a catalog entry without
+  // loading espclient.dll. Used by host unit tests.
+  bool BindExport(std::string_view name, FARPROC address) noexcept;
 
   [[nodiscard]] bool IsLoaded() const noexcept {
     return static_cast<bool>(module_);
@@ -60,6 +69,7 @@ class EspApi {
   [[nodiscard]] std::size_t ExportCount() const noexcept {
     return exports_.size();
   }
+  [[nodiscard]] std::size_t PeExportCount() const noexcept;
   [[nodiscard]] std::size_t ResolvedCount() const noexcept;
   [[nodiscard]] std::vector<std::string> Missing() const;
   [[nodiscard]] const ExportDescriptor* Find(
@@ -73,7 +83,7 @@ class EspApi {
     return reinterpret_cast<Function>(Resolve(name));
   }
 
-  // Invokes a resolved export through the ABI-neutral raw signature.
+  // Invokes a resolved export through the 5-argument Win64 raw signature.
   [[nodiscard]] std::int64_t Invoke(
       const ExportDescriptor& descriptor,
       const std::array<std::uintptr_t, kMaxArity>& arguments) const noexcept;
@@ -86,5 +96,7 @@ class EspApi {
 
   static std::vector<ExportDescriptor> BuildCatalog();
 };
+
+static_assert(EspApi::kMaxArity == 5, "EspApi::kMaxArity must be 5");
 
 }  // namespace esptool::esp

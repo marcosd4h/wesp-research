@@ -1,11 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Event:2 (ESP_EVENT_PROPERTY_ID_NTSTATUS) is completion-only; per wesp.sys
+     RuleAction::from_incoming (ID=2975), Action = 2 (NOTIFY_ON_COMPLETION)
+     requires ESP_EVENT_CAPABILITY_NOTIFY_ON_COMPLETION (0x08), which FoCreate
+     (2000, caps_mask=0x1B) exposes while ProcessCreate (1000, caps_mask=0x03)
+     does not. Rule 1 arms completion via notifyOnCompletion="true"; Rule 2
+     evaluates Event:2 == STATUS_SUCCESS (0) in post-create. -->
 <esptool>
   <client name="esptool-filt-ev" altitude="410000"/>
   <rules>
-    <rule name="ev-num" event="ProcessCreate" eventType="1000"
-          lifetime="transient" action="1">
-      <filter type="4" comparand="1" property="2"
-              value="1000"/>
+    <rule name="ev-pre-arm" orderGroup="1"
+          event="FoCreate" eventType="2000"
+          lifetime="transient" notifyOnCompletion="true" action="no-notify">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_ev_ntstatus.txt"/>
+    </rule>
+    <rule name="ev-post-ntstatus" orderGroup="2"
+          event="FoCreate" eventType="2000"
+          lifetime="transient" action="notify-on-completion">
+      <filter type="4" comparand="1" property="2" value="0"/>
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_ev_ntstatus.txt"/>
     </rule>
   </rules>
 </esptool>

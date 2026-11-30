@@ -3,8 +3,9 @@
   <client name="esptool-mon-type0" altitude="388000"/>
   <rules>
     <rule name="process-create-type0" event="ProcessCreate" eventType="1000"
-          lifetime="transient" action="0">
-      <filter type="0"/>
+          lifetime="transient" action="1">
+      <filter type="0" field="OriginalCommandLine" comparand="3"
+              op="contains" value="esptool-type0-pos"/>
     </rule>
   </rules>
 </esptool>

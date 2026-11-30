@@ -2,7 +2,7 @@
 <esptool>
   <client name="esptool-mon-q-file" altitude="386800"/>
   <rules>
-    <rule name="fo-create-query-file" event="FoCreate" eventType="2000"
+    <rule name="fo-open-query-file" event="FoOpen" eventType="2001"
           lifetime="transient" action="0">
       <query kind="file" properties="17"/>
     </rule>

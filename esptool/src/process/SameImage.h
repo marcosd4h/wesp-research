@@ -1,8 +1,11 @@
 #pragma once
 
+#include <Windows.h>
+
 #include <cstdint>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "cli/Options.h"
@@ -28,17 +31,53 @@ struct LaunchOutcome {
   std::string error;
 };
 
+// Parsed Win32 command-line token preserving whether quotes were present.
+struct ParsedCommandToken {
+  std::wstring value;
+  bool was_quoted = false;
+};
+
 // Absolute path of this image via GetModuleFileNameW. Empty on failure.
 [[nodiscard]] std::wstring CurrentImagePath();
 
-// Hardened CreateProcess of this module. Does not interpret --worker or role.
+// Microsoft CommandLineToArgvW-compatible quote escaper for one argument.
+[[nodiscard]] std::wstring QuoteCommandArgument(std::wstring_view argument);
+
+// Tokenizes a raw Win32 command line (starting with argv[0]) using exact
+// CommandLineToArgvW backslash/quote rules.
+[[nodiscard]] std::vector<ParsedCommandToken> TokenizeWin32CommandLine(
+    std::wstring_view command_line);
+
+// Splices `--worker-stage <stage>`, `--no-elevate`, and `extra_flags` strictly
+// before the first standalone unquoted `--` token in `command_line`, preserving
+// exact Win32 argument quoting.
+[[nodiscard]] std::wstring SpliceWorkerCommandLine(
+    std::wstring_view command_line, std::wstring_view worker_stage = L"worker",
+    std::span<const std::wstring> extra_flags = {});
+
+// Builds the deduplicated worker argument vector from parsed `Options`,
+// splicing `--worker-stage <stage>` and `--no-elevate` strictly before the
+// first `--` token.
+[[nodiscard]] std::vector<std::wstring> BuildWorkerArguments(
+    const cli::Options& options, std::wstring_view worker_stage = L"worker");
+
+// Validates each candidate std HANDLE (`!= nullptr`, `!= INVALID_HANDLE_VALUE`,
+// `GetHandleInformation` succeeds), optionally marks `HANDLE_FLAG_INHERIT`, and
+// deduplicates identical HANDLE values (e.g. `hStdOutput == hStdError` under
+// `2>&1`) so `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` never receives duplicates.
+[[nodiscard]] bool CollectUniqueStdHandles(std::span<const HANDLE> candidates,
+                                           bool mark_inheritable,
+                                           std::vector<HANDLE>& out_handles,
+                                           std::string& error);
+
+// Hardened CreateProcess of this module.
 // lpApplicationName is GetModuleFileNameW (absolute, no PATH search).
 [[nodiscard]] LaunchOutcome RunSameImage(
     std::span<const std::wstring> arguments, const LaunchOptions& options = {});
 
 // Parent hop. Takes Options so a tokens-only call does not compile.
-// Fails closed if options.worker is already set. Strips every exact --worker
-// from tokens and prepends one --worker at the front, then waits infinitely.
+// Fails closed if options.worker is already set. Splices `--worker-stage worker`
+// and `--no-elevate` strictly before `--`, then waits infinitely.
 [[nodiscard]] LaunchOutcome LaunchWorker(const cli::Options& options);
 
 }  // namespace esptool::process

@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises all 5 ESP_CONTEXT_KEY_OPERATION values (1=create,
+  2=create-or-replace, 3=create-if-not-found, 4=remove, 5=modify with add)
+  across both client and process (event-object) context targets, plus
+  context:<key> property queries and filter evaluation.
+-->
+<esptool>
+  <client name="esptool-ctx-ops-1to5" altitude="412145"/>
+  <rules>
+    <rule name="ctx-seed-op1-op2" orderGroup="1"
+          event="FoCreate" eventType="2000"
+          lifetime="transient" action="no-notify">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_ctx_op1.txt"/>
+      <context-write target="client" key="55" lifetime="client-session"
+                     op="create" valueType="integer" value="10"/>
+      <context-write target="client" key="56" lifetime="client-session"
+                     op="create-or-replace" valueType="integer" value="99"/>
+      <context-write target="process" key="55" lifetime="client-session"
+                     op="create-or-replace" valueType="integer" value="10"/>
+    </rule>
+    <rule name="ctx-mutate-op3-op4-op5" orderGroup="2"
+          event="FoCreate" eventType="2000"
+          lifetime="transient" action="no-notify">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_ctx_op2.txt"/>
+      <context-write target="client" key="55" lifetime="client-session"
+                     op="create-if-not-found" valueType="integer" value="999"/>
+      <context-write target="client" key="55" lifetime="client-session"
+                     op="modify" transform="add" valueType="integer" value="5"/>
+      <context-write target="client" key="56" lifetime="client-session"
+                     op="remove"/>
+      <context-write target="process" key="55" lifetime="client-session"
+                     op="modify" transform="add" valueType="integer" value="5"/>
+    </rule>
+    <rule name="ctx-verify-and-query" orderGroup="3"
+          event="FoCreate" eventType="2000"
+          lifetime="transient" action="notify">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_ctx_op3.txt"/>
+      <filter type="1" comparisonType="1" property="context:55"
+              contextOp="integer" comparand="1" value="15"/>
+      <query kind="client" properties="context:55"/>
+      <query kind="process" properties="6,context:55"/>
+    </rule>
+  </rules>
+</esptool>

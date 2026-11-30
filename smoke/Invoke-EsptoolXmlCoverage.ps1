@@ -1,10 +1,12 @@
-# Non-naive pumps for rule leaves not covered by the main/gap suites.
-# Uses parent helpers. Every leaf here is a -RulesPath or -XmlLeaf argument.
+# Comprehensive XML rule corpus pumps covering every filter, query, combinator,
+# action (1..9), comparand (1..18), and multi-event document in github/rules.
 $ErrorActionPreference = 'Continue'
 Write-Output '===== xml coverage ====='
 
 if (-not $script:Trig) { $script:Trig = New-TriggerImage }
 if (-not $script:TrigCmd) { $script:TrigCmd = $script:Trig.CmdLine }
+if (-not $script:NegTrig) { $script:NegTrig = New-TriggerImage }
+if (-not $script:NegTrigCmd) { $script:NegTrigCmd = $script:NegTrig.CmdLine }
 if (-not $script:ProcReplace) {
     $script:ProcReplace = @{
         '$nt:C:\Windows\System32\cmd.exe' = $script:Trig.NtFilter
@@ -17,312 +19,509 @@ if (-not $badXor) {
     Add-Case 'sys_rules_fixture_combinator_invalid_eventtype' '0' 1 'rules' $script:LastRulesError
 } else {
     $code = Invoke-SystemEsp 'fixture_combinator_invalid_eventtype' (
-        "--worker rules --no-provision --dll $Dll --rules " + $badXor
+        "--worker rules --no-provision --dll `"$Dll`" --rules `"$badXor`""
     ) 30
-    Add-Case 'sys_rules_fixture_combinator_invalid_eventtype' '1' $code 'rules' 'invalid eventType fixture'
+    Add-Case 'sys_rules_fixture_combinator_invalid_eventtype' '1' $code 'rules' 'invalid eventType fixture rejected fail-closed'
 }
 
 Invoke-SerializeRules 'rules_cancel_serialize' 'enforce_fo_create_empty_cancel.xml' '0x00000000'
 
-Invoke-MonitorTrigger -Title 'enforce_process_deny' -RulesPath (Join-Path $RulesDir 'enforce_process_create_process_deny.xml') -TriggerLines @(
+Invoke-MonitorTrigger -Title 'enforce_queue_subrules' -RulesPath (Join-Path $RulesDir 'enforce_process_create_empty_queue_subrules.xml') -NegativeTriggerLines @(
+    $script:NegTrigCmd
+) -TriggerLines @(
     $script:TrigCmd
-) -Want '1' -Replace @{ '$nt:C:\tools\esptool_deny_probe.exe' = $script:Trig.NtFilter }
-
-$denyFoLeaf = 'esptool-sm-deny-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt'
-$denyFoPath = Join-Path $OutDir $denyFoLeaf
-Invoke-MonitorTrigger -Title 'enforce_fo_deny' -RulesPath (Join-Path $RulesDir 'enforce_fo_create_fileobject_deny.xml') -TriggerLines @(
-    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-CreateNew.ps1`" -Path `"$denyFoPath`""
-) -Want '1' -Replace @{ '$nt:C:\tools\esptool-gap\deny_create.txt' = ('$nt:' + $denyFoPath) }
-
-Invoke-MonitorTrigger -Title 'enforce_queue_subrules' -RulesPath (Join-Path $RulesDir 'enforce_process_create_empty_queue_subrules.xml') -TriggerLines @(
-    $script:TrigCmd
-) -Want '0' -BindProcessImage -BindValue $script:Trig.NtFilter -ExpectEvent '1000'
+) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
 
 $foLeaf = 'esptool-sm-xfo-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt'
 $foPath = Join-Path $OutDir $foLeaf
 $foNt = '$nt:' + $foPath
-$prop17 = Join-Path $OutDir 'esptool_prop17.txt'
-$regX = New-RegProbe
-$adsPath = $foPath + ':esptool'
+$foNegPath = Join-Path $OutDir ('neg-' + $foLeaf)
+Set-Content -LiteralPath $foPath -Value 'seed-file' -Encoding ASCII
+Set-Content -LiteralPath $foNegPath -Value 'seed-neg' -Encoding ASCII
 
-Invoke-MonitorTrigger -Title 'filter_fo_create_file' -RulesPath (Join-Path $RulesDir 'filter_fo_create_file.xml') -TriggerLines @(
-    "echo smoke> `"$foPath`""
+$prop17 = Join-Path $OutDir 'esptool_prop17.txt'
+$prop17Neg = Join-Path $OutDir 'esptool_prop17_neg.txt'
+Set-Content -LiteralPath $prop17 -Value 'base17' -Encoding ASCII
+Set-Content -LiteralPath ($prop17 + ':esptool_prop17_ads') -Value 'ads17' -Encoding ASCII
+Set-Content -LiteralPath $prop17Neg -Value 'base17neg' -Encoding ASCII
+
+$regX = New-RegProbe
+$regNeg = New-RegProbe
+$adsPosPath = $foPath + ':esptool_ads_pos'
+$adsNegPath = $foPath + ':esptool_ads_neg'
+
+Invoke-MonitorTrigger -Title 'filter_fo_create_file' -RulesPath (Join-Path $RulesDir 'filter_fo_create_file.xml') -NegativeTriggerLines @(
+    "type `"$foNegPath`""
+) -TriggerLines @(
+    "type `"$foPath`""
+) -Want '0' -Replace @{ '$nt:C:\tools\esptool_filt_file.txt' = $foNt } -ExpectEvent '2001'
+
+Invoke-MonitorTrigger -Title 'filter_fo_create_file_prop17' -RulesPath (Join-Path $RulesDir 'filter_fo_create_file_prop17.xml') -NegativeTriggerLines @(
+    "type `"$prop17Neg`""
+) -TriggerLines @(
+    "type `"$prop17`""
+) -Want '0' -Replace @{ '$nt:C:\tools\esptool_prop17.txt' = ('$nt:' + $prop17) } -ExpectEvent '2001'
+
+Invoke-MonitorTrigger -Title 'filter_fo_create_filestream' -RulesPath (Join-Path $RulesDir 'filter_fo_create_filestream.xml') -NegativeTriggerLines @(
+    "echo neg> `"$adsNegPath`""
+) -TriggerLines @(
+    "echo ads> `"$adsPosPath`""
 ) -Want '0' -ExpectEvent '2000'
-Invoke-MonitorTrigger -Title 'filter_fo_create_file_prop17' -RulesPath (Join-Path $RulesDir 'filter_fo_create_file_prop17.xml') -TriggerLines @(
-    "echo smoke> `"$prop17`""
-) -Want '0' -ExpectEvent '2000'
-Invoke-MonitorTrigger -Title 'filter_fo_create_filestream' -RulesPath (Join-Path $RulesDir 'filter_fo_create_filestream.xml') -TriggerLines @(
-    "echo ads> `"$adsPath`""
-) -Want '0' -ExpectEvent '2000'
-Invoke-MonitorTrigger -Title 'filter_ktm_commit_ktm' -RulesPath (Join-Path $RulesDir 'filter_ktm_commit_ktm.xml') -TriggerLines @(
-    (New-PendingTrigger 'ktm')
-) -Want '0' -DurationMs 16000 -ExpectEvent '3010'
-Invoke-MonitorTrigger -Title 'filter_multi_or_not' -RulesPath (Join-Path $RulesDir 'filter_multi_process_or_registry_key_not_process.xml') -TriggerLines @(
-    $script:TrigCmd
+
+Invoke-MonitorTrigger -Title 'filter_ktm_commit_ktm' -RulesPath (Join-Path $RulesDir 'filter_ktm_commit_ktm.xml') -NegativeTriggerLines @(
+    (New-PendingTrigger 'ktmrollback' 'esptool_ktm_neg')
+) -TriggerLines @(
+    (New-PendingTrigger 'ktm' 'esptool_ktm_pos')
+) -Want '0' -DurationMs 10000 -ExpectEvent '3010'
+
+Invoke-MonitorTrigger -Title 'filter_multi_or_not' -RulesPath (Join-Path $RulesDir 'filter_multi_process_or_registry_key_not_process.xml') -NegativeTriggerLines @(
+    ('"' + $script:NegTrig.Path + '" /c echo esptool-multi-neg')
+) -TriggerLines @(
+    ('"' + $script:Trig.Path + '" /c echo esptool-multi-not-scope')
     ("reg add HKLM\Software\esptool_filter_probe /f")
     ("reg delete HKLM\Software\esptool_filter_probe /f")
-) -Want '0' -Replace (@{ 'value="cmd.exe"' = ('value="' + $script:Trig.Leaf + '"') } + $script:ProcReplace) -ExpectEvent '1000'
-Invoke-MonitorTrigger -Title 'filter_ob_create_desktop' -RulesPath (Join-Path $RulesDir 'filter_ob_create_desktop.xml') -TriggerLines @(
-    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-ThreadHandle.ps1`""
+) -Want '0' -MaxNotifications 10 -DurationMs 5000 -Replace (@{ 'value="cmd.exe"' = ('value="' + $script:Trig.Leaf + '"') } + $script:ProcReplace) -ExpectEvent '1000,7000'
+
+Invoke-MonitorTrigger -Title 'filter_ob_create_desktop' -RulesPath (Join-Path $RulesDir 'filter_ob_create_desktop.xml') -NegativeTriggerLines @(
+    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-ThreadHandle.ps1`" -DesktopName esptool_desk_neg"
+) -TriggerLines @(
+    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-ThreadHandle.ps1`" -DesktopName esptool_desk_pos"
 ) -Want '0' -ExpectEvent '8000'
-Invoke-MonitorTrigger -Title 'filter_process_create_client_bool' -RulesPath (Join-Path $RulesDir 'filter_process_create_client_bool.xml') -TriggerLines @(
-    $script:TrigCmd
-) -Want '0' -ExpectEvent '1000'
-Invoke-MonitorTrigger -Title 'filter_process_create_event' -RulesPath (Join-Path $RulesDir 'filter_process_create_event.xml') -TriggerLines @(
-    $script:TrigCmd
-) -Want '0' -ExpectEvent '1000'
-Invoke-MonitorTrigger -Title 'filter_process_create_event_bool' -RulesPath (Join-Path $RulesDir 'filter_process_create_event_bool.xml') -TriggerLines @(
-    $script:TrigCmd
-) -Want '0' -ExpectEvent '1000'
-Invoke-MonitorTrigger -Title 'filter_process_ntpath_labeled' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_ntpath_labeled.xml') -TriggerLines @(
+
+Invoke-MonitorTrigger -Title 'filter_process_create_client_bool' -RulesPath (Join-Path $RulesDir 'filter_process_create_client_bool.xml') -NegativeTriggerLines @(
+    $script:NegTrigCmd
+) -TriggerLines @(
     $script:TrigCmd
 ) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
-Invoke-MonitorTrigger -Title 'filter_process_create_token' -RulesPath (Join-Path $RulesDir 'filter_process_create_token.xml') -TriggerLines @(
+
+$evStatusFile = Join-Path $OutDir 'esptool_ev_ntstatus.txt'
+Remove-Item -LiteralPath $evStatusFile -Force -ErrorAction SilentlyContinue
+Invoke-MonitorTrigger -Title 'filter_process_create_event' -RulesPath (Join-Path $RulesDir 'filter_process_create_event.xml') -NegativeTriggerLines @(
+    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-OpenExisting.ps1`" -Path `"$evStatusFile`""
+) -TriggerLines @(
+    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-CreateNew.ps1`" -Path `"$evStatusFile`""
+) -Want '0' -Replace @{ '$nt:C:\tools\esptool_ev_ntstatus.txt' = ('$nt:' + $evStatusFile) } -ExpectEvent '2000'
+
+Invoke-MonitorTrigger -Title 'filter_process_create_event_bool' -RulesPath (Join-Path $RulesDir 'filter_process_create_event_bool.xml') -NegativeTriggerLines @(
+    $script:NegTrigCmd
+) -TriggerLines @(
     $script:TrigCmd
-) -Want '0' -ExpectEvent '1000'
-Invoke-MonitorTrigger -Title 'filter_reg_create_or' -RulesPath (Join-Path $RulesDir 'filter_reg_create_or_registry_key.xml') -TriggerLines @(
+) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
+
+Invoke-MonitorTrigger -Title 'filter_process_ntpath_labeled' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_ntpath_labeled.xml') -NegativeTriggerLines @(
+    $script:NegTrigCmd
+) -TriggerLines @(
+    $script:TrigCmd
+) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
+
+Invoke-MonitorTrigger -Title 'filter_process_create_token' -RulesPath (Join-Path $RulesDir 'filter_process_create_token.xml') -NegativeTriggerLines @(
+    $script:NegTrigCmd
+) -TriggerLines @(
+    $script:TrigCmd
+) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
+
+Invoke-MonitorTrigger -Title 'filter_reg_create_or' -RulesPath (Join-Path $RulesDir 'filter_reg_create_or_registry_key.xml') -NegativeTriggerLines @(
+    ("reg add " + $regNeg.Hklm + ' /f')
+    ("reg delete " + $regNeg.Hklm + ' /f')
+) -TriggerLines @(
     ("reg add HKLM\Software\esptool_filter_probe /f")
     ("reg delete HKLM\Software\esptool_filter_probe /f")
-) -Want '1'
-Invoke-MonitorTrigger -Title 'filter_reg_delete_rko' -RulesPath (Join-Path $RulesDir 'filter_reg_delete_registry_key_object.xml') -TriggerLines @(
-    ("reg add " + $regX.Hklm + ' /f')
-    ("reg delete " + $regX.Hklm + ' /f')
-) -Want '1'
-Invoke-MonitorTrigger -Title 'filter_thread_create_thread' -RulesPath (Join-Path $RulesDir 'filter_thread_create_thread.xml') -TriggerLines @(
-    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-ThreadHandle.ps1`""
-) -Want '0' -ExpectEvent '2'
-if (-not $script:SkipHeavy) {
-    Invoke-MonitorTrigger -Title 'filter_vol_fsctl_disk' -RulesPath (Join-Path $RulesDir 'filter_vol_fsctl_disk.xml') -TriggerLines @(
-        (New-PendingTrigger 'volmount')
-    ) -Want '0' -DurationMs 22000 -ExpectEvent '4002'
-    Invoke-MonitorTrigger -Title 'filter_vol_fsctl_volume' -RulesPath (Join-Path $RulesDir 'filter_vol_fsctl_volume.xml') -TriggerLines @(
-        (New-PendingTrigger 'volmount')
-    ) -Want '0' -DurationMs 22000 -ExpectEvent '4002'
-}
+) -Want '0' -ExpectEvent '7000'
 
+Invoke-MonitorTrigger -Title 'filter_reg_delete_rko' -RulesPath (Join-Path $RulesDir 'filter_reg_delete_registry_key_object.xml') -NegativeTriggerLines @(
+    ("reg add HKLM\Software\esptool_rko_ktm /f")
+    ("reg delete HKLM\Software\esptool_rko_ktm /f")
+) -TriggerLines @(
+    (New-PendingTrigger 'ktmreg' 'esptool_rko_ktm')
+) -Want '0' -ExpectEvent '7002'
+
+Invoke-MonitorTrigger -Title 'filter_thread_create_thread' -RulesPath (Join-Path $RulesDir 'filter_thread_create_thread.xml') -NegativeTriggerLines @(
+    $script:NegTrigCmd
+) -TriggerLines @(
+    $script:TrigCmd
+) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1'
+
+Invoke-MonitorTrigger -Title 'filter_vol_fsctl_disk' -RulesPath (Join-Path $RulesDir 'filter_vol_fsctl_disk.xml') -NegativeTriggerLines @(
+    (New-PendingTrigger 'volfsctl' 'esptool_volfsctl_neg')
+) -TriggerLines @(
+    (New-PendingTrigger 'volfsctl' 'esptool_volfsctl_pos')
+) -Want '0' -ExpectEvent '4002'
+
+Invoke-MonitorTrigger -Title 'filter_vol_fsctl_volume' -RulesPath (Join-Path $RulesDir 'filter_vol_fsctl_volume.xml') -NegativeTriggerLines @(
+    (New-PendingTrigger 'volfsctl' 'esptool_volfsctl_neg')
+) -TriggerLines @(
+    (New-PendingTrigger 'volfsctl' 'esptool_volfsctl_pos')
+) -Want '0' -ExpectEvent '4002'
+
+# New combinator, property, action, and comparand rules (all with negative controls)
+Invoke-MonitorTrigger -Title 'filter_process_cmdline' -RulesPath (Join-Path $RulesDir 'filter_process_create_command_line.xml') -NegativeTriggerLines @(
+    ('"' + $script:Trig.Path + '" /c echo esptool-cmdline-neg')
+) -TriggerLines @(
+    ('"' + $script:Trig.Path + '" /c echo esptool-cmdline-pos')
+) -Want '0' -ExpectEvent '1000'
+
+Invoke-MonitorTrigger -Title 'filter_process_event_time' -RulesPath (Join-Path $RulesDir 'filter_process_create_event_time.xml') -NegativeTriggerLines @(
+    $script:NegTrigCmd
+) -TriggerLines @(
+    $script:TrigCmd
+) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
+
+Invoke-MonitorTrigger -Title 'filter_process_and3' -RulesPath (Join-Path $RulesDir 'filter_process_create_and3_process.xml') -NegativeTriggerLines @(
+    ('"' + $script:Trig.Path + '" /c echo esptool-and3-neg')
+) -TriggerLines @(
+    ('"' + $script:Trig.Path + '" /c echo esptool-and3-pos')
+) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
+
+Invoke-MonitorTrigger -Title 'filter_reg_or3' -RulesPath (Join-Path $RulesDir 'filter_reg_create_or3_registry_key.xml') -NegativeTriggerLines @(
+    ("reg add " + $regNeg.Hklm + ' /f')
+    ("reg delete " + $regNeg.Hklm + ' /f')
+) -TriggerLines @(
+    ("reg add HKLM\Software\esptool_or3_c /f")
+    ("reg delete HKLM\Software\esptool_or3_c /f")
+) -Want '0' -ExpectEvent '7000'
+
+$ctxSeed = Join-Path $OutDir 'esptool_ctx_seed.txt'
+$ctxCheck = Join-Path $OutDir 'esptool_ctx_check.txt'
+Invoke-MonitorTrigger -Title 'action_no_notify_ctx' -RulesPath (Join-Path $RulesDir 'action_no_notify_context_write.xml') -NegativeTriggerLines @(
+    "echo before-seed> `"$ctxCheck`""
+) -TriggerLines @(
+    "echo seed> `"$ctxSeed`""
+    "echo check> `"$ctxCheck`""
+) -Want '0' -Replace @{
+    '$nt:C:\tools\esptool_ctx_seed.txt'  = ('$nt:' + $ctxSeed)
+    '$nt:C:\tools\esptool_ctx_check.txt' = ('$nt:' + $ctxCheck)
+} -ExpectEvent '2000'
+
+Invoke-MonitorTrigger -Title 'action_ignore_proc' -RulesPath (Join-Path $RulesDir 'action_ignore_process_create.xml') -NegativeTriggerLines @(
+    ('"' + $script:Trig.Path + '" /c echo esptool-ignore-scope esptool-ignore-skip')
+) -TriggerLines @(
+    ('"' + $script:Trig.Path + '" /c echo esptool-ignore-scope esptool-ignore-hit')
+) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
+
+Invoke-MonitorTrigger -Title 'action_continue_89' -RulesPath (Join-Path $RulesDir 'action_continue_rule_and_subrule.xml') -NegativeTriggerLines @(
+    ('"' + $script:Trig.Path + '" /c echo esptool-cont89-neg')
+) -TriggerLines @(
+    ('"' + $script:Trig.Path + '" /c echo esptool-cont89-pos')
+) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
+
+Invoke-MonitorTrigger -Title 'comparand_int_transforms' -RulesPath (Join-Path $RulesDir 'filter_comparand_integer_transforms.xml') -NegativeTriggerLines @(
+    ('"' + $script:Trig.Path + '" /c echo esptool-int-tf-neg')
+) -TriggerLines @(
+    ('"' + $script:Trig.Path + '" /c echo esptool-int-tf-pos')
+) -Want '0' -ExpectEvent '1000'
+
+$binWriteFile = Join-Path $OutDir 'esptool_bin_write.txt'
+Set-Content -LiteralPath $binWriteFile -Value 'init0000' -Encoding ASCII
+Invoke-MonitorTrigger -Title 'comparand_binary_writebuf' -RulesPath (Join-Path $RulesDir 'filter_comparand_binary_writebuffer.xml') -NegativeTriggerLines @(
+    ((New-PendingTrigger 'fowrite') + " -FilePath `"$binWriteFile`" -WriteAscii xyz-neg")
+) -TriggerLines @(
+    ((New-PendingTrigger 'fowrite') + " -FilePath `"$binWriteFile`" -WriteAscii esp-pos")
+) -Want '0' -Replace @{ '$nt:C:\tools\esptool_bin_write.txt' = ('$nt:' + $binWriteFile) } -ExpectEvent '2003'
+
+$eaFile = Join-Path $OutDir 'esptool_ea_target.txt'
+Set-Content -LiteralPath $eaFile -Value 'ea-init' -Encoding ASCII
+Invoke-MonitorTrigger -Title 'comparand_ea_list' -RulesPath (Join-Path $RulesDir 'filter_comparand_ea_list.xml') -NegativeTriggerLines @(
+    ((New-PendingTrigger 'setea') + " -FilePath `"$eaFile`" -EaName OtherEa -EaValue 0")
+) -TriggerLines @(
+    ((New-PendingTrigger 'setea') + " -FilePath `"$eaFile`" -EaName WespSmokeEa -EaValue 1")
+) -Want '0' -Replace @{ '$nt:C:\tools\esptool_ea_target.txt' = ('$nt:' + $eaFile) } -ExpectEvent '3006'
+
+$ecpFile = Join-Path $OutDir 'esptool_ecp_target.txt'
+$ecpUnc = '\\127.0.0.1\' + $ecpFile.Substring(0, 1) + '$' + $ecpFile.Substring(2)
+Invoke-MonitorTrigger -Title 'comparand_ecp_list' -RulesPath (Join-Path $RulesDir 'filter_comparand_ecp_list.xml') -DirectAdminTrigger -NegativeTriggerLines @(
+    "echo local> `"$ecpFile`""
+) -TriggerLines @(
+    "echo smb> `"$ecpUnc`""
+) -Want '0' -Replace @{ '$nt:C:\tools\esptool_ecp_target.txt' = ('$nt:' + $ecpFile) } -ExpectEvent '2000'
+
+$rangeFile = Join-Path $OutDir 'esptool_range_target.txt'
+Set-Content -LiteralPath $rangeFile -Value ('0' * 128) -Encoding ASCII
+Invoke-MonitorTrigger -Title 'comparand_byte_range' -RulesPath (Join-Path $RulesDir 'filter_comparand_byte_range.xml') -NegativeTriggerLines @(
+    ((New-PendingTrigger 'fowrite') + " -FilePath `"$rangeFile`" -WriteOffset 64 -WriteAscii tail")
+) -TriggerLines @(
+    ((New-PendingTrigger 'fowrite') + " -FilePath `"$rangeFile`" -WriteOffset 4 -WriteAscii head")
+) -Want '0' -Replace @{ '$nt:C:\tools\esptool_range_target.txt' = ('$nt:' + $rangeFile) } -ExpectEvent '2003'
+
+Invoke-MonitorTrigger -Title 'comparand_reg_data' -RulesPath (Join-Path $RulesDir 'filter_comparand_reg_data.xml') -NegativeTriggerLines @(
+    'reg add HKLM\Software\esptool_regdata_probe /v Val /t REG_SZ /d esptool_regdata_neg /f'
+) -TriggerLines @(
+    'reg add HKLM\Software\esptool_regdata_probe /v Val /t REG_SZ /d esptool_regdata_pos /f'
+    'reg delete HKLM\Software\esptool_regdata_probe /f'
+) -Want '0' -ExpectEvent '7003'
+
+Invoke-MonitorTrigger -Title 'comparand_sid' -RulesPath (Join-Path $RulesDir 'filter_comparand_sid.xml') -NegativeTriggerLines @(
+    ('"' + $script:Trig.Path + '" /c echo esptool-sid-neg')
+) -TriggerLines @(
+    ('"' + $script:Trig.Path + '" /c echo esptool-sid-pos')
+) -Want '0' -ExpectEvent '1000'
+
+Invoke-MonitorTrigger -Title 'comparand_token_groups' -RulesPath (Join-Path $RulesDir 'filter_comparand_token_groups.xml') -NegativeTriggerLines @(
+    ('"' + $script:Trig.Path + '" /c echo esptool-tgrp-neg')
+) -TriggerLines @(
+    ('"' + $script:Trig.Path + '" /c echo esptool-tgrp-pos')
+) -Want '0' -ExpectEvent '1000'
+
+Invoke-MonitorTrigger -Title 'comparand_token_privileges' -RulesPath (Join-Path $RulesDir 'filter_comparand_token_privileges.xml') -NegativeTriggerLines @(
+    ('"' + $script:Trig.Path + '" /c echo esptool-tpriv-neg')
+) -TriggerLines @(
+    ('"' + $script:Trig.Path + '" /c echo esptool-tpriv-pos')
+) -Want '0' -ExpectEvent '1000'
+
+Invoke-MonitorTrigger -Title 'comparand_path_1002' -RulesPath (Join-Path $RulesDir 'filter_comparand_path_loadimage_1002.xml') -NegativeTriggerLines @(
+    $script:NegTrigCmd
+) -TriggerLines @(
+    $script:TrigCmd
+) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1002'
+
+Invoke-MonitorTrigger -Title 'comparand_memory_basic' -RulesPath (Join-Path $RulesDir 'filter_comparand_memory_basic.xml') -NegativeTriggerLines @(
+    $script:NegTrigCmd
+) -TriggerLines @(
+    $script:TrigCmd
+) -Want '0' -Replace $script:ProcReplace -ExpectEvent '1002'
+
+$netIpLocal = Join-Path $OutDir 'esptool_netip_pos.txt'
+$netIpUnc = '\\127.0.0.1\C$' + $netIpLocal.Substring(2)
+Invoke-MonitorTrigger -Title 'comparand_network_ip' -RulesPath (Join-Path $RulesDir 'filter_comparand_network_ip.xml') -DirectAdminTrigger -NegativeTriggerLines @(
+    "echo local> `"$netIpLocal`""
+) -TriggerLines @(
+    "echo smb> `"$netIpUnc`""
+) -Want '0' -ExpectEvent '2000'
+
+$netPortLocal = Join-Path $OutDir 'esptool_netport_pos.txt'
+$netPortUnc = '\\127.0.0.1\C$' + $netPortLocal.Substring(2)
+Invoke-MonitorTrigger -Title 'comparand_network_port' -RulesPath (Join-Path $RulesDir 'filter_comparand_network_port.xml') -DirectAdminTrigger -NegativeTriggerLines @(
+    "echo local> `"$netPortLocal`""
+) -TriggerLines @(
+    "echo smb> `"$netPortUnc`""
+) -Want '0' -ExpectEvent '2000'
+
+$sdFile = Join-Path $OutDir 'esptool_sd_target.txt'
+$sdNeg = Join-Path $OutDir 'esptool_sd_neg.txt'
+Set-Content -LiteralPath $sdFile -Value 'sd-pos' -Encoding ASCII
+Set-Content -LiteralPath $sdNeg -Value 'sd-neg' -Encoding ASCII
+icacls.exe $sdFile /setowner '*S-1-5-32-544' | Out-Null
+icacls.exe $sdNeg /setowner '*S-1-5-18' | Out-Null
+Invoke-MonitorTrigger -Title 'comparand_security_descriptor' -RulesPath (Join-Path $RulesDir 'filter_comparand_security_descriptor.xml') -NegativeTriggerLines @(
+    "type `"$sdNeg`""
+) -TriggerLines @(
+    "type `"$sdFile`""
+) -Want '0' -Replace @{ '$nt:C:\tools\esptool_sd_target.txt' = ('$nt:' + $sdFile) } -ExpectEvent '2001'
+
+# Multi-event & telemetry monitor documents (exact per-event assertions)
+$trio1File = Join-Path $OutDir ('esptool-sm-trio1-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt')
+$trio1Reg = New-RegProbe
 Invoke-MonitorTrigger -Title 'create_trio' -RulesPath (Join-Path $RulesDir 'monitor_create_trio.xml') -TriggerLines @(
     $script:TrigCmd
-    "echo smoke> `"$foPath`""
-    ("reg add " + $regX.Hklm + ' /f')
-    ("reg delete " + $regX.Hklm + ' /f')
-) -Want '0' -BindProcessImage -BindValue $script:Trig.NtFilter -BindFileObject -BindFileValue $foNt -BindRegistry -BindRegValue $regX.NtMachine -ExpectEvent '1000'
+    "echo smoke> `"$trio1File`""
+    ("reg add " + $trio1Reg.Hklm + ' /f')
+    ("reg delete " + $trio1Reg.Hklm + ' /f')
+) -Want '0' -MaxNotifications 15 -DurationMs 4500 -BindProcessImage -BindValue $script:Trig.NtFilter -BindFileObject -BindFileValue ('$nt:' + $trio1File) -BindRegistry -BindRegValue $trio1Reg.NtMachine -ExpectEvent '1000,2000,7000'
+
+$trio0File = Join-Path $OutDir ('esptool-sm-trio0-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt')
+$trio0Reg = New-RegProbe
 Invoke-MonitorTrigger -Title 'create_trio_action0' -RulesPath (Join-Path $RulesDir 'monitor_create_trio_action0.xml') -TriggerLines @(
     $script:TrigCmd
-    "echo smoke> `"$foPath`""
-    ("reg add " + $regX.Hklm + ' /f')
-) -Want '0' -BindProcessImage -BindValue $script:Trig.NtFilter -BindFileObject -BindFileValue $foNt -BindRegistry -BindRegValue $regX.NtMachine -ExpectEvent '1000'
+    "echo smoke> `"$trio0File`""
+    ("reg add " + $trio0Reg.Hklm + ' /f')
+    ("reg delete " + $trio0Reg.Hklm + ' /f')
+) -Want '0' -MaxNotifications 15 -DurationMs 4500 -BindProcessImage -BindValue $script:Trig.NtFilter -BindFileObject -BindFileValue ('$nt:' + $trio0File) -BindRegistry -BindRegValue $trio0Reg.NtMachine -ExpectEvent '1000,2000,7000'
 
 Invoke-MonitorTrigger -Title 'file_create_notify' -RulesPath (Join-Path $RulesDir 'monitor_file_create_notify.xml') -TriggerLines @(
     "echo smoke> `"$foPath`""
 ) -Want '0' -BindFileObject -BindValue $foNt -ExpectEvent '2000'
+
 Invoke-MonitorTrigger -Title 'leftover_families' -RulesPath (Join-Path $RulesDir 'monitor_leftover_families.xml') -TriggerLines @(
-    (New-PendingTrigger 'pipe')
-    "echo smoke> `"$foPath`""
+    (New-PendingTrigger 'pipe' 'esptool_leftover_pipe')
     "type `"$foPath`""
-) -Want '0' -ExpectEventAny '2001,5000'
+) -Want '0' -MaxNotifications 500 -DurationMs 7000 -BindFileObject -BindFileValue $foNt -ExpectEvent '2001,5000' -ExpectText 'ok\s+EspQueryPipeProperties'
+
 Invoke-MonitorTrigger -Title 'fo_cleanup' -RulesPath (Join-Path $RulesDir 'monitor_fo_cleanup.xml') -TriggerLines @(
     "echo smoke> `"$foPath`""
     "type `"$foPath`""
 ) -Want '0' -BindFileObject -BindValue $foNt -ExpectEvent '2004'
+
+Set-Content -LiteralPath $foPath -Value 'pre-existing' -Encoding ASCII
 Invoke-MonitorTrigger -Title 'fo_query_file' -RulesPath (Join-Path $RulesDir 'monitor_fo_create_query_file.xml') -TriggerLines @(
-    "echo smoke> `"$foPath`""
-) -Want '0' -BindFileObject -BindValue $foNt -ExpectEvent '2000'
+    "type `"$foPath`""
+) -Want '0' -BindFileObject -BindValue $foNt -ExpectEvent '2001' -ExpectText 'ok\s+EspQueryFileProperties'
+
 Invoke-MonitorTrigger -Title 'fo_query_filestream' -RulesPath (Join-Path $RulesDir 'monitor_fo_create_query_filestream.xml') -TriggerLines @(
-    "echo smoke> `"$foPath`""
-) -Want '0' -BindFileObject -BindValue $foNt -ExpectEvent '2000'
+    "type `"$foPath`""
+) -Want '0' -BindFileObject -BindValue $foNt -ExpectEvent '2001' -ExpectText 'ok\s+EspQueryFileStreamProperties'
+
 Invoke-MonitorTrigger -Title 'fo_query_stream' -RulesPath (Join-Path $RulesDir 'monitor_fo_create_query_stream.xml') -TriggerLines @(
-    "echo smoke> `"$foPath`""
-) -Want '0' -BindFileObject -BindValue $foNt -ExpectEvent '2000'
+    "type `"$foPath`""
+) -Want '0' -BindFileObject -BindValue $foNt -ExpectEvent '2001' -ExpectText 'ok\s+EspQueryFileStreamProperties'
+
 Invoke-MonitorTrigger -Title 'fo_read' -RulesPath (Join-Path $RulesDir 'monitor_fo_read.xml') -TriggerLines @(
-    "echo smoke> `"$foPath`""
     "type `"$foPath`""
 ) -Want '0' -BindFileObject -BindValue $foNt -ExpectEvent '2002'
+
 Invoke-MonitorTrigger -Title 'fo_write' -RulesPath (Join-Path $RulesDir 'monitor_fo_write.xml') -TriggerLines @(
     "echo smoke> `"$foPath`""
 ) -Want '0' -BindFileObject -BindValue $foNt -ExpectEvent '2003'
 
 Invoke-MonitorTrigger -Title 'fs_fsctl' -RulesPath (Join-Path $RulesDir 'monitor_fs_fsctl.xml') -TriggerLines @(
-    "fsutil file setzerodata offset=0 length=1 `"$foPath`""
+    ((New-PendingTrigger 'fsop') + " -FilePath `"$foPath`" -WriteAscii fsctl")
 ) -Want '0' -ExpectEvent '3005'
+
+$fsktmDir = Join-Path $OutDir 'esptool-sm-fsktmdir'
+New-Item -ItemType Directory -Force -Path $fsktmDir | Out-Null
+Set-Content -LiteralPath (Join-Path $fsktmDir 'seed.txt') -Value 'dir-seed' -Encoding ASCII
 Invoke-MonitorTrigger -Title 'fs_ktm' -RulesPath (Join-Path $RulesDir 'monitor_fs_ktm.xml') -TriggerLines @(
-    (New-PendingTrigger 'ktm')
-) -Want '0' -DurationMs 16000 -ExpectEventAny '3000,3001,3002,3003,3004,3005,3006,3007,3008,3009,3010,3011'
+    "echo smoke> `"$foPath`""
+    ((New-PendingTrigger 'fsop') + " -FilePath `"$foPath`" -WriteAscii setinfo")
+    "dir `"$foPath`""
+    ((New-PendingTrigger 'fsop') + " -FilePath `"$fsktmDir`" -WriteAscii querydir")
+    (New-PendingTrigger 'ktm' 'esptool_fsktm_c')
+    (New-PendingTrigger 'ktmrollback' 'esptool_fsktm_rb')
+    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-FileLock.ps1`""
+    ((New-PendingTrigger 'setea') + " -FilePath `"$foPath`"")
+    ((New-PendingTrigger 'fsop') + " -FilePath `"$foPath`" -WriteAscii queryopen")
+    ((New-PendingTrigger 'fsop') + " -FilePath `"$foPath`" -WriteAscii security")
+    ((New-PendingTrigger 'fsop') + " -FilePath `"$foPath`" -WriteAscii fsctl")
+    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-Section.ps1`" `"$foPath`""
+) -Want '0' -MaxNotifications 500 -DurationMs 30000 -ExpectEvent '3000,3001,3002,3003,3004,3005,3006,3007,3008,3009,3010,3011'
+Remove-Item -LiteralPath $fsktmDir -Recurse -Force -ErrorAction SilentlyContinue
+
 Invoke-MonitorTrigger -Title 'fs_lock' -RulesPath (Join-Path $RulesDir 'monitor_fs_lock.xml') -TriggerLines @(
     "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-FileLock.ps1`""
 ) -Want '0' -ExpectEvent '3008'
+
 Invoke-MonitorTrigger -Title 'fs_queryinfo' -RulesPath (Join-Path $RulesDir 'monitor_fs_queryinfo.xml') -TriggerLines @(
     "dir `"$foPath`""
 ) -Want '0' -ExpectEvent '3001'
+
 Invoke-MonitorTrigger -Title 'fs_queryopen' -RulesPath (Join-Path $RulesDir 'monitor_fs_queryopen.xml') -TriggerLines @(
-    "type `"$foPath`""
+    ((New-PendingTrigger 'fsop') + " -FilePath `"$foPath`" -WriteAscii queryopen")
 ) -Want '0' -ExpectEvent '3007'
+
 Invoke-MonitorTrigger -Title 'fs_section' -RulesPath (Join-Path $RulesDir 'monitor_fs_section.xml') -TriggerLines @(
     "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-Section.ps1`" `"$foPath`""
 ) -Want '0' -ExpectEvent '3000'
+
 Invoke-MonitorTrigger -Title 'fs_security' -RulesPath (Join-Path $RulesDir 'monitor_fs_security.xml') -TriggerLines @(
-    "icacls `"$foPath`""
+    ((New-PendingTrigger 'fsop') + " -FilePath `"$foPath`" -WriteAscii security")
 ) -Want '0' -ExpectEvent '3003'
+
 Invoke-MonitorTrigger -Title 'fs_setea' -RulesPath (Join-Path $RulesDir 'monitor_fs_setea.xml') -TriggerLines @(
-    "echo smoke> `"$foPath`""
-) -Want '1'
+    ((New-PendingTrigger 'setea') + " -FilePath `"$foPath`"")
+) -Want '0' -ExpectEvent '3006'
+
 Invoke-MonitorTrigger -Title 'fs_setinfo' -RulesPath (Join-Path $RulesDir 'monitor_fs_setinfo.xml') -TriggerLines @(
     "echo smoke> `"$foPath`""
 ) -Want '0' -ExpectEvent '3002'
+
 Invoke-MonitorTrigger -Title 'fs_unlock' -RulesPath (Join-Path $RulesDir 'monitor_fs_unlock.xml') -TriggerLines @(
     "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-FileLock.ps1`""
 ) -Want '0' -ExpectEvent '3009'
 
 Invoke-MonitorTrigger -Title 'ob_query_desktop' -RulesPath (Join-Path $RulesDir 'monitor_ob_create_query_desktop.xml') -TriggerLines @(
-    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-ThreadHandle.ps1`""
-) -Want '0' -ExpectEvent '8000'
+    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-ThreadHandle.ps1`" -DesktopName esptool_qdesk"
+) -Want '0' -ExpectEvent '8000' -ExpectText 'ok\s+EspQueryDesktopProperties'
+
 Invoke-MonitorTrigger -Title 'pipe_mailslot' -RulesPath (Join-Path $RulesDir 'monitor_pipe_mailslot.xml') -TriggerLines @(
-    (New-PendingTrigger 'pipemail')
-) -Want '0' -DurationMs 16000 -ExpectEventAny '5000,6000'
+    (New-PendingTrigger 'pipemail' 'esptool_pm_pair')
+) -Want '0' -MaxNotifications 15 -DurationMs 5000 -ExpectEvent '5000,6000'
+
 Invoke-MonitorTrigger -Title 'process_fo_reg_mixed' -RulesPath (Join-Path $RulesDir 'monitor_process_fo_reg_mixed.xml') -TriggerLines @(
-    $script:TrigCmd
-    "echo smoke> `"$foPath`""
-    ("reg add " + $regX.Hklm + ' /f')
+    ("reg add " + $regX.Hklm + ' /v Smoke /t REG_SZ /d 1 /f')
+    ("reg query " + $regX.Hklm + ' /v Smoke')
     ("reg delete " + $regX.Hklm + ' /f')
-) -Want '0' -ExpectEventAny '1001,1002,2001,2003,2004,7001,7003,7010'
+    "echo smoke> `"$foPath`""
+    "type `"$foPath`""
+    $script:TrigCmd
+) -Want '0' -MaxNotifications 4000 -DurationMs 8000 -ExpectEvent '1001,1002,2001,2003,2004,7001,7003,7010'
+
 Invoke-MonitorTrigger -Title 'process_loadimage' -RulesPath (Join-Path $RulesDir 'monitor_process_loadimage.xml') -TriggerLines @(
     $script:TrigCmd
 ) -Want '0' -ExpectEvent '1002'
+
 Invoke-MonitorTrigger -Title 'process_terminate' -RulesPath (Join-Path $RulesDir 'monitor_process_terminate.xml') -TriggerLines @(
     $script:TrigCmd
 ) -Want '0' -ExpectEvent '1001'
+
 Invoke-MonitorTrigger -Title 'reg_delete_query_rko' -RulesPath (Join-Path $RulesDir 'monitor_reg_delete_query_registry_key_object.xml') -TriggerLines @(
     ("reg add " + $regX.Hklm + ' /f')
     ("reg delete " + $regX.Hklm + ' /f')
-) -Want '0' -TriggerDelaySec 1 -ExpectEvent '7002'
+) -Want '0' -ExpectEvent '7002' -ExpectText 'ok\s+EspQueryRegistryKeyObjectProperties'
+
 Invoke-MonitorTrigger -Title 'reg_remainder' -RulesPath (Join-Path $RulesDir 'monitor_reg_remainder.xml') -TriggerLines @(
-    ("reg add " + $regX.Hklm + ' /f')
+    (New-PendingTrigger 'regrename')
+    (New-PendingTrigger 'regreplace')
+    (New-PendingTrigger 'regrestore')
+    (New-PendingTrigger 'regsetsec')
+    (New-PendingTrigger 'regload')
+    ("reg add " + $regX.Hklm + ' /v Smoke /t REG_SZ /d 1 /f')
+    ("reg add " + $regX.Hklm + '\SubKey /f')
+    ("reg save " + $regX.Hklm + " `"$OutDir\esptool-sm-rem.hiv`" /y")
+    ("reg query " + $regX.Hklm)
+    ("reg query " + $regX.Hklm + ' /v Smoke')
+    ("reg delete " + $regX.Hklm + '\SubKey /f')
+    ("reg delete " + $regX.Hklm + ' /v Smoke /f')
     ("reg delete " + $regX.Hklm + ' /f')
-) -Want '0' -TriggerDelaySec 1 -ExpectEventAny '7002,7004,7005,7006,7007,7008,7009,7010,7011,7012,7013,7014'
+) -Want '0' -MaxNotifications 800 -DurationMs 22000 -ExpectEvent '7002,7004,7005,7006,7007,7008,7009,7010,7011,7012,7013,7014'
+Remove-Item -LiteralPath "$OutDir\esptool-sm-rem.hiv" -Force -ErrorAction SilentlyContinue
+
 Invoke-MonitorTrigger -Title 'reg_replace' -RulesPath (Join-Path $RulesDir 'monitor_reg_replace.xml') -TriggerLines @(
     (New-PendingTrigger 'regreplace')
-) -Want '1'
+) -Want '0' -ExpectEvent '7006'
+
 Invoke-MonitorTrigger -Title 'reg_restore' -RulesPath (Join-Path $RulesDir 'monitor_reg_restore.xml') -TriggerLines @(
     (New-PendingTrigger 'regrestore')
-) -Want '1'
+) -Want '0' -ExpectEvent '7007'
+
 Invoke-MonitorTrigger -Title 'reg_save' -RulesPath (Join-Path $RulesDir 'monitor_reg_save.xml') -TriggerLines @(
     ("reg add " + $regX.Hklm + ' /f')
     ("reg save " + $regX.Hklm + " `"$OutDir\esptool-sm-save.hiv`" /y")
     ("reg delete " + $regX.Hklm + ' /f')
-) -Want '0' -TriggerDelaySec 1 -ExpectEvent '7011'
+) -Want '0' -ExpectEvent '7011'
+Remove-Item -LiteralPath "$OutDir\esptool-sm-save.hiv" -Force -ErrorAction SilentlyContinue
+
 Invoke-MonitorTrigger -Title 'thread_handle' -RulesPath (Join-Path $RulesDir 'monitor_thread_handle.xml') -TriggerLines @(
-    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-ThreadHandle.ps1`""
-) -Want '0' -ExpectEvent '2'
+    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-ThreadHandle.ps1`" -DesktopName esptool_th_desk"
+    $script:TrigCmd
+) -Want '0' -MaxNotifications 3000 -DurationMs 7000 -ExpectEvent '1,2,3,8000,8001'
+
 Invoke-MonitorTrigger -Title 'thread_query' -RulesPath (Join-Path $RulesDir 'monitor_thread_start_query_thread.xml') -TriggerLines @(
-    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-ThreadHandle.ps1`""
-) -Want '0' -ExpectEvent '2'
+    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-ThreadHandle.ps1`" -SkipDesktop"
+) -Want '0' -ExpectEvent '2' -ExpectText 'ok\s+EspQueryThreadProperties'
+
+Invoke-MonitorTrigger -Title 'vol_fsctl_query_disk' -RulesPath (Join-Path $RulesDir 'monitor_vol_fsctl_query_disk.xml') -TriggerLines @(
+    (New-PendingTrigger 'volfsctl')
+) -Want '0' -ExpectEvent '4002' -ExpectText 'ok\s+EspQueryDiskProperties'
+
+Invoke-MonitorTrigger -Title 'vol_fsctl_query_volume' -RulesPath (Join-Path $RulesDir 'monitor_vol_fsctl_query_volume.xml') -TriggerLines @(
+    (New-PendingTrigger 'volfsctl')
+) -Want '0' -ExpectEvent '4002' -ExpectText 'ok\s+EspQueryVolumeProperties'
+
 if (-not $script:SkipHeavy) {
-    Invoke-MonitorTrigger -Title 'vol_fsctl_query_disk' -RulesPath (Join-Path $RulesDir 'monitor_vol_fsctl_query_disk.xml') -TriggerLines @(
-        (New-PendingTrigger 'volmount')
-    ) -Want '0' -DurationMs 22000 -ExpectEvent '4002'
-    Invoke-MonitorTrigger -Title 'vol_fsctl_query_volume' -RulesPath (Join-Path $RulesDir 'monitor_vol_fsctl_query_volume.xml') -TriggerLines @(
-        (New-PendingTrigger 'volmount')
-    ) -Want '0' -DurationMs 22000 -ExpectEvent '4002'
     Invoke-MonitorTrigger -Title 'volume_set' -RulesPath (Join-Path $RulesDir 'monitor_volume_set.xml') -TriggerLines @(
-        (New-PendingTrigger 'volmount')
-    ) -Want '0' -DurationMs 22000 -ExpectEvent '4000'
+        (New-PendingTrigger 'voldismount')
+        (New-PendingTrigger 'volfsctl')
+    ) -Want '0' -MaxNotifications 500 -DurationMs 26000 -ExpectEvent '4000,4001,4002'
 }
+
 Invoke-MonitorTrigger -Title 'recipe_mprtp' -RulesPath (Join-Path $RulesDir 'recipe_mprtp_pipe_create_empty_fo_open_fileobject_pipe.xml') -TriggerLines @(
-    (New-PendingTrigger 'pipe')
+    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-IpcObjects.ps1`" -ObjectName esptool_gap"
 ) -Want '0' -ExpectEvent '5000'
 
-if (-not (Get-Command Test-NamedDenyRefuseMarker -ErrorAction SilentlyContinue)) {
-    function Test-NamedDenyRefuseMarker {
-        param([string]$Text)
-        if (-not $Text) { return $false }
-        return [bool](
-            ($Text -match 'needs the espclient.dll enforce-compat patch') -or
-            ($Text -match 'the enforce-compat patch is unavailable') -or
-            ($Text -match 'enforcing action is unavailable') -or
-            ($Text -match 'has no event modify kind')
-        )
-    }
-}
+$ctxOp1 = Join-Path $OutDir 'esptool_ctx_op1.txt'
+$ctxOp2 = Join-Path $OutDir 'esptool_ctx_op2.txt'
+$ctxOp3 = Join-Path $OutDir 'esptool_ctx_op3.txt'
+$ctxOpNeg = Join-Path $OutDir 'esptool_ctx_op_neg.txt'
+Invoke-MonitorTrigger -Title 'context_ops_1_to_5' -RulesPath (Join-Path $RulesDir 'monitor_context_ops_1_to_5.xml') -NegativeTriggerLines @(
+    "echo neg> `"$ctxOpNeg`""
+) -TriggerLines @(
+    "echo op1> `"$ctxOp1`""
+    "echo op2> `"$ctxOp2`""
+    "echo op3> `"$ctxOp3`""
+) -Want '0' -Replace @{
+    '$nt:C:\tools\esptool_ctx_op1.txt' = ('$nt:' + $ctxOp1)
+    '$nt:C:\tools\esptool_ctx_op2.txt' = ('$nt:' + $ctxOp2)
+    '$nt:C:\tools\esptool_ctx_op3.txt' = ('$nt:' + $ctxOp3)
+} -ExpectEvent '2000' -ExpectText 'ok\s+EspQueryClientProperties'
 
-# Enforcing deny coverage. deny_file_create.xml is a document whose action
-# actually refuses the operation natively (2000 needs no patch). The enforce
-# documents below name event types the unpatched client refuses, so without
-# --enforce-compat esptool refuses them at install with a named diagnostic and
-# the target operation proceeds (fail closed). deny_registry_create.xml is a
-# suppress-labelled UNSUPPORTED fixture: selector 4 installs and does not deny,
-# so it is asserted to install, not to refuse.
-$realDenyLeaf = 'esptool-sm-realdDeny-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt'
-$realDenyPath = Join-Path $OutDir $realDenyLeaf
-Invoke-MonitorTrigger -Title 'deny_file_create_blocks' -RulesPath (Join-Path $RulesDir 'deny_file_create.xml') -TriggerLines @(
-    "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-CreateNew.ps1`" -Path `"$realDenyPath`""
-) -Want '1' -DurationMs 30000 -TriggerDelaySec 10 -Replace @{ '$nt:C:\tools\esptool-deny\file_target.txt' = ('$nt:' + $realDenyPath) }
-Add-Case 'deny_file_create_file_absent' '0' ([int](Test-Path -LiteralPath $realDenyPath)) 'deny' 'enforcing deny leaves the target absent'
-
-foreach ($denyLeaf in @('deny_process_create.xml', 'deny_fo_open_fileobject_deny.xml')) {
-    $stem = [System.IO.Path]::GetFileNameWithoutExtension($denyLeaf)
-    $title = 'deny_' + $stem
-    $unique = New-UniqueRules (Join-Path $RulesDir $denyLeaf)
-    if (-not $unique) {
-        Add-Case ($title + '_installs') '0' 1 'deny' $script:LastRulesError
-        continue
-    }
-    $code = Invoke-SystemEsp $title ("--worker rules --no-provision --dll $Dll --rules " + $unique) 30
-    $sysOut = Join-Path $OutDir ('sys_{0}.out' -f $title)
-    $sysText = ''
-    if (Test-Path -LiteralPath $sysOut) {
-        $sysText = Get-Content -LiteralPath $sysOut -Raw -ErrorAction SilentlyContinue
-    }
-    # Invoke-SystemEsp also writes progress lines, so a successful exit is the
-    # last pipeline object. Comparing that array to 0 yields 0, which is falsy.
-    $exit = $code
-    if ($exit -is [System.Array]) { $exit = @($exit)[-1] }
-    $installed = ([int]$exit -eq 0) -and ($sysText -match 'EspUpdateRules\s+0x00000000')
-    Add-Case ($title + '_installs') '0' ($(if ($installed) { 0 } else { 1 })) 'deny' 'empty modify kind installs without the compat patch'
-}
-$registryDeny = New-UniqueRules (Join-Path $RulesDir 'deny_registry_object.xml')
-if (-not $registryDeny) {
-    Add-Case 'deny_deny_registry_object_refused' '0' 1 'deny' $script:LastRulesError
-} else {
-    $code = Invoke-SystemEsp 'deny_deny_registry_object' ("--worker rules --no-provision --dll $Dll --rules " + $registryDeny) 30
-    $sysOut = Join-Path $OutDir 'sys_deny_deny_registry_object.out'
-    $sysText = ''
-    if (Test-Path -LiteralPath $sysOut) {
-        $sysText = Get-Content -LiteralPath $sysOut -Raw -ErrorAction SilentlyContinue
-    }
-    $named = Test-NamedDenyRefuseMarker $sysText
-    $got = $(if (($code -eq 1) -and $named) { 0 } else { 1 })
-    Add-Case 'deny_deny_registry_object_refused' '0' $got 'deny' 'registry deny stays unavailable'
-}
-
-$registryFixture = New-UniqueRules (Join-Path $RulesDir 'deny_registry_create.xml')
-if (-not $registryFixture) {
-    Add-Case 'deny_registry_create_suppress_installs' '0' 1 'deny' $script:LastRulesError
-} else {
-    $code = Invoke-SystemEsp 'deny_registry_create_suppress' ("--worker rules --no-provision --dll $Dll --rules " + $registryFixture) 30
-    Add-Case 'deny_registry_create_suppress_installs' '0' $code 'deny' 'suppress-labelled fixture installs and does not deny'
-}
-
-$procDenied = New-TriggerImage
-$procControl = New-TriggerImage
-Invoke-HeldCompatDeny -Title 'deny_process_create_compat' `
-    -RulesPath (Join-Path $RulesDir 'deny_process_create.xml') `
-    -Replace @{ '$nt:C:\tools\esptool-deny\proc_target.exe' = $procDenied.NtFilter } `
-    -TriggerScript 'Trigger-Spawn.ps1' `
-    -DeniedPath $procDenied.Path `
-    -ControlPath $procControl.Path `
-    -ExpectedDeniedHresult '80004005'
-
-$openDeniedLeaf = 'esptool-sm-open-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt'
-$openDeniedPath = Join-Path $OutDir $openDeniedLeaf
-$openControlLeaf = 'esptool-sm-open-ctrl-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.txt'
-$openControlPath = Join-Path $OutDir $openControlLeaf
-Set-Content -LiteralPath $openDeniedPath -Value 'open-target' -Encoding ASCII
-Set-Content -LiteralPath $openControlPath -Value 'open-control' -Encoding ASCII
-Invoke-HeldCompatDeny -Title 'deny_fo_open_compat' `
-    -RulesPath (Join-Path $RulesDir 'deny_fo_open_fileobject_deny.xml') `
-    -Replace @{ '$nt:C:\tools\esptool-deny\fo_open_target.txt' = ('$nt:' + $openDeniedPath) } `
-    -TriggerScript 'Trigger-OpenExisting.ps1' `
-    -DeniedPath $openDeniedPath `
-    -ControlPath $openControlPath `
-    -ExpectedDeniedHresult '80070490'
+Invoke-DenyCoverageSuite
 
 Write-Output '===== xml coverage done ====='

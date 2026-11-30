@@ -28,7 +28,7 @@
     </Filter>
     <Filter Include="Header Files">
       <UniqueIdentifier>{93995380-89BD-4b04-88EB-625FBE52EBFB}</UniqueIdentifier>
-      <Extensions>h;hpp;hxx</Extensions>
+      <Extensions>h;hpp;hxx;inc</Extensions>
     </Filter>
   </ItemGroup>
   <ItemGroup>
@@ -44,6 +44,9 @@
     <ClCompile Include="src\esp\EspApi.cpp">
       <Filter>Source Files\esp</Filter>
     </ClCompile>
+    <ClCompile Include="src\esp\EspComparandEncode.cpp">
+      <Filter>Source Files\esp</Filter>
+    </ClCompile>
     <ClCompile Include="src\esp\EspExercise.cpp">
       <Filter>Source Files\esp</Filter>
     </ClCompile>
@@ -51,6 +54,15 @@
       <Filter>Source Files\esp</Filter>
     </ClCompile>
     <ClCompile Include="src\esp\EspNotifyFormat.cpp">
+      <Filter>Source Files\esp</Filter>
+    </ClCompile>
+    <ClCompile Include="src\esp\EspNtPath.cpp">
+      <Filter>Source Files\esp</Filter>
+    </ClCompile>
+    <ClCompile Include="src\esp\EspPropertyDecode.cpp">
+      <Filter>Source Files\esp</Filter>
+    </ClCompile>
+    <ClCompile Include="src\esp\EspRefs.cpp">
       <Filter>Source Files\esp</Filter>
     </ClCompile>
     <ClCompile Include="src\esp\EspRuleInstall.cpp">
@@ -103,19 +115,34 @@
     <ClInclude Include="src\esp\EspCatalog.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="src\esp\EspComparandEncode.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="src\esp\EspCore.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\esp\EspEventConfigAbi.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\esp\EspEventIds.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="src\esp\EspEventSchema.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="src\esp\EspExercise.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\esp\EspExports.inc">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\esp\EspFilterAbi.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\esp\EspFilterAttach.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\esp\EspFilterSchema.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\esp\EspIoConfigAbi.h">
@@ -133,6 +160,15 @@
     <ClInclude Include="src\esp\EspNotifyFormat.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="src\esp\EspNtPath.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\esp\EspPropertyDecode.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\esp\EspRefAbi.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="src\esp\EspRuleAbi.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -146,9 +182,6 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\esp\PhntUser.h">
-      <Filter>Header Files</Filter>
-    </ClInclude>
-    <ClInclude Include="src\esp\EspExports.inc">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\ipc\PipeChannel.h">
@@ -172,13 +205,19 @@
     <ClInclude Include="src\process\SameImage.h">
       <Filter>Header Files</Filter>
     </ClInclude>
-    <ClInclude Include="src\util\UniqueHandle.h">
+    <ClInclude Include="src\util\JsonWriter.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\util\Log.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="src\util\StrHelpers.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\util\UniqueHandle.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="src\util\UniqueWin.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>

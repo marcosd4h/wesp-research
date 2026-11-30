@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-cmp-sid" altitude="412280"/>
+  <rules>
+    <rule name="token-usersid-not-everyone" event="ProcessCreate"
+          eventType="1000" lifetime="transient" action="1">
+      <filter type="12" comparisonType="11" property="10"
+              op="ne" value="S-1-1-0"/>
+      <filter type="10" comparand="3" property="1"
+              op="contains" value="esptool-sid-pos"/>
+    </rule>
+  </rules>
+</esptool>

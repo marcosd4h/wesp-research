@@ -1,5 +1,8 @@
 // ESP_EXPORT(name, arity, recovered_signature)
-ESP_EXPORT(_DllMainCRTStartup, 3, "BOOL __stdcall DllMainCRTStartup(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)")
+#ifndef ESP_NON_PE_EXPORT
+#define ESP_NON_PE_EXPORT(name, arity, signature) ESP_EXPORT(name, arity, signature)
+#endif
+ESP_NON_PE_EXPORT(_DllMainCRTStartup, 3, "BOOL __stdcall DllMainCRTStartup(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)")
 ESP_EXPORT(EspAllocateEventNotification, 0, "__int64 EspAllocateEventNotification()")
 ESP_EXPORT(EspArmEventNotification, 2, "__int64 __fastcall EspArmEventNotification(__int64 *a1, __int64 a2)")
 ESP_EXPORT(EspClearEventQueue, 1, "__int64 __fastcall EspClearEventQueue(__int64 *a1)")
@@ -28,7 +31,7 @@ ESP_EXPORT(EspCreateFileObjectFilter, 4, "__int64 __fastcall EspCreateFileObject
 ESP_EXPORT(EspCreateFileReferenceById, 4, "__int64 __fastcall EspCreateFileReferenceById(__int64 a1, __int128 *a2, __int64 a3, volatile signed __int32 *a4)")
 ESP_EXPORT(EspCreateFileReferenceByPath, 3, "__int64 __fastcall EspCreateFileReferenceByPath(__int128 **a1, __int64 a2, __int64 a3)")
 ESP_EXPORT(EspCreateFileStreamFilter, 4, "__int64 __fastcall EspCreateFileStreamFilter(int a1, int a2, __int64 a3, void **a4)")
-ESP_EXPORT(EspCreateFileStreamReferenceById, 0, "__int64 __fastcall EspCreateFileStreamReferenceById(")
+ESP_EXPORT(EspCreateFileStreamReferenceById, 5, "HRESULT (ESP_CLIENT, const GUID*, const ESP_FILE_ID*, PCWSTR, ESP_EVENT_OBJECT_REFERENCE*)")
 ESP_EXPORT(EspCreateFileStreamReferenceByPath, 3, "__int64 __fastcall EspCreateFileStreamReferenceByPath(__int128 **a1, __int64 a2, __int64 a3)")
 ESP_EXPORT(EspCreateFilter, 3, "__int64 __fastcall EspCreateFilter(int a1, __int64 a2, void **a3)")
 ESP_EXPORT(EspCreateKtmTransactionFilter, 4, "__int64 __fastcall EspCreateKtmTransactionFilter(int a1, int a2, __int64 a3, void **a4)")
@@ -115,7 +118,7 @@ ESP_EXPORT(EspRemoveEventQueueStateChangeCallback, 1, "__int64 __fastcall EspRem
 ESP_EXPORT(EspRemoveRulesForClient, 2, "__int64 __fastcall EspRemoveRulesForClient(__int64 a1, int a2)")
 ESP_EXPORT(EspSetClientContextKey, 2, "__int64 __fastcall EspSetClientContextKey(__int64 a1, _DWORD *a2)")
 ESP_EXPORT(EspSetEventObjectContextKey, 2, "__int64 __fastcall EspSetEventObjectContextKey(__int64 *a1, _DWORD *a2)")
-ESP_EXPORT(EspSetEventQueueStateChangeCallback, 0, "__int64 __fastcall EspSetEventQueueStateChangeCallback(")
+ESP_EXPORT(EspSetEventQueueStateChangeCallback, 5, "HRESULT (ESP_EVENT_QUEUE, ESP_QUEUE_STATE_CALLBACK, PVOID, UINT8, UINT8)")
 ESP_EXPORT(EspStringMatchesPattern, 3, "__int64 __fastcall EspStringMatchesPattern(__int64 a1, __int16 *a2, _DWORD *a3)")
 ESP_EXPORT(EspUnregisterClient, 1, "__int64 __fastcall EspUnregisterClient(_OWORD *a1)")
 ESP_EXPORT(EspUpdateCollection, 4, "__int64 __fastcall EspUpdateCollection(__int64 a1, unsigned int a2, unsigned int a3, __int64 a4)")

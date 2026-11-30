@@ -1,13 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The leaf name is historical. This document installs the notify form
-     (action="suppress", selector 4): it drops the queued notification for the
-     event and does not deny the operation. ProcessCreate (event type 1000) has
-     no event modify kind, so the enforcing action is unavailable for it and a
-     deny action would be refused. -->
+<!-- Persisted ProcessCreate (1000) rule scoped to a non-existent probe image
+     with deterministic rule ID so smoke cleanup removes it cleanly. -->
 <esptool>
   <client name="esptool-persist" altitude="410000"/>
   <rules>
-    <rule name="persist-create" event="ProcessCreate" eventType="1000"
-          lifetime="persistent" flags="0" action="suppress"/>
+    <rule name="persist-create" id="{70200001-0000-4000-8000-000000000001}"
+          event="ProcessCreate" eventType="1000"
+          lifetime="persisted" flags="0" action="block"
+          disposition="access_denied">
+      <filter type="10" comparand="1" property="20"
+              value="$nt:C:\tools\esptool_persist_probe_nonexistent.exe"/>
+    </rule>
   </rules>
 </esptool>

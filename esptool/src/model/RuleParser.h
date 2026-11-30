@@ -1,7 +1,8 @@
 #pragma once
 
-// XmlLite parse of this-tool rule XML. type= is a constructor-table index,
-// not FilterType. value= is stored and never read; not a constructor argument.
+// XmlLite rule parser with fail-closed validation across all 46 active WESP
+// events, 143 object properties, 18 comparison types, 9 rule actions, and
+// 4 event-modification types.
 
 #include <string>
 #include <string_view>
@@ -18,14 +19,9 @@ struct ParseOutcome {
   std::string error;
 };
 
-// Parses an XML rule document. The parser is strict about numeric attributes:
-// a malformed number is reported as an error with its line number. Unknown
-// elements are ignored so the schema can grow without breaking older tools.
-//
-// The numeric fields are authoritative because the corresponding symbolic
-// enumerations are not recoverable from the module. String attributes such as
-// eventName, typeName, opName, propertyName, and value are labels carried into
-// logs and reports.
+// Parses an XML rule document with fail-closed numeric and symbolic schema
+// validation. On error, ParseOutcome::error reports the offending element or
+// attribute and its line number.
 [[nodiscard]] ParseOutcome ParseRuleFile(std::string_view utf8Path);
 [[nodiscard]] ParseOutcome ParseRuleText(std::string utf8Text);
 

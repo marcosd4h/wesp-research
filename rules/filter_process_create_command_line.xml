@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-filt-cmdline" altitude="412100"/>
+  <rules>
+    <rule name="proc-command-line" event="ProcessCreate" eventType="1000"
+          lifetime="transient" action="1">
+      <filter type="10" comparand="3" property="1"
+              propertyName="commandLine" op="contains"
+              value="esptool-cmdline-pos"/>
+    </rule>
+  </rules>
+</esptool>

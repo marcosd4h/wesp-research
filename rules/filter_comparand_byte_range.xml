@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-cmp-range" altitude="412260"/>
+  <rules>
+    <rule name="fowrite-head-range" event="FoWrite" eventType="2003"
+          lifetime="transient" action="1">
+      <filter type="0" field="WriteRange" comparisonType="9"
+              op="intersecting" rangeOffset="0" rangeLength="16"/>
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_range_target.txt"/>
+    </rule>
+  </rules>
+</esptool>

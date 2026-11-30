@@ -1,17 +1,29 @@
 #include <doctest.h>
+
+#include "TestSupport.h"
 #include "cli/Options.h"
 #include "process/SameImage.h"
+#include "util/UniqueHandle.h"
 
 #include <Windows.h>
+#include <shellapi.h>
 
+#include <array>
 #include <string>
 #include <string_view>
 #include <vector>
 
 using esptool::cli::Options;
+using esptool::cli::ParseOptions;
+using esptool::process::BuildWorkerArguments;
+using esptool::process::CollectUniqueStdHandles;
 using esptool::process::CurrentImagePath;
 using esptool::process::LaunchOutcome;
 using esptool::process::LaunchWorker;
+using esptool::process::ParsedCommandToken;
+using esptool::process::SpliceWorkerCommandLine;
+using esptool::process::TokenizeWin32CommandLine;
+using esptool::test::WideArgv;
 
 namespace {
 
@@ -37,11 +49,133 @@ TEST_CASE("CurrentImagePath matches GetModuleFileNameW of this image") {
 }
 
 TEST_CASE("LaunchWorker fails closed when Options.worker is already set") {
-  // RunSameImage is live-only (CreateProcessW of this image); host tests never
-  // call it. Do not call LaunchWorker with worker=false either.
   Options options;
   options.worker = true;
   const LaunchOutcome outcome = LaunchWorker(options);
   CHECK_FALSE(outcome.created);
   CHECK(outcome.error == kWorkerHopError);
+}
+
+TEST_CASE("CollectUniqueStdHandles deduplicates hStdOutput == hStdError (2>&1) and omits empty lists") {
+  // 1. Empty / invalid candidates produce an empty handle list (omitting PROC_THREAD_ATTRIBUTE_HANDLE_LIST).
+  {
+    const std::array<HANDLE, 3> empty_cands{nullptr, INVALID_HANDLE_VALUE,
+                                            nullptr};
+    std::vector<HANDLE> unique;
+    std::string error;
+    REQUIRE(CollectUniqueStdHandles(empty_cands, false, unique, error));
+    CHECK(unique.empty());
+  }
+
+  // 2. Redirected `2>&1` where stdout and stderr share a single anonymous pipe write HANDLE.
+  {
+    HANDLE read_raw = nullptr;
+    HANDLE write_raw = nullptr;
+    REQUIRE(CreatePipe(&read_raw, &write_raw, nullptr, 0) != FALSE);
+    esptool::UniqueHandle read_pipe(read_raw);
+    esptool::UniqueHandle write_pipe(write_raw);
+
+    const std::array<HANDLE, 3> dup_cands{nullptr, write_pipe.get(),
+                                          write_pipe.get()};
+    std::vector<HANDLE> unique;
+    std::string error;
+    REQUIRE(CollectUniqueStdHandles(dup_cands, true, unique, error));
+    REQUIRE(unique.size() == 1);
+    CHECK(unique[0] == write_pipe.get());
+
+    // Also verify UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_HANDLE_LIST)
+    // succeeds with the deduplicated 1-element list (whereas duplicate handles fail with 87).
+    SIZE_T attr_bytes = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_bytes);
+    REQUIRE(attr_bytes > 0);
+    std::vector<std::byte> attr_buf(attr_bytes);
+    auto* list =
+        reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+    REQUIRE(InitializeProcThreadAttributeList(list, 1, 0, &attr_bytes) !=
+            FALSE);
+    CHECK(UpdateProcThreadAttribute(
+              list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, unique.data(),
+              unique.size() * sizeof(HANDLE), nullptr, nullptr) != FALSE);
+    DeleteProcThreadAttributeList(list);
+  }
+}
+
+TEST_CASE("SpliceWorkerCommandLine and BuildWorkerArguments splice --worker-stage and --no-elevate strictly before --") {
+  const std::wstring parent_cmd =
+      L"\"C:\\Program Files\\WESP Tools\\esptool.exe\" monitor --verbose "
+      L"\"--\" -- --literal \"space arg\" \"quote\\\"arg\\\\\"";
+
+  const std::wstring extra_flags[] = {L"--no-provision"};
+  const std::wstring spliced =
+      SpliceWorkerCommandLine(parent_cmd, L"stage1", extra_flags);
+
+  // Verify against Windows' own CommandLineToArgvW!
+  int argc = 0;
+  LPWSTR* argv = CommandLineToArgvW(spliced.c_str(), &argc);
+  REQUIRE(argv != nullptr);
+
+  std::vector<std::wstring> actual_args;
+  for (int i = 0; i < argc; ++i) {
+    actual_args.emplace_back(argv[i]);
+  }
+  LocalFree(argv);
+
+  // Expected order:
+  // [0] C:\Program Files\WESP Tools\esptool.exe
+  // [1] monitor
+  // [2] --verbose
+  // [3] -- (was quoted "--" before the standalone --!)
+  // [4] --worker-stage
+  // [5] stage1
+  // [6] --no-elevate
+  // [7] --no-provision
+  // [8] -- (standalone delimiter)
+  // [9] --literal
+  // [10] space arg
+  // [11] quote"arg(trailing-backslash)
+  REQUIRE(actual_args.size() == 12);
+  CHECK(actual_args[0] == L"C:\\Program Files\\WESP Tools\\esptool.exe");
+  CHECK(actual_args[1] == L"monitor");
+  CHECK(actual_args[2] == L"--verbose");
+  CHECK(actual_args[3] == L"--");
+  CHECK(actual_args[4] == L"--worker-stage");
+  CHECK(actual_args[5] == L"stage1");
+  CHECK(actual_args[6] == L"--no-elevate");
+  CHECK(actual_args[7] == L"--no-provision");
+  CHECK(actual_args[8] == L"--");
+  CHECK(actual_args[9] == L"--literal");
+  CHECK(actual_args[10] == L"space arg");
+  CHECK(actual_args[11] == L"quote\"arg\\");
+
+  // Also verify BuildWorkerArguments from parsed Options re-parses cleanly in child!
+  WideArgv parent_argv({L"monitor", L"--force-hop", L"--", L"--literal",
+                        L"space arg"});
+  Options parent_opt;
+  std::string parse_err;
+  REQUIRE(ParseOptions(parent_argv.argc(), parent_argv.argv(), parent_opt,
+                       parse_err));
+  parent_opt.no_provision = true;
+
+  const std::vector<std::wstring> worker_tokens =
+      BuildWorkerArguments(parent_opt, L"worker");
+  std::vector<std::wstring> child_storage;
+  child_storage.push_back(L"esptool");
+  for (const std::wstring& w : worker_tokens) {
+    child_storage.push_back(w);
+  }
+  std::vector<wchar_t*> child_ptrs;
+  for (std::wstring& w : child_storage) {
+    child_ptrs.push_back(w.data());
+  }
+  Options child_opt;
+  REQUIRE(ParseOptions(static_cast<int>(child_ptrs.size()), child_ptrs.data(),
+                       child_opt, parse_err));
+  CHECK(child_opt.worker);
+  CHECK(child_opt.worker_stage == "worker");
+  CHECK(child_opt.no_elevate);
+  CHECK(child_opt.no_provision);
+  CHECK_FALSE(child_opt.force_hop);
+  REQUIRE(child_opt.positional.size() == 2);
+  CHECK(child_opt.positional[0] == "--literal");
+  CHECK(child_opt.positional[1] == "space arg");
 }
