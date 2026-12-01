@@ -43,7 +43,7 @@ Windows Endpoint Security Platform: Reverse-Engineered Architecture and Official
 
 # Overview
 
-The Windows Endpoint Security Platform (WESP) is an operating system subsystem introduced in Windows 11 25H2, 26H2, and Windows 11 Insider Preview builds. This specification synthesizes two primary sources: Microsoft's 49-file official WESP SDK documentation defining `espclient.h` and `esptypes.h` (155 callable SDK items comprising 120 `espclient.dll` PE exports, 33 header-only inline `EspGetProperty*` accessors, and 2 callback function-pointer typedefs), and static plus live reverse engineering of the binaries extracted from Windows 11 Insider Preview Build 10.0.29712.1013 (`29712.1000.amd64fre.rs_prerelease.261112-1710`, kernel binaries compiled on 2026-10-14). It provides endpoint security products with a unified, kernel-level activity telemetry pipeline and real-time policy enforcement capabilities.
+The Windows Endpoint Security Platform (WESP) is an operating system subsystem introduced in Windows 11 25H2, 26H2, and Windows 11 Insider Preview builds. This specification synthesizes two primary sources: official Microsoft WESP SDK documentation for `espclient.h` and `esptypes.h` (155 callable SDK items comprising 120 `espclient.dll` PE exports, 33 header-only inline `EspGetProperty*` accessors, and 2 callback function-pointer typedefs), and static plus live reverse engineering of the binaries extracted from Windows 11 Insider Preview Build 10.0.29712.1013 (`29712.1000.amd64fre.rs_prerelease.261112-1710`, kernel binaries compiled on 2026-10-14). It provides endpoint security products with a unified, kernel-level activity telemetry pipeline and real-time policy enforcement capabilities.
 
 WESP operates as a dual-mode platform combining non-blocking event observation with pre-operation interception and final in-kernel disposition. In observation mode, intercepted activity is delivered to user-mode consumers asynchronously without stalling system I/O. In enforcement mode, pre-operation callbacks evaluate policy within the kernel and return an immediate, final disposition to Filter Manager before the intercepted operation completes.
 
@@ -228,7 +228,7 @@ This document establishes the self-contained high-level architectural specificat
 
 ## Build Provenance, Official SDK Corpus, and Target Environment Identity
 
-The primary specification baseline is Windows 11 Insider Preview Build 10.0.29712.1013 (`29712.1000.amd64fre.rs_prerelease.261112-1710`), reconciled byte-for-byte against Microsoft's 49-file official WESP Win32 SDK reference (`espclient.h` and `esptypes.h`). Official public preview support begins with the October 2026 (`10D`) Windows 11 client releases (`25H2` OS build `26200.9818` and `26H2` OS build `26300.9818`). Builds `10.0.29641.0` and `10.0.29667.1000` are earlier Insider baselines retained only where historical comparisons clarify layout evolution.
+The primary specification baseline is Windows 11 Insider Preview Build 10.0.29712.1013 (`29712.1000.amd64fre.rs_prerelease.261112-1710`), reconciled byte-for-byte against the official Microsoft WESP Win32 SDK reference (`espclient.h` and `esptypes.h`). Official public preview support begins with the October 2026 (`10D`) Windows 11 client releases (`25H2` OS build `26200.9818` and `26H2` OS build `26300.9818`). Builds `10.0.29641.0` and `10.0.29667.1000` are earlier Insider baselines retained only where historical comparisons clarify layout evolution.
 
 | Binary | System Path | Size (Bytes) | FileVersion | PE Timestamp (UTC / Hex) | SHA-256 Digest | Verified Structure Summary |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -242,12 +242,12 @@ The primary specification baseline is Windows 11 Insider Preview Build 10.0.2971
 | `MpRtp.dll` | `C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26110.4-0\MpRtp.dll` | `1,443,904` | `4.18.26110.4` | `2087-02-27 12:05:31` (`0xDC5E948B`) | `2e6c26cc419d81cbca8a1b4aa438c1b8281cdf9b1c76011e8a54b7bdf4d1a9e4` | Delay-imports `15` `espclient.dll` exports at `RVA 0x140038` (`hmod_rva = 0x1497D0`) |
 | `MpClient.dll` | `C:\ProgramData\Microsoft\Windows Defender\Platform\4.18.26110.4-0\MpClient.dll` | `2,058,264` | `4.18.26110.4` | `2022-07-02 00:47:37` (`0x62BF95A9`) | `813414fad893c5ba5ae062db8bd919639e735e4b1cb7fee216ab1293668ea33b` | Defender client runtime (`291` exports) |
 
-Microsoft's 49 official WESP documentation files partition into five contract domains:
-1. **Portal, Overview, Onboarding, Debug Tagging, and API Index (`5` files)**: `10D` `.9818` OS baseline, Azure Artifact Signing plus `/INTEGRITYCHECK`, IFEO `WespPermissions` debug process tagging, and the `155`-entry callable API index (`120` PE exports in `espclient.h`, `2` callback typedefs in `esptypes.h`, and `33` header-only inline `EspGetProperty*` accessors).
-2. **Clients, Utilities, Collections, Context Keys, Queues, and Notifications (`12` files)**: `ESP_CLIENT_DESCRIPTOR` (`32`B), `ESP_UNICODE_STRING` (`16`B), `ESP_PATH` (`24`B, `1 = DOS, 2 = NT`), `ESP_COLLECTION_DESCRIPTOR` (`28`B), `ESP_CONTEXT_KEY_UPDATE` (`40`B), `ESP_CONTEXT_KEY_INFO` (`32`B), `ESP_EVENT_QUEUE_DESCRIPTOR` (`32`B), `ESP_EVENT_NOTIFICATION` (`32`B), and `ESP_EVENT_NOTIFICATION_DATA_V1` (`168`B).
-3. **Filters, Rules, Value Configurations, and Event Modifications (`10` files)**: `18` `ESP_COMPARISON_TYPE` structs (`16`B to `448`B), `ESP_RULE_DESCRIPTOR` (`1,128`B), `19` `ESP_*_CONFIG` rule value and composite structs, `ESP_RULE_ACTION` (`1..9`), `ESP_RULE_UPDATE_TYPE` (`1..5`), and `ESP_EVENT_MODIFY` (`0..4`).
-4. **Per-Event Schemas (`11` files)**: All `47` `ESP_EVENT_TYPE` values (`0 = NONE` plus `46` active events), `46` `ESP_<EVENT>_CONFIG` (`64`B to `1,864`B), and `46` `ESP_<EVENT>_PARAMETERS` (`24`B to `184`B) structures.
-5. **Event Objects, Property Identifiers, Queries, and Accessors (`11` files)**: `21` object-reference and view exports, `14` `ESP_<OBJECT>_CONFIG` and `ESP_<OBJECT>_INFO` pairs, `143` positive property IDs across `16` families, `16` `ESP_<FAMILY>_PROPERTY_ID_CONTEXT_KEY(key)` macros (`0x80000000`), `ESP_PROPERTY` (`16`B), and `33` `ESP_VARIANT_TYPE` (`0..32`) storage classes.
+The official Microsoft WESP SDK specification partitions into five contract domains:
+1. **Portal, Overview, Onboarding, Debug Tagging, and API Index**: `10D` `.9818` OS baseline, Azure Artifact Signing plus `/INTEGRITYCHECK`, IFEO `WespPermissions` debug process tagging, and the `155`-entry callable API index (`120` PE exports in `espclient.h`, `2` callback typedefs in `esptypes.h`, and `33` header-only inline `EspGetProperty*` accessors).
+2. **Clients, Utilities, Collections, Context Keys, Queues, and Notifications**: `ESP_CLIENT_DESCRIPTOR` (`32`B), `ESP_UNICODE_STRING` (`16`B), `ESP_PATH` (`24`B, `1 = DOS, 2 = NT`), `ESP_COLLECTION_DESCRIPTOR` (`28`B), `ESP_CONTEXT_KEY_UPDATE` (`40`B), `ESP_CONTEXT_KEY_INFO` (`32`B), `ESP_EVENT_QUEUE_DESCRIPTOR` (`32`B), `ESP_EVENT_NOTIFICATION` (`32`B), and `ESP_EVENT_NOTIFICATION_DATA_V1` (`168`B).
+3. **Filters, Rules, Value Configurations, and Event Modifications**: `18` `ESP_COMPARISON_TYPE` structs (`16`B to `448`B), `ESP_RULE_DESCRIPTOR` (`1,128`B), `19` `ESP_*_CONFIG` rule value and composite structs, `ESP_RULE_ACTION` (`1..9`), `ESP_RULE_UPDATE_TYPE` (`1..5`), and `ESP_EVENT_MODIFY` (`0..4`).
+4. **Per-Event Schemas**: All `47` `ESP_EVENT_TYPE` values (`0 = NONE` plus `46` active events), `46` `ESP_<EVENT>_CONFIG` (`64`B to `1,864`B), and `46` `ESP_<EVENT>_PARAMETERS` (`24`B to `184`B) structures.
+5. **Event Objects, Property Identifiers, Queries, and Accessors**: `21` object-reference and view exports, `14` `ESP_<OBJECT>_CONFIG` and `ESP_<OBJECT>_INFO` pairs, `143` positive property IDs across `16` families, `16` `ESP_<FAMILY>_PROPERTY_ID_CONTEXT_KEY(key)` macros (`0x80000000`), `ESP_PROPERTY` (`16`B), and `33` `ESP_VARIANT_TYPE` (`0..32`) storage classes.
 
 ## Dual-Language Architecture and Schema Invariants
 
@@ -3949,7 +3949,7 @@ All `33` inline accessors return `E_POINTER` (`0x80004003`) if `Property == NULL
 
 ## Official MSDN Documentation vs Build 10.0.29712.1013 Comparison Matrix
 
-Cross-examining all `49` Microsoft official WESP documentation files (`espclient.h` and `esptypes.h` specifications) against the extracted and live binaries of Windows 11 Insider Preview Build `10.0.29712.1013` identifies **`12` substantive binary-vs-documentation divergences (`CMP-01..CMP-12`)**:
+Cross-examining the official Microsoft WESP SDK documentation (`espclient.h` and `esptypes.h` specifications) against the extracted and live binaries of Windows 11 Insider Preview Build `10.0.29712.1013` identifies **`12` substantive binary-vs-documentation divergences (`CMP-01..CMP-12`)**:
 
 | ID | Domain | Official MSDN Specification | Build `10.0.29712.1013` Binary Reality | Engineering & Integration Requirement |
 | :---: | :--- | :--- | :--- | :--- |

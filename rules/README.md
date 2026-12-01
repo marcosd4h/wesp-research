@@ -1,8 +1,8 @@
 Esptool XML Rule Document Specification and Reference
 
-`rules/` contains `151` UTF-8 XML rule documents consumed by `esptool`. `EspSession::InstallRules` (`esptool/src/esp/EspRuleInstall.cpp`) compiles rule descriptors from XML elements and attributes rather than from file names. Leaf file names encode the role, event domain, filter constructor, and qualifier for test automation and lookup.
+`rules/` contains `152` UTF-8 XML rule documents consumed by `esptool`. `EspSession::InstallRules` (`esptool/src/esp/EspRuleInstall.cpp`) compiles rule descriptors from XML elements and attributes rather than from file names. Leaf file names encode the role, event domain, filter constructor, and qualifier for test automation and lookup.
 
-`smoke/rules.manifest.json` indexes all `151` XML files (`"count": 151`) with SHA-256 digests, event IDs, filter constructors, comparison types, actions, permission tiers, and negative-control flags. Both `esptool_tests.exe` (`*CorpusXmlValidation*` and `*ManifestSha256*`) and `smoke/Run-EsptoolSmoke.ps1` validate `100%` of the corpus against this manifest.
+`smoke/rules.manifest.json` indexes all `152` XML files (`"count": 152`) with SHA-256 digests, event IDs, filter constructors, comparison types, actions, permission tiers, and negative-control flags. Both `esptool_tests.exe` (`*CorpusXmlValidation*` and `*ManifestSha256*`) and `smoke/Run-EsptoolSmoke.ps1` validate `100%` of the corpus against this manifest.
 
 # Consumption Model and CLI Session Contracts
 
@@ -966,15 +966,15 @@ Every one of the `16` families supports context-key property IDs computed as `((
 | `2` | `ESP_KTM_TRANSACTION_PROPERTY_ID_STATE` | `STATE`, `state` | `28` (`TRANSACTION_STATE`) | `3` (`INTEGER`) | Tier 1; `TRANSACTION_STATE` (`1 = Normal`, `2 = Indoubt`, `3 = CommittedNotify`; `0` never matches) |
 | `3` | `ESP_KTM_TRANSACTION_PROPERTY_ID_OUTCOME` | `OUTCOME`, `outcome` | `27` (`TRANSACTION_OUTCOME`) | `3` (`INTEGER`) | Tier 1; `TRANSACTION_OUTCOME` (`1 = Undetermined`, `2 = Committed`, `3 = Aborted`) |
 
-# Corpus Naming Grammar, Manifest Schema, and 151-Document Inventory
+# Corpus Naming Grammar, Manifest Schema, and 152-Document Inventory
 
-## `smoke/rules.manifest.json` Schema (`count = 151`)
+## `smoke/rules.manifest.json` Schema (`count = 152`)
 
 `smoke/rules.manifest.json` records a deterministic JSON inventory across `100%` of `rules/*.xml`:
 
 ```json
 {
-	"count": 151,
+	"count": 152,
 	"rules": [
 		{
 			"file": "action_allow_with_notify_queue.xml",
@@ -992,15 +992,15 @@ Every one of the `16` families supports context-key property IDs computed as `((
 
 | Field | Type | Semantics |
 |---|---|---|
-| `count` | Integer | Total rule document count (`151`, matching `rules/*.xml` 1:1) |
+| `count` | Integer | Total rule document count (`152`, matching `rules/*.xml` 1:1) |
 | `file` | String | Sorted leaf XML filename in `rules/` |
 | `sha256` | Hex String | Lowercase `64`-character SHA-256 digest of the on-disk file bytes (enforced by `esptool_tests.exe` `*ManifestSha256*`) |
 | `event_types` | `UINT32[]` | Sorted explicit numeric `eventType` values declared in the document (empty when `event=` is used without `eventType=` or on non-numeric negative fixtures) |
 | `ctors` | `INT32[]` | Sorted filter constructor indices (`0..16`) invoked by `<filter>` leaves |
 | `comparands` | `UINT32[]` | Sorted `ESP_COMPARISON_TYPE` discriminants (`1..18`) exercised by the document |
 | `actions` | `UINT32[]` | Sorted resolved `ESP_RULE_ACTION` selectors (`1..9`) exercised by the document |
-| `tier` | String | `"tier1"` (`147` installable documents) or `"negative"` (`4` intentional parser/ABI refusal fixtures) |
-| `negative_control` | Boolean | `true` on `82` predicate, action, enforcement, modification, and refusal documents requiring non-matching negative-control stimulus verification (`neg=0`) in `smoke/Run-EsptoolSmoke.ps1` |
+| `tier` | String | `"tier1"` (`148` installable documents) or `"negative"` (`4` intentional parser/ABI refusal fixtures) |
+| `negative_control` | Boolean | `true` on `83` predicate, action, enforcement, modification, and refusal documents requiring non-matching negative-control stimulus verification (`neg=0`) in `smoke/Run-EsptoolSmoke.ps1` |
 
 Commands that verify corpus and manifest parity:
 
@@ -1008,14 +1008,14 @@ Commands that verify corpus and manifest parity:
 - Live guest enforcement verification: `powershell -ExecutionPolicy Bypass -File smoke\Run-EsptoolSmoke.ps1 -DenyOnly`
 - Live guest full E2E verification: `powershell -ExecutionPolicy Bypass -File smoke\Run-EsptoolSmoke.ps1`
 
-## File Naming Grammar and Role Breakdown (`151` Documents)
+## File Naming Grammar and Role Breakdown (`152` Documents)
 
-Single-rule documents follow `{role}_{event}_{target_or_comparand}[_{qualifier}].xml`. Multi-rule documents follow `{role}_multi_{seg1}_{seg2}...xml` or `{role}_{domain}_matrix.xml`. Across `rules/`, the `151` XML files partition into `9` role prefixes (`5 + 10 + 5 + 3 + 2 + 1 + 3 + 50 + 72 = 151`):
+Single-rule documents follow `{role}_{event}_{target_or_comparand}[_{qualifier}].xml`. Multi-rule documents follow `{role}_multi_{seg1}_{seg2}...xml` or `{role}_{domain}_matrix.xml`. Across `rules/`, the `152` XML files partition into `9` role prefixes (`5 + 11 + 5 + 3 + 2 + 1 + 3 + 50 + 72 = 152`):
 
 | Role Prefix | Count | Primary Purpose |
 |---|---|---|
 | `action` | `5` | Dedicated `ESP_RULE_ACTION` (`3, 4, 5+queue, 6+queue, 7, 8, 9`) dispatch and intra-client `OrderGroup` semantics |
-| `deny` | `10` | Native unpatched `Action = 5` (`BLOCK`) across all `33` `BLOCK`-capable events (`32` runtime `0x02` + `9000` `BootLoadDriver`), `Action = 4` historical registry suppress, and `8000` intentional negative `BLOCK` refusal |
+| `deny` | `11` | Native unpatched `Action = 5` (`BLOCK`) across all `33` `BLOCK`-capable events (`32` runtime `0x02` + `9000` `BootLoadDriver`), multi-event DLL load and image-section denial (`2000` + `2001` + `3000`), `Action = 4` historical registry suppress, and `8000` intentional negative `BLOCK` refusal |
 | `enforce` | `5` | Scoped `FoCreate` access-mask rewrite (`EventModify = 3`), `ALLOW` (`Action = 6`), native `BLOCK` (`2000` and `1000`), and parent-only subrule chaining (`Action = 7`) |
 | `modify` | `3` | Rule-time `ESP_EVENT_MODIFY` `1` (`8000` `ob-create`), `2` (`8001` `ob-duplicate`), and `4` (`3007` `fs-query-open` `shouldVetoBinding`) |
 | `persist` | `2` | `ESP_RULE_LIFETIME_BOOT_SESSION` (`2`) and `ESP_RULE_LIFETIME_PERSISTED` (`3`) lifecycle rules with deterministic `RuleId` GUIDs |
@@ -1034,9 +1034,9 @@ Single-rule documents follow `{role}_{event}_{target_or_comparand}[_{qualifier}]
 | `action_ignore_process_create.xml` | `1000` | `4`, `1` | `orderGroup="1"` `action="ignore"` (`4`) short-circuiting `orderGroup="2"` `action="notify"` (`1`) on matching `Process:1` command line |
 | `action_no_notify_context_write.xml` | `2000` | `3`, `1` | `action="no-notify"` (`3`) silently writing `client` `key="42"` (`777`) verified by `orderGroup="2"` `property="context:42"` filter |
 
-## Deny Family (`10` Documents)
+## Deny Family (`11` Documents)
 
-All `9` positive `deny_*.xml` rules install and enforce natively on unpatched `espclient.dll` without `--enforce-compat`:
+All `10` positive `deny_*.xml` rules install and enforce natively on unpatched `espclient.dll` without `--enforce-compat`:
 
 | Document File | Events | Action | Predicate and Enforcement Outcome |
 |---|---|---|---|
@@ -1046,6 +1046,7 @@ All `9` positive `deny_*.xml` rules install and enforce natively on unpatched `e
 | `deny_fo_open_fileobject_deny.xml` | `2001` | `5` (`deny`) | `FileObject:1` equals `$nt:C:\tools\esptool-deny\fo_open_target.txt`, `disposition="not_found"` (`3`) |
 | `deny_fs_io_matrix.xml` | `3000..3006`, `3008` | `5` (`block`) | Native `BLOCK` (`disposition="access_denied"`) across all `8` blockable `FS_*` minifilter events |
 | `deny_ipc_vol_regcreate_accept.xml` | `4000`, `4002`, `5000`, `6000`, `7000`, `7001` | `5` (`block`) | Scoped `BLOCK` across `VolumeMount`, `VolumeFsctl` (`scope="requestor"` `Process:1`), `PipeCreate`, `MailslotCreate`, `RegCreateKey`, and `RegOpenKey` |
+| `deny_multi_dll_load.xml` | `2000`, `2001`, `3000` | `5` (`block`) | Combined DLL load block (`FoCreate`, `FoOpen`, and `FsCreateFileSection`) on `$nt:C:\tools\esptool-deny\dll_target.dll`; blocks `LoadLibrary` (`0x80070005`) and pre-opened handle `SEC_IMAGE` and `SEC_IMAGE_NO_EXECUTE` section creation (`0x800705AA`) |
 | `deny_process_create.xml` | `1000` | `5` (`block`) | `Process:20` (`IMAGE_FILE_NT_PATH`) equals `$nt:C:\tools\esptool-deny\proc_target.exe`; sets `PS_CREATE_NOTIFY_INFO.CreationStatus = STATUS_ACCESS_DENIED` |
 | `deny_reg_handle_matrix.xml` | `7002..7014` | `5` (`block`) | Native `BLOCK` across all `13` handle-based registry events (`RegistryKey:1` and `7012` `type="0" field="RootKeyName"`) |
 | `deny_registry_create.xml` | `7000` | `4` (`suppress`) | `RegistryKey:1` `comparand="3" op="contains"` telemetry suppression (`Action = 4`) |

@@ -1,5 +1,5 @@
 {
-  "count": 151,
+  "count": 152,
   "rules": [
     {
       "file": "action_allow_with_notify_queue.xml",
@@ -214,6 +214,26 @@
         10,
         14,
         15
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        5
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "deny_multi_dll_load.xml",
+      "sha256": "3c7ec48053f313fde433dd2068d50c3308687f0d9e5f4fb43e702d22dad2adf4",
+      "event_types": [
+        2000,
+        2001,
+        3000
+      ],
+      "ctors": [
+        6
       ],
       "comparands": [
         4

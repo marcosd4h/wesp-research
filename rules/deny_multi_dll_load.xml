@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-deny-dll-load" altitude="820360"/>
+  <rules>
+    <rule name="deny-dll-fo-create" event="FoCreate" eventType="2000"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool-deny\dll_target.dll"/>
+    </rule>
+    <rule name="deny-dll-fo-open" event="FoOpen" eventType="2001"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool-deny\dll_target.dll"/>
+    </rule>
+    <rule name="deny-dll-fs-section" event="FsCreateFileSection" eventType="3000"
+          lifetime="transient" action="block" disposition="access_denied">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool-deny\dll_target.dll"/>
+    </rule>
+  </rules>
+</esptool>

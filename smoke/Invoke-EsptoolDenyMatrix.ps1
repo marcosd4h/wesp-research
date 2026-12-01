@@ -235,6 +235,52 @@ function Invoke-DenyCoverageSuite {
         -ControlCmdLines @(((New-PendingTrigger 'setea') + " -FilePath `"$fsCtrl`"")) `
         -ExpectedDeniedHresult '0x80070005'
 
+    # 5b. Combined DLL load block (2000 + 2001 + 3000): deny_multi_dll_load.xml
+    $dllDenied = Join-Path $denyDir 'dll_target.dll'
+    $dllCtrl = Join-Path $denyDir 'dll_ctrl.dll'
+    Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\version.dll') -Destination $dllDenied -Force
+    Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\version.dll') -Destination $dllCtrl -Force
+    $dllSyncPrefix = Join-Path $denyDir 'dll_preopen_sync'
+    $dllReadyFile = $dllSyncPrefix + '_ready.txt'
+    $dllGoFile = $dllSyncPrefix + '_go.txt'
+    $dllPreOut = Join-Path $OutDir 'dll_preopen_sec.out'
+    $dllPreErr = Join-Path $OutDir 'dll_preopen_sec.err'
+    Remove-Item -LiteralPath $dllReadyFile, $dllGoFile, $dllPreOut, $dllPreErr -Force -ErrorAction SilentlyContinue
+    $preProc = Start-Process -FilePath 'powershell.exe' `
+        -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "$script:Root\Trigger-Pending.ps1", '-Mode', 'dllpreopen', '-FilePath', ($dllDenied + '|' + $dllCtrl), '-ObjectName', $dllSyncPrefix) `
+        -RedirectStandardOutput $dllPreOut -RedirectStandardError $dllPreErr -WindowStyle Hidden -PassThru
+    $preReadyDeadline = (Get-Date).AddSeconds(12)
+    while (-not (Test-Path -LiteralPath $dllReadyFile) -and -not $preProc.HasExited -and (Get-Date) -lt $preReadyDeadline) {
+        Start-Sleep -Milliseconds 100
+    }
+    try {
+        Invoke-HeldDeny -Title 'deny_dll_load' `
+            -RulesPath (Join-Path $RulesDir 'deny_multi_dll_load.xml') `
+            -Replace @{ '$nt:C:\tools\esptool-deny\dll_target.dll' = ('$nt:' + $dllDenied) } `
+            -DeniedCmdLines @(
+                "echo go> `"$dllGoFile`""
+                ((New-PendingTrigger 'fsop') + " -FilePath `"$dllDenied`" -WriteAscii dllload")
+            ) `
+            -ControlCmdLines @(((New-PendingTrigger 'fsop') + " -FilePath `"$dllCtrl`" -WriteAscii dllload")) `
+            -ExpectedDeniedHresult '0x80070005'
+    } finally {
+        if (-not (Test-Path -LiteralPath $dllGoFile)) {
+            Set-Content -LiteralPath $dllGoFile -Value 'go' -Encoding ASCII
+        }
+        [void]$preProc.WaitForExit(10000)
+        if (-not $preProc.HasExited) {
+            Stop-Process -Id $preProc.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $preTxt = ''
+    if (Test-Path -LiteralPath $dllPreOut) {
+        $preTxt = (Get-Content -LiteralPath $dllPreOut -Raw) -replace '\s+', ' '
+    }
+    $preDenyOk = ($preTxt -imatch 'deny_sec_image=0x800705AA') -and ($preTxt -imatch 'deny_sec_noexec=0x800705AA')
+    $preCtrlOk = ($preTxt -imatch 'ctrl_sec_image=0x00000000') -and ($preTxt -imatch 'ctrl_sec_noexec=0x00000000')
+    Add-Case 'deny_dll_preopen_sec_image_denied' '0' ($(if ($preDenyOk) { 0 } else { 1 })) 'deny' ('pre-opened SEC_IMAGE & SEC_IMAGE_NO_EXECUTE blocked: ' + $preTxt.Trim())
+    Add-Case 'deny_dll_preopen_sec_image_negative' '0' ($(if ($preCtrlOk) { 0 } else { 1 })) 'deny' ('pre-opened control SEC_IMAGE & SEC_IMAGE_NO_EXECUTE ok: ' + $preTxt.Trim())
+
     # 6. Registry handle matrix (7002..7014): deny_reg_handle_matrix.xml
     reg.exe add HKLM\SOFTWARE\esptool_deny_reghandle /v SmokeVal /t REG_SZ /d 1 /f | Out-Null
     reg.exe add HKLM\SOFTWARE\esptool_ctrl_reghandle /v SmokeVal /t REG_SZ /d 1 /f | Out-Null

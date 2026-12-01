@@ -1,6 +1,6 @@
 Windows Endpoint Security Platform (WESP) Research and esptool Harness
 
-This repository documents the Windows Endpoint Security Platform (`WESP`), introduced in Windows 11 `25H2` and `26H2` (`26200.9818` and `26300.9818`) and Windows 11 Insider Preview builds, alongside `esptool`, a standalone C++20 user-mode client, XML rule compiler, and live verification harness. The reference analysis synthesizes Microsoft's `49`-file official WESP SDK specification (`espclient.h` and `esptypes.h`) with static and dynamic reverse engineering of Windows 11 Insider Preview Build `10.0.29712.1013` (`wesp.sys`, `espclient.dll`, and `wesp_elam.sys`, file version `0.1.0.160494635`, raw `0.1.0.0`).
+This repository documents the Windows Endpoint Security Platform (`WESP`), introduced in Windows 11 `25H2` and `26H2` (`26200.9818` and `26300.9818`) and Windows 11 Insider Preview builds, alongside `esptool`, a standalone C++20 user-mode client, XML rule compiler, and live verification harness. The reference analysis synthesizes the official Microsoft WESP SDK specification (`espclient.h` and `esptypes.h`) with static and dynamic reverse engineering of Windows 11 Insider Preview Build `10.0.29712.1013` (`wesp.sys`, `espclient.dll`, and `wesp_elam.sys`, file version `0.1.0.160494635`, raw `0.1.0.0`).
 
 The WESP stack spans three operating system binaries:
 
@@ -8,7 +8,7 @@ The WESP stack spans three operating system binaries:
 - `espclient.dll`: User-mode client library exposing `120` PE exports (`arity 0..5`, or `155` SDK items including `33` header-only inline `EspGetProperty*` accessors and `2` callback typedefs) that compile rules and filter predicates into serialized wire graphs.
 - `wesp_elam.sys`: Early Launch Antimalware (`ELAM`) boot-driver sensor and `\WespElamQueue` early-boot telemetry staging module.
 
-The `esptool` harness links `espclient.dll` dynamically at runtime and compiles declarative XML rules across all `47` `EventSchema` entries (`46` active events plus `ESP_EVENT_TYPE_NONE`). The repository ships with `32` `doctest` host unit test suites (`200` test cases), `151` declarative XML rule documents indexed in `smoke/rules.manifest.json`, and an automated PowerShell guest verification suite.
+The `esptool` harness links `espclient.dll` dynamically at runtime and compiles declarative XML rules across all `47` `EventSchema` entries (`46` active events plus `ESP_EVENT_TYPE_NONE`). The repository ships with `32` `doctest` host unit test suites (`200` test cases), `152` declarative XML rule documents indexed in `smoke/rules.manifest.json`, and an automated PowerShell guest verification suite.
 
 # Documentation Index
 
@@ -16,7 +16,7 @@ Detailed specifications, reverse-engineering analysis, XML schemas, and test run
 
 - [WESP Reverse-Engineered Architecture and Official SDK Reference](docs/wesp_re_tech_reference.md): Kernel driver internals (`wesp.sys`), `espclient.dll` FFI serialization, `wesp_elam.sys` early-boot staging, `\EspFilterPort` wire tags `0..28`, `ROBDD` evaluation, `ESP_RULE_DESCRIPTOR` (`1,128` bytes), `47` `ESP_<EVENT>_CONFIG` and `46` `ESP_<EVENT>_PARAMETERS` layouts, `16` object families, `143` official properties, `18` `ESP_COMPARISON_TYPE` structures, and the Official MSDN versus Build `29712` comparison matrix.
 - [Esptool Architecture and Implementation Reference](docs/esptool_tech_reference.md): C++20 module design, runtime export binder (`120` PE exports), `34` CLI commands and `25` `ipc` opcodes, `0`, `1`, and `2` exit code contract, conditional `SeTcbPrivilege` worker hopping, `WESP_CLAIMS_V1`, `0x4D564900` MVI, and IFEO `WespPermissions` diagnostics, hardened `PipeServer` and `ProtectedService` concurrency, and RFC 8259 `--json` output envelopes.
-- [Esptool Declarative XML Rule Specification and Property Catalog](rules/README.md): XML rule grammar, symbolic and numeric attributes, `16`-family and `143`-property `ESP_<FAMILY>_PROPERTY_ID_*` catalog plus `16` `context:<key>` (`0x80000000`) macros, `47`-event `EventConfig` attachment slots, homogeneous N-ary combinators versus multi-slot `<filter>` siblings, native `Action = 5` (`BLOCK`), `ESP_EVENT_MODIFY` `1..4`, `18` `ESP_COMPARISON_TYPE` operators, `|` wildcard escape syntax, and the `151`-rule corpus.
+- [Esptool Declarative XML Rule Specification and Property Catalog](rules/README.md): XML rule grammar, symbolic and numeric attributes, `16`-family and `143`-property `ESP_<FAMILY>_PROPERTY_ID_*` catalog plus `16` `context:<key>` (`0x80000000`) macros, `47`-event `EventConfig` attachment slots, homogeneous N-ary combinators versus multi-slot `<filter>` siblings, native `Action = 5` (`BLOCK`), `ESP_EVENT_MODIFY` `1..4`, `18` `ESP_COMPARISON_TYPE` operators, `|` wildcard escape syntax, and the `152`-rule corpus.
 - [Esptool Automated Guest Smoke Suite Reference](smoke/README.md): Execution guide for `Run-EsptoolSmoke.ps1`, `Invoke-EsptoolDenyMatrix.ps1`, `Invoke-EsptoolXmlCoverage.ps1`, `Invoke-EsptoolGapCases.ps1`, safe kernel event triggers, negative-control filter validation, and [smoke/rules.manifest.json](smoke/rules.manifest.json).
 
 # WESP Architecture Overview
@@ -49,8 +49,8 @@ WESP replaces synchronous user-mode authorization callouts with pre-compiled in-
 | --- | --- |
 | `docs/` | Technical reference manuals: [docs/wesp_re_tech_reference.md](docs/wesp_re_tech_reference.md) (kernel, DLL, ELAM, and official SDK architecture) and [docs/esptool_tech_reference.md](docs/esptool_tech_reference.md) (`esptool` C++20 implementation and CLI reference). |
 | `esptool/` | C++20 source tree (`src/`), `32` `doctest` host unit test suites (`tests/`, `200` test cases), bundled `doctest` header (`third_party/doctest/`), `esptool.sln`, `esptool.vcxproj`, and `tests/esptool_tests.vcxproj`. |
-| `rules/` | Corpus of `151` declarative XML rule documents covering events, filters, combinators, collections, context keys, native `BLOCK` dispositions, and `ESP_EVENT_MODIFY` mutations, documented in [rules/README.md](rules/README.md). |
-| `smoke/` | PowerShell guest verification harness (`Run-EsptoolSmoke.ps1`, `Invoke-EsptoolDenyMatrix.ps1`, `Invoke-EsptoolXmlCoverage.ps1`, `Invoke-EsptoolGapCases.ps1`, `Trigger-*.ps1`), SHA-256 corpus index ([smoke/rules.manifest.json](smoke/rules.manifest.json), `151` rules), and [smoke/README.md](smoke/README.md). |
+| `rules/` | Corpus of `152` declarative XML rule documents covering events, filters, combinators, collections, context keys, native `BLOCK` dispositions, and `ESP_EVENT_MODIFY` mutations, documented in [rules/README.md](rules/README.md). |
+| `smoke/` | PowerShell guest verification harness (`Run-EsptoolSmoke.ps1`, `Invoke-EsptoolDenyMatrix.ps1`, `Invoke-EsptoolXmlCoverage.ps1`, `Invoke-EsptoolGapCases.ps1`, `Trigger-*.ps1`), SHA-256 corpus index ([smoke/rules.manifest.json](smoke/rules.manifest.json), `152` rules), and [smoke/README.md](smoke/README.md). |
 
 # Building and Unit Testing
 
@@ -84,7 +84,7 @@ Verified project settings in `esptool\esptool.vcxproj` and `esptool\tests\esptoo
 
 ## Host Unit Tests
 
-`esptool_tests.exe` embeds `32` `doctest` unit test suites (`200` test cases) exercising ABI struct sizes and field offsets, `47`-event `EventSchema` and `19` `ESP_*_CONFIG` layouts, all `18` `ESP_COMPARISON_TYPE` encoders, all `33` `ESP_VARIANT_TYPE` property decoders, XML rule parsing and `151`-file `rules.manifest.json` SHA-256 parity, `WESP_CLAIMS_V1` token attribute parsing, `SameImage` handle deduplication and argument quoting, mocked `Commands` CLI dispatch, and `16`-thread `ProtectedService` named-pipe concurrency. The test binary runs offline on any x64 Windows host without requiring `wesp.sys` or `espclient.dll`:
+`esptool_tests.exe` embeds `32` `doctest` unit test suites (`200` test cases) exercising ABI struct sizes and field offsets, `47`-event `EventSchema` and `19` `ESP_*_CONFIG` layouts, all `18` `ESP_COMPARISON_TYPE` encoders, all `33` `ESP_VARIANT_TYPE` property decoders, XML rule parsing and `152`-file `rules.manifest.json` SHA-256 parity, `WESP_CLAIMS_V1` token attribute parsing, `SameImage` handle deduplication and argument quoting, mocked `Commands` CLI dispatch, and `16`-thread `ProtectedService` named-pipe concurrency. The test binary runs offline on any x64 Windows host without requiring `wesp.sys` or `espclient.dll`:
 
 ```powershell
 esptool\build\bin\Debug\esptool_tests.exe
@@ -280,7 +280,7 @@ esptool\build\bin\Release\esptool.exe ipc capabilities --pipe esptool --event Fo
 
 # Automated Guest Verification
 
-The PowerShell suite under `smoke/` validates `esptool.exe` end-to-end on a test-signed Windows 11 Insider Preview (`10.0.29712+`) virtual machine (`109 / 109 PASS` under `-DenyOnly` and `514 / 514 PASS` across the full suite), covering all `34` CLI commands, `25` `ipc` opcodes, `82` CLI option forms, `120` PE exports, `46` active event types, `33` native `BLOCK` events, `4` `ESP_EVENT_MODIFY` types, `21` object-reference exports, `17` filter constructors (`0..16`), and all `151` XML rule documents recorded in [smoke/rules.manifest.json](smoke/rules.manifest.json):
+The PowerShell suite under `smoke/` validates `esptool.exe` end-to-end on a test-signed Windows 11 Insider Preview (`10.0.29712+`) virtual machine (`114 / 114 PASS` under `-DenyOnly` and `519 / 519 PASS` across the full suite), covering all `34` CLI commands, `25` `ipc` opcodes, `82` CLI option forms, `120` PE exports, `46` active event types, `33` native `BLOCK` events, `4` `ESP_EVENT_MODIFY` types, `21` object-reference exports, `17` filter constructors (`0..16`), and all `152` XML rule documents recorded in [smoke/rules.manifest.json](smoke/rules.manifest.json):
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File smoke\Run-EsptoolSmoke.ps1 `

@@ -219,6 +219,34 @@ public static class EspPendingNative {
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern IntPtr CreateFileMappingW(IntPtr hFile, IntPtr sec, uint protect, uint maxHigh, uint maxLow, string name);
 
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    public static extern IntPtr LoadLibraryExW(string lpLibFileName, IntPtr hFile, uint dwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool FreeLibrary(IntPtr hLibModule);
+
+    [DllImport("ntdll.dll")]
+    public static extern int NtCreateSection(
+        out IntPtr SectionHandle,
+        uint DesiredAccess,
+        IntPtr ObjectAttributes,
+        IntPtr MaximumSize,
+        uint SectionPageProtection,
+        uint AllocationAttributes,
+        IntPtr FileHandle);
+
+    public static int CreateImageSectionOnHandle(IntPtr fileHandle, bool noExecute) {
+        IntPtr hSec = IntPtr.Zero;
+        uint access = noExecute ? 0x0004u : 0x000F001Fu;
+        uint prot = noExecute ? 0x02u : 0x10u;
+        uint attrs = noExecute ? 0x11000000u : 0x01000000u;
+        int st = NtCreateSection(out hSec, access, IntPtr.Zero, IntPtr.Zero, prot, attrs, fileHandle);
+        if (st >= 0 && hSec != IntPtr.Zero) {
+            CloseHandle(hSec);
+        }
+        return NtStatusToHr(st);
+    }
+
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool GetFileInformationByHandleEx(IntPtr hFile, int infoClass, out FILE_BASIC_INFO info, uint size);
 
@@ -706,6 +734,16 @@ switch ($Mode) {
             Emit-TriggerResult $hrStat
             exit 0
         }
+        if ($op -eq 'dllload') {
+            $hMod = [EspPendingNative]::LoadLibraryExW($FilePath, [IntPtr]::Zero, 0)
+            if ($hMod -eq [IntPtr]::Zero) {
+                Emit-TriggerResult ([EspPendingNative]::Win32ToHr([Runtime.InteropServices.Marshal]::GetLastWin32Error()))
+            } else {
+                [void][EspPendingNative]::FreeLibrary($hMod)
+                Emit-TriggerResult 0
+            }
+            exit 0
+        }
         if ($op -eq 'querydir') {
             [EspPendingNative+WIN32_FIND_DATAW]$fd = New-Object EspPendingNative+WIN32_FIND_DATAW
             $fh = [EspPendingNative]::FindFirstFileW((Join-Path $FilePath '*'), [ref]$fd)
@@ -799,6 +837,37 @@ switch ($Mode) {
         $hm = [EspPendingNative]::CreateMailslotW(('\\.\mailslot\' + $ObjectName), 0, [uint32]::MaxValue, [IntPtr]::Zero)
         if ($hm -ne [IntPtr]::new(-1) -and $hm -ne [IntPtr]::Zero) { [void][EspPendingNative]::CloseHandle($hm) }
         Emit-TriggerResult 0
+    }
+    'dllpreopen' {
+        $parts = $FilePath -split '\|', 2
+        if ($parts.Count -lt 2) { Write-Output 'bad-dllpreopen-paths'; exit 2 }
+        $deniedDll = $parts[0]
+        $ctrlDll = $parts[1]
+        $readyFile = $ObjectName + '_ready.txt'
+        $goFile = $ObjectName + '_go.txt'
+        $execRead = [uint32]::Parse('80000020', 'HexNumber')
+        $hDenied = [EspPendingNative]::CreateFileW($deniedDll, $execRead, 7, [IntPtr]::Zero, 3, 0x80, [IntPtr]::Zero)
+        $hCtrl = [EspPendingNative]::CreateFileW($ctrlDll, $execRead, 7, [IntPtr]::Zero, 3, 0x80, [IntPtr]::Zero)
+        try {
+            if ($hDenied -eq [IntPtr]::new(-1) -or $hDenied -eq [IntPtr]::Zero -or
+                $hCtrl -eq [IntPtr]::new(-1) -or $hCtrl -eq [IntPtr]::Zero) {
+                Write-Output 'preopen_failed'
+                exit 1
+            }
+            Set-Content -LiteralPath $readyFile -Value 'READY' -Encoding ASCII
+            $deadline = (Get-Date).AddSeconds(20)
+            while (-not (Test-Path -LiteralPath $goFile) -and (Get-Date) -lt $deadline) {
+                Start-Sleep -Milliseconds 100
+            }
+            $hrDenImg = [EspPendingNative]::CreateImageSectionOnHandle($hDenied, $false)
+            $hrDenNoEx = [EspPendingNative]::CreateImageSectionOnHandle($hDenied, $true)
+            $hrCtlImg = [EspPendingNative]::CreateImageSectionOnHandle($hCtrl, $false)
+            $hrCtlNoEx = [EspPendingNative]::CreateImageSectionOnHandle($hCtrl, $true)
+            Write-Output ('deny_sec_image=0x{0:X8} deny_sec_noexec=0x{1:X8} ctrl_sec_image=0x{2:X8} ctrl_sec_noexec=0x{3:X8}' -f $hrDenImg, $hrDenNoEx, $hrCtlImg, $hrCtlNoEx)
+        } finally {
+            if ($hDenied -ne [IntPtr]::new(-1) -and $hDenied -ne [IntPtr]::Zero) { [void][EspPendingNative]::CloseHandle($hDenied) }
+            if ($hCtrl -ne [IntPtr]::new(-1) -and $hCtrl -ne [IntPtr]::Zero) { [void][EspPendingNative]::CloseHandle($hCtrl) }
+        }
     }
     default {
         Write-Output ("unknown mode {0}" -f $Mode)
