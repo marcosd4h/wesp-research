@@ -720,4 +720,24 @@ TEST_CASE("ParseOptions and CommandNeedsWorker cover Phase-3 RC-07 CLI flags and
   CHECK(rem.lifetime_set);
   CHECK(rem.collection_lifetime == 2);
   CHECK(rem.all_client);
+
+  const Options ctx_custom = MustParse({
+      L"refs", L"filestream", L"--path", L"C:\\temp\\sample.dat",
+      L"--context-set", L"--context-key", L"1", L"--context-value",
+      L"0x57455350", L"--context-lifetime", L"boot-session",
+  });
+  CHECK(ctx_custom.context_set);
+  CHECK(ctx_custom.context_key == "1");
+  CHECK(ctx_custom.context_value == "0x57455350");
+  CHECK(ctx_custom.context_lifetime == "boot-session");
+
+  const Options mon_zero =
+      MustParse({L"monitor", L"--rules", L"r.xml", L"--expect-zero"});
+  CHECK(mon_zero.expect_zero);
+  CHECK_FALSE(mon_zero.allow_zero);
+
+  MustReject({L"monitor", L"--expect-zero", L"--allow-zero"},
+             "cannot specify both --expect-zero and --allow-zero");
+  MustReject({L"refs", L"file", L"--context-set", L"--context-remove"},
+             "cannot specify both --context-set and --context-remove");
 }

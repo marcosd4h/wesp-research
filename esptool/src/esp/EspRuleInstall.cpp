@@ -1164,6 +1164,8 @@ InstallStatus EspSession::InstallRules(const model::RuleDocument& document,
 
   struct BuiltDocRule {
     Rule handle{};
+    Guid assigned_id{};
+    std::string label;
     std::uint32_t event_type = 0;
     std::vector<std::size_t> child_doc_indices;
   };
@@ -1362,7 +1364,11 @@ InstallStatus EspSession::InstallRules(const model::RuleDocument& document,
       continue;
     }
     built[idx].handle = Rule{raw};
+    built[idx].label = label;
     built[idx].event_type = spec.eventType;
+    if (spec.hasId) {
+      built[idx].assigned_id = spec.id;
+    }
     rules_.push_back(built[idx].handle);
     if (const ExportDescriptor* id_desc = api_.Find("EspGetRuleId");
         id_desc != nullptr && id_desc->address != nullptr) {
@@ -1371,10 +1377,12 @@ InstallStatus EspSession::InstallRules(const model::RuleDocument& document,
         Warn(std::format("EspGetRuleId returned null/failed for rule '{}'",
                          label));
         all_ok = false;
-      } else if (spec.hasId && !IsNull(spec.id) &&
-                 assigned_id != spec.id) {
-        Warn(std::format("EspGetRuleId mismatch for rule '{}'", label));
-        all_ok = false;
+      } else {
+        built[idx].assigned_id = assigned_id;
+        if (spec.hasId && !IsNull(spec.id) && assigned_id != spec.id) {
+          Warn(std::format("EspGetRuleId mismatch for rule '{}'", label));
+          all_ok = false;
+        }
       }
     }
   }
@@ -1428,6 +1436,9 @@ InstallStatus EspSession::InstallRules(const model::RuleDocument& document,
   bool clear_pending = (update_flags & kRuleUpdateFlagRemoveAllExisting) != 0u;
   std::vector<bool> subrule_used_by_committed(n_rules, false);
 
+  if ((update_flags & kRuleUpdateFlagRemoveAllExisting) != 0u) {
+    installed_rule_summaries_.clear();
+  }
   for (const TopLevelCandidate& cand : top_entries) {
     const std::uint32_t call_flags = clear_pending
                                          ? kRuleUpdateFlagRemoveAllExisting
@@ -1435,6 +1446,9 @@ InstallStatus EspSession::InstallRules(const model::RuleDocument& document,
     if (SubmitRuleBatch({cand.entry}, call_flags)) {
       clear_pending = false;
       ++committed;
+      installed_rule_summaries_.push_back(InstalledRuleSummary{
+          built[cand.doc_idx].assigned_id, built[cand.doc_idx].label,
+          built[cand.doc_idx].event_type, 0u});
       for (const std::size_t child_idx : built[cand.doc_idx].child_doc_indices) {
         subrule_used_by_committed[child_idx] = true;
       }

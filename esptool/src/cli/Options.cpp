@@ -86,6 +86,9 @@ constexpr std::array kStringFlags = std::to_array<StringFlag>({
     {"--remove-rule", &Options::remove_rule},
     {"--enable-rule", &Options::enable_rule},
     {"--disable-rule", &Options::disable_rule},
+    {"--context-key", &Options::context_key},
+    {"--context-value", &Options::context_value},
+    {"--context-lifetime", &Options::context_lifetime},
 });
 
 struct BoolFlag {
@@ -124,6 +127,9 @@ constexpr std::array kBoolFlags = std::to_array<BoolFlag>({
     {"--duplicate", &Options::duplicate},
     {"--context-set", &Options::context_set},
     {"--context-enum", &Options::context_enum},
+    {"--context-remove", &Options::context_remove},
+    {"--expect-zero", &Options::expect_zero},
+    {"--allow-zero", &Options::allow_zero},
     {"--enum-ids", &Options::enum_ids},
     {"--open", &Options::open_collection},
 });
@@ -326,6 +332,41 @@ bool ParseOptions(int argc, wchar_t** argv, Options& out, std::string& error) {
     error = "cannot specify both --no-hop and --force-hop";
     return false;
   }
+  if (out.expect_zero && out.allow_zero) {
+    error = "cannot specify both --expect-zero and --allow-zero";
+    return false;
+  }
+  if (out.context_set && out.context_remove) {
+    error = "cannot specify both --context-set and --context-remove";
+    return false;
+  }
+  if (!out.context_key.empty()) {
+    std::uint64_t parsed_key = 0;
+    if (!text::ParseUnsigned(text::Trim(out.context_key), parsed_key) ||
+        parsed_key > 0x7FFFFFFFu) {
+      error = std::format("invalid value for --context-key: {}", out.context_key);
+      return false;
+    }
+  }
+  if (!out.context_value.empty()) {
+    std::uint64_t parsed_val = 0;
+    if (!text::ParseUnsigned(text::Trim(out.context_value), parsed_val)) {
+      error =
+          std::format("invalid value for --context-value: {}", out.context_value);
+      return false;
+    }
+  }
+  if (!out.context_lifetime.empty()) {
+    const std::string_view life = text::Trim(out.context_lifetime);
+    const bool valid = life == "1" || life == "2" ||
+                       text::EqualsIgnoreCase(life, "client-session") ||
+                       text::EqualsIgnoreCase(life, "boot-session");
+    if (!valid) {
+      error = std::format("invalid value for --context-lifetime: {}",
+                          out.context_lifetime);
+      return false;
+    }
+  }
   if (!out.level.empty()) {
     LogLevel parsed_level = LogLevel::Info;
     if (!ParseLevel(out.level, parsed_level)) {
@@ -448,6 +489,12 @@ std::string Usage() {
       "  --from-notify              execute query/refs from live notification\n"
       "  --duplicate                duplicate created object reference\n"
       "  --context-set/--context-enum exercise/enumerate context keys\n"
+      "  --context-remove           delete --context-key on refs target\n"
+      "  --context-key <id>         context key ID (0..0x7FFFFFFF) for refs\n"
+      "  --context-value <u64>      UINT64 context key value for --context-set\n"
+      "  --context-lifetime <1|2>   context key lifetime (client-session|boot-session)\n"
+      "  --expect-zero              require 0 notifications in monitor\n"
+      "  --allow-zero               succeed on 0 or more notifications in monitor\n"
       "  --type <1|2|3>             collection value type (1=int, 2=string, 3=binary)\n"
       "  --collection-lifetime <1..3> collection lifetime (1=client, 2=boot, 3=persisted)\n"
       "  --lifetime <1..4>          rule/queue/collection lifetime selector\n"

@@ -101,6 +101,9 @@ void AppendString(std::vector<std::byte>& out, std::string_view value) {
   set_bit(25, o.context_enum);
   set_bit(26, o.enum_ids);
   set_bit(27, o.open_collection);
+  set_bit(28, o.context_remove);
+  set_bit(29, o.expect_zero);
+  set_bit(30, o.allow_zero);
   return f;
 }
 
@@ -134,6 +137,9 @@ void UnpackOptionFlags(std::uint32_t f, IpcRequestOptions& o) noexcept {
   o.context_enum = bit(25);
   o.enum_ids = bit(26);
   o.open_collection = bit(27);
+  o.context_remove = bit(28);
+  o.expect_zero = bit(29);
+  o.allow_zero = bit(30);
 }
 
 void EncodeStructuredBody(const Request& req, std::vector<std::byte>& body) {
@@ -170,6 +176,9 @@ void EncodeStructuredBody(const Request& req, std::vector<std::byte>& body) {
   AppendString(body, o.disable_rule);
   AppendString(body, o.state_callback);
   AppendString(body, o.call_one_target);
+  AppendString(body, o.context_key);
+  AppendString(body, o.context_value);
+  AppendString(body, o.context_lifetime);
 }
 
 [[nodiscard]] bool DecodeStructuredBody(std::span<const std::byte> raw,
@@ -207,7 +216,10 @@ void EncodeStructuredBody(const Request& req, std::vector<std::byte>& body) {
          ReadString(rem, o.rule_id) && ReadString(rem, o.remove_rule) &&
          ReadString(rem, o.enable_rule) && ReadString(rem, o.disable_rule) &&
          ReadString(rem, o.state_callback) &&
-         ReadString(rem, o.call_one_target) && rem.empty();
+         ReadString(rem, o.call_one_target) &&
+         ReadString(rem, o.context_key) &&
+         ReadString(rem, o.context_value) &&
+         ReadString(rem, o.context_lifetime) && rem.empty();
 }
 
 using text::Win32Message;

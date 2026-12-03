@@ -109,6 +109,11 @@ TEST_CASE("Encode and Decode round-trip structured IpcRequestOptions across all 
     req.options.json = true;
     req.options.iocp = true;
     req.options.fresh = true;
+    req.options.context_key = "1";
+    req.options.context_value = "0x57455350";
+    req.options.context_lifetime = "boot-session";
+    req.options.context_remove = true;
+    req.options.expect_zero = true;
 
     const std::vector<std::byte> wire = Encode(req);
     Request out;
@@ -127,6 +132,11 @@ TEST_CASE("Encode and Decode round-trip structured IpcRequestOptions across all 
     CHECK(out.options.json);
     CHECK(out.options.iocp);
     CHECK(out.options.fresh);
+    CHECK(out.options.context_key == "1");
+    CHECK(out.options.context_value == "0x57455350");
+    CHECK(out.options.context_lifetime == "boot-session");
+    CHECK(out.options.context_remove);
+    CHECK(out.options.expect_zero);
   }
 }
 

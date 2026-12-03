@@ -251,6 +251,7 @@ void EspSession::Disconnect() {
   TeardownQueueGracefully();
   FreeOwnedNotifications();
   CloseOwned(rules_, "EspCloseRule");
+  installed_rule_summaries_.clear();
   CloseOwned(filters_, "EspCloseFilter");
   CloseOwned(collections_, "EspCloseCollection");
   CloseOwned(object_refs_, "EspCloseEventObjectReference");
@@ -490,6 +491,7 @@ bool EspSession::RemoveAllRules() {
   Record("EspRemoveAllRulesForClient", result);
   if (Succeeded(result)) {
     CloseOwned(rules_, "EspCloseRule");
+    installed_rule_summaries_.clear();
   }
   return Succeeded(result);
 }
@@ -1059,6 +1061,16 @@ bool EspSession::EmitCompleteAndRearm(Notification delivered,
                                       unsigned max_notifications) {
   const auto* bytes = static_cast<const std::byte*>(delivered.get());
   ++notifications_received_;
+  if (bytes != nullptr) {
+    NotificationKeys nkeys;
+    if (DecodeNotificationKeys(bytes, nkeys) && !IsNull(nkeys.rule_id)) {
+      for (InstalledRuleSummary& item : installed_rule_summaries_) {
+        if (item.id == nkeys.rule_id) {
+          ++item.hits;
+        }
+      }
+    }
+  }
   const std::string line =
       bytes == nullptr
           ? FormatEmptyNotificationLine(notifications_received_)
@@ -1088,6 +1100,7 @@ bool EspSession::EmitCompleteAndRearm(Notification delivered,
 void EspSession::PumpNotifications(unsigned milliseconds,
                                    unsigned max_notifications) {
   notifications_received_ = 0;
+  ResetRuleHitCounts();
   if (!queue_handle_) {
     Warn(
         "PumpNotifications has no created event queue; holding without "
@@ -1157,6 +1170,7 @@ void EspSession::PumpConnectedIocp(HANDLE iocp_port, unsigned milliseconds,
 void EspSession::PumpNotificationsIocp(unsigned milliseconds,
                                        unsigned max_notifications) {
   notifications_received_ = 0;
+  ResetRuleHitCounts();
   if (!queue_handle_) {
     Warn(
         "PumpNotificationsIocp has no created event queue; holding without "

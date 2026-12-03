@@ -1037,6 +1037,16 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
       jw.String(rid);
     }
     jw.EndArray();
+    jw.Key("by_rule").BeginArray();
+    for (const auto& rs : session.InstalledRuleSummaries()) {
+      jw.BeginObject();
+      jw.Key("id").String(FormatGuidValue(rs.id));
+      jw.Key("name").String(rs.name);
+      jw.Key("event_type").Uint64(rs.event_type);
+      jw.Key("hits").Uint64(rs.hits);
+      jw.EndObject();
+    }
+    jw.EndArray();
     WriteStepsJson(jw, session);
     jw.EndEnvelope();
     session.Disconnect();
@@ -1104,8 +1114,11 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
     session.PumpNotifications(options.duration_ms, options.max_notifications);
   }
   const unsigned received = session.NotificationsReceived();
-  const bool ok = received > 0;
-  const esp::EspResult hr = ok ? esp::kOk : esp::kTimeout;
+  const bool ok = options.expect_zero
+                      ? (received == 0u)
+                      : (options.allow_zero ? true : (received > 0u));
+  const esp::EspResult hr =
+      ok ? esp::kOk : (options.expect_zero ? esp::kFail : esp::kTimeout);
 
   if (options.json) {
     LogSteps(session);
@@ -1113,6 +1126,16 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
     jw.BeginEnvelope(ok, "monitor", hr);
     jw.Key("client_id").String(FormatGuidValue(session.ClientId()));
     jw.Key("received").Uint64(received);
+    jw.Key("by_rule").BeginArray();
+    for (const auto& rs : session.InstalledRuleSummaries()) {
+      jw.BeginObject();
+      jw.Key("id").String(FormatGuidValue(rs.id));
+      jw.Key("name").String(rs.name);
+      jw.Key("event_type").Uint64(rs.event_type);
+      jw.Key("hits").Uint64(rs.hits);
+      jw.EndObject();
+    }
+    jw.EndArray();
     WriteStepsJson(jw, session);
     jw.EndEnvelope();
     session.Disconnect();
@@ -1122,6 +1145,11 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
 
   ReportSession(session, true);
   std::printf("received %u notifications\n", received);
+  for (const auto& rs : session.InstalledRuleSummaries()) {
+    std::printf("rule-hits %s name=\"%s\" event=%u hits=%u\n",
+                FormatGuidValue(rs.id).c_str(), rs.name.c_str(), rs.event_type,
+                rs.hits);
+  }
   if (Log::WouldLog(LogLevel::Info)) {
     Log::Info(std::format("monitor: received {}", received));
   }
@@ -2367,6 +2395,34 @@ void FindProcessEqualsLeaf(const model::FilterNode& node, bool under_not,
   return ok;
 }
 
+[[nodiscard]] esp::EspContextKeyUpdateRaw BuildRefContextUpdate(
+    const Options& options, bool is_remove) {
+  std::int32_t key_id = esp::kContextKeyId;
+  if (!options.context_key.empty()) {
+    std::uint64_t parsed_key = 0;
+    if (text::ParseUnsigned(text::Trim(options.context_key), parsed_key) &&
+        parsed_key <= 0x7FFFFFFFu) {
+      key_id = static_cast<std::int32_t>(parsed_key);
+    }
+  }
+  std::uint32_t lifetime = esp::kContextKeyLifetimeClientSession;
+  if (!options.context_lifetime.empty()) {
+    const std::string_view life = text::Trim(options.context_lifetime);
+    if (life == "2" || text::EqualsIgnoreCase(life, "boot-session")) {
+      lifetime = esp::kContextKeyLifetimeBootSession;
+    }
+  }
+  if (is_remove) {
+    return esp::EspContextKeyUpdateRaw::MakeDelete(key_id, lifetime);
+  }
+  std::uint64_t val = esp::kDefaultContextKeyValue;
+  if (!options.context_value.empty()) {
+    (void)text::ParseUnsigned(text::Trim(options.context_value), val);
+  }
+  return esp::EspContextKeyUpdateRaw::MakeUint64(
+      key_id, val, lifetime, esp::kContextKeyOpCreateOrReplace);
+}
+
 [[nodiscard]] bool ApplyOptionalRefOps(esp::EspSession& session,
                                        const Options& options,
                                        const std::string& kind,
@@ -2404,8 +2460,19 @@ void FindProcessEqualsLeaf(const model::FilterNode& node, bool under_not,
       }
     }
   }
-  if (options.context_set && !session.SetEventObjectContextKey(view)) {
-    ok = false;
+  if (options.context_set) {
+    alignas(8) const esp::EspContextKeyUpdateRaw upd =
+        BuildRefContextUpdate(options, false);
+    if (!session.SetEventObjectContextKey(view, upd)) {
+      ok = false;
+    }
+  }
+  if (options.context_remove) {
+    alignas(8) const esp::EspContextKeyUpdateRaw upd =
+        BuildRefContextUpdate(options, true);
+    if (!session.SetEventObjectContextKey(view, upd)) {
+      ok = false;
+    }
   }
   if (options.context_enum && !session.EnumerateEventObjectContextKeys(view)) {
     ok = false;
@@ -2961,6 +3028,12 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
       jw.Key("ok").Bool(qp.ok);
       jw.Key("value").RawValue(qp.json_value);
       jw.EndObject();
+    }
+    jw.EndArray();
+    jw.Key("context_key_count").Uint64(session.DecodedContextKeys().size());
+    jw.Key("context_keys").BeginArray();
+    for (const auto& ck : session.DecodedContextKeys()) {
+      jw.RawValue(ck.json_value);
     }
     jw.EndArray();
     WriteStepsJson(jw, session);
@@ -3522,6 +3595,9 @@ void PopulateIpcRequestOptions(const Options& src,
   dst.enable_rule = src.enable_rule;
   dst.disable_rule = src.disable_rule;
   dst.state_callback = src.state_callback;
+  dst.context_key = src.context_key;
+  dst.context_value = src.context_value;
+  dst.context_lifetime = src.context_lifetime;
   dst.duration_ms = src.duration_ms;
   dst.max_notifications = src.max_notifications;
   dst.collection_type = src.collection_type;
@@ -3552,6 +3628,9 @@ void PopulateIpcRequestOptions(const Options& src,
   dst.duplicate = src.duplicate;
   dst.context_set = src.context_set;
   dst.context_enum = src.context_enum;
+  dst.context_remove = src.context_remove;
+  dst.expect_zero = src.expect_zero;
+  dst.allow_zero = src.allow_zero;
   dst.enum_ids = src.enum_ids;
   dst.open_collection = src.open_collection;
 }

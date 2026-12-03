@@ -1070,12 +1070,19 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
                        : std::numeric_limits<unsigned>::max());
         HoldOrPumpWithStop(*target_session, needs_queue, opt.iocp,
                            opt.duration_ms, max_ev, stop_event);
-        if (request.kind == ipc::RequestKind::Monitor &&
-            target_session->NotificationsReceived() == 0) {
-          response.status = esp::kTimeout;
+        if (request.kind == ipc::RequestKind::Monitor) {
+          const unsigned got = target_session->NotificationsReceived();
+          if (opt.expect_zero) {
+            if (got != 0u) {
+              response.status = esp::kFail;
+            }
+          } else if (!opt.allow_zero && got == 0u) {
+            response.status = esp::kTimeout;
+          }
         }
       }
 
+      const auto rule_summaries = target_session->InstalledRuleSummaries();
       std::vector<std::string> rule_ids;
       for (const esp::Rule& r : target_session->InstalledRules()) {
         esp::Guid rid{};
@@ -1105,6 +1112,16 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
         jw.Key("rule_ids").BeginArray();
         for (const std::string& rid : rule_ids) {
           jw.String(rid);
+        }
+        jw.EndArray();
+        jw.Key("by_rule").BeginArray();
+        for (const auto& rs : rule_summaries) {
+          jw.BeginObject();
+          jw.Key("id").String(FormatGuidVal(rs.id));
+          jw.Key("name").String(rs.name);
+          jw.Key("event_type").Uint64(rs.event_type);
+          jw.Key("hits").Uint64(rs.hits);
+          jw.EndObject();
         }
         jw.EndArray();
         jw.EndEnvelope();
@@ -1655,6 +1672,8 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
           raw_kind.empty() ? "all"
                            : std::string(esp::CanonicalQueryKind(raw_kind));
 
+      int ipc_obj_type = 0;
+      std::uint64_t ipc_obj_id = 0;
       if (request.kind == ipc::RequestKind::Query && raw_kind.empty()) {
         ok = sub.QueryAllProperties();
       } else if (canon_kind == "client") {
@@ -1714,6 +1733,8 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
           if (!sub.UnwrapReference(ref, view) || !view) {
             ok = false;
           } else {
+            (void)sub.GetEventObjectType(view, ipc_obj_type);
+            (void)sub.GetEventObjectId(view, ipc_obj_id);
             if (opt.duplicate) {
               esp::ObjectReference dup;
               if (sub.DuplicateReference(ref, dup)) {
@@ -1761,8 +1782,35 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
                 }
               }
             }
-            if (opt.context_set && !sub.SetEventObjectContextKey(view)) {
-              ok = false;
+            if (opt.context_set || opt.context_remove) {
+              std::int32_t key_id = esp::kContextKeyId;
+              if (!opt.context_key.empty()) {
+                std::uint64_t pk = 0;
+                if (text::ParseUnsigned(text::Trim(opt.context_key), pk) &&
+                    pk <= 0x7FFFFFFFu) {
+                  key_id = static_cast<std::int32_t>(pk);
+                }
+              }
+              std::uint32_t life = esp::kContextKeyLifetimeClientSession;
+              if (!opt.context_lifetime.empty()) {
+                const std::string_view lf = text::Trim(opt.context_lifetime);
+                if (lf == "2" || text::EqualsIgnoreCase(lf, "boot-session")) {
+                  life = esp::kContextKeyLifetimeBootSession;
+                }
+              }
+              std::uint64_t val = esp::kDefaultContextKeyValue;
+              if (!opt.context_value.empty()) {
+                (void)text::ParseUnsigned(text::Trim(opt.context_value), val);
+              }
+              alignas(8) const esp::EspContextKeyUpdateRaw upd =
+                  opt.context_remove
+                      ? esp::EspContextKeyUpdateRaw::MakeDelete(key_id, life)
+                      : esp::EspContextKeyUpdateRaw::MakeUint64(
+                            key_id, val, life,
+                            esp::kContextKeyOpCreateOrReplace);
+              if (!sub.SetEventObjectContextKey(view, upd)) {
+                ok = false;
+              }
             }
             if (opt.context_enum &&
                 !sub.EnumerateEventObjectContextKeys(view)) {
@@ -1782,6 +1830,16 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
             ok, request.kind == ipc::RequestKind::Refs ? "refs" : "query",
             response.status);
         jw.Key("kind").String(canon_kind);
+        if (request.kind == ipc::RequestKind::Refs) {
+          jw.Key("object_type").Int64(ipc_obj_type);
+          jw.Key("object_id").Uint64(ipc_obj_id);
+          jw.Key("context_key_count").Uint64(sub.DecodedContextKeys().size());
+          jw.Key("context_keys").BeginArray();
+          for (const auto& ck : sub.DecodedContextKeys()) {
+            jw.RawValue(ck.json_value);
+          }
+          jw.EndArray();
+        }
         jw.Key("properties").BeginArray();
         for (const auto& qp : sub.QueriedProperties()) {
           jw.BeginObject();

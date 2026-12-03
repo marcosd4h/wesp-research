@@ -126,8 +126,24 @@ class EspSession {
   [[nodiscard]] bool EnableRulesByIds(const std::vector<Guid>& rule_ids);
   [[nodiscard]] bool DisableRulesByIds(const std::vector<Guid>& rule_ids);
   [[nodiscard]] bool GetRuleId(Rule rule, Guid& out_id);
+  struct InstalledRuleSummary {
+    Guid id{};
+    std::string name;
+    std::uint32_t event_type = 0;
+    std::uint32_t hits = 0;
+  };
+
   [[nodiscard]] const std::vector<Rule>& InstalledRules() const noexcept {
     return rules_;
+  }
+  [[nodiscard]] const std::vector<InstalledRuleSummary>&
+  InstalledRuleSummaries() const noexcept {
+    return installed_rule_summaries_;
+  }
+  void ResetRuleHitCounts() noexcept {
+    for (InstalledRuleSummary& item : installed_rule_summaries_) {
+      item.hits = 0;
+    }
   }
   [[nodiscard]] EspResult AttachFilterToDescriptor(RuleDescriptor& descriptor,
                                                    const model::RuleSpec& spec,
@@ -457,6 +473,7 @@ class EspSession {
   Guid client_id_{};
   unsigned notifications_received_ = 0;
   std::vector<Rule> rules_;
+  std::vector<InstalledRuleSummary> installed_rule_summaries_;
   std::vector<Filter> filters_;
   std::vector<Collection> collections_;
   std::vector<std::pair<std::string, Collection>> named_collections_;

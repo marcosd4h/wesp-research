@@ -74,6 +74,9 @@ struct IpcRequestOptions {
   std::string disable_rule;
   std::string state_callback;
   std::string call_one_target;
+  std::string context_key;
+  std::string context_value;
+  std::string context_lifetime;
   std::uint32_t duration_ms = 5000;
   std::uint32_t max_notifications = 10;
   std::uint32_t collection_type = 2;
@@ -104,6 +107,9 @@ struct IpcRequestOptions {
   bool duplicate = false;
   bool context_set = false;
   bool context_enum = false;
+  bool context_remove = false;
+  bool expect_zero = false;
+  bool allow_zero = false;
   bool enum_ids = false;
   bool open_collection = false;
 };

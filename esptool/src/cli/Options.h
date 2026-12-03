@@ -49,6 +49,9 @@ struct Options {
   std::string remove_rule;
   std::string enable_rule;
   std::string disable_rule;
+  std::string context_key;
+  std::string context_value;
+  std::string context_lifetime;
   unsigned duration_ms = kDefaultDurationMs;
   unsigned max_notifications = kDefaultMaxNotifications;
   unsigned collection_type = 2;
@@ -93,6 +96,9 @@ struct Options {
   bool duplicate = false;
   bool context_set = false;
   bool context_enum = false;
+  bool context_remove = false;
+  bool expect_zero = false;
+  bool allow_zero = false;
   bool enum_ids = false;
   bool open_collection = false;
   std::vector<std::wstring> tokens;
