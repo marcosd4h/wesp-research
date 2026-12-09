@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises RuleDescriptor CurrentProcessConfig (+680 -> +1064) actor parent
+  chain on RegOpenKey (7001), which has no event-blob process slot.
+-->
+<esptool>
+  <client name="esptool-reg-actor-parent" altitude="413040"/>
+  <rules>
+    <rule name="reg-open-actor-parent" event="RegOpenKey" eventType="7001"
+          lifetime="transient" action="notify">
+      <filter type="8" property="1" op="eq"
+              value="\REGISTRY\MACHINE\SOFTWARE\esptool_parent_reg_probe"/>
+      <filter type="10" scope="actor-parent" property="20"
+              op="match" value="*powershell.exe"/>
+    </rule>
+  </rules>
+</esptool>

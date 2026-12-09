@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises signed negative INT64 integer collection entries, literal
+  supportPatternMatch="false" string collections, removeAllExisting="true",
+  and <entry op="add|remove"> mutations.
+-->
+<esptool>
+  <client name="esptool-coll-signed-lit" altitude="413170"/>
+  <collections>
+    <collection name="signed-ints" type="integer" lifetime="client-session">
+      <entry>-1</entry>
+      <entry>-42</entry>
+      <entry op="add">0</entry>
+      <entry op="add">1</entry>
+      <entry op="add">2</entry>
+      <entry op="remove">-42</entry>
+    </collection>
+    <collection name="literal-cmds" type="string" caseSensitive="false"
+                supportPatternMatch="false" removeAllExisting="true">
+      <entry op="add">*literal_no_wildcard*</entry>
+      <entry op="add">$nt:C:\Windows\System32\cmd.exe</entry>
+      <entry op="add">removed-sentinel</entry>
+      <entry op="remove">removed-sentinel</entry>
+    </collection>
+  </collections>
+  <rules>
+    <rule name="proc-signed-int-and-literal-str" event="ProcessCreate"
+          eventType="1000" lifetime="transient" action="notify">
+      <filter type="10" property="20" op="in" collection="literal-cmds"/>
+      <filter type="10" property="13" op="in" collection="signed-ints"/>
+    </rule>
+  </rules>
+</esptool>

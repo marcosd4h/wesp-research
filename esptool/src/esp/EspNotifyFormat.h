@@ -19,6 +19,7 @@ struct DecodedProperty {
   std::uint64_t raw_value = 0;
   std::string name;
   std::string formatted_value;
+  std::string json_value;
   bool is_string = false;
 };
 
@@ -50,5 +51,9 @@ struct NotificationKeys {
 [[nodiscard]] std::string FormatEmptyNotificationLine(unsigned index);
 [[nodiscard]] std::string FormatQueueNotification(const std::byte* bytes,
                                                   unsigned index);
+[[nodiscard]] std::string FormatNotificationKeysJson(
+    const NotificationKeys& keys, unsigned index);
+[[nodiscard]] std::string FormatQueueNotificationJson(const std::byte* bytes,
+                                                      unsigned index);
 
 }  // namespace esptool::esp

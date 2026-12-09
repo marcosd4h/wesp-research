@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises standalone <include-value> for RegValueQuery (OldData) plus
+  NewData and ValueName on RegSetValueKey (7003).
+-->
+<esptool>
+  <client name="esptool-inc-reg-olddata" altitude="413100"/>
+  <rules>
+    <rule name="reg-setvalue-include-olddata" event="RegSetValueKey"
+          eventType="7003" lifetime="transient" action="notify">
+      <filter type="8" property="1" op="eq"
+              value="\REGISTRY\MACHINE\SOFTWARE\esptool_inc_regval"/>
+      <include-value field="ValueName" include="true"/>
+      <include-value field="OldData" include="true"/>
+      <include-value field="NewData" include="true"/>
+    </rule>
+  </rules>
+</esptool>

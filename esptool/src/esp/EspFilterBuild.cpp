@@ -166,8 +166,8 @@ bool EspSession::ResolveFilterCollection(
     return out_collection_abi != nullptr;
   }
   if (expected_collection_type == kCollectionTypeInteger) {
-    std::uint64_t parsed = 0;
-    if (!text::ParseUnsigned(text::Trim(node.value), parsed) ||
+    std::int64_t parsed = 0;
+    if (!ParseComparandSignedInt64(text::Trim(node.value), parsed) ||
         !CreateIntegerCollection(parsed, collection) || !collection) {
       return false;
     }

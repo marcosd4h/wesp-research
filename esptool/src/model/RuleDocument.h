@@ -36,6 +36,24 @@ struct NumericTransformSpec {
   std::uint64_t value = 0;
 };
 
+// Optional per-sub-predicate overrides for composite comparands (G-10):
+// EaList, EcpList, TokenGroups, TokenPrivileges, MemoryAddressBasic,
+// SecurityDescriptor. Empty/default values preserve historical EQUALS/raw
+// behavior for all existing XML documents.
+struct SubPredicateOpts {
+  std::string opName;
+  std::string collectionName;
+  std::optional<bool> caseSensitive;
+  bool hasBindingKey = false;
+  std::uint64_t bindingKey = 0;
+  std::vector<NumericTransformSpec> lhsTransforms;
+  std::vector<NumericTransformSpec> rhsTransforms;
+  std::uint32_t lhsOffset = 0;
+  std::uint32_t lhsLength = 0;
+  std::uint32_t rhsOffset = 0;
+  std::uint32_t rhsLength = 0;
+};
+
 // A single predicate tree node.
 struct FilterNode {
   FilterKind kind = FilterKind::Leaf;
@@ -71,6 +89,24 @@ struct FilterNode {
   std::uint32_t lhsLength = 0;
   std::uint32_t rhsOffset = 0;
   std::uint32_t rhsLength = 0;
+
+  // Parent-chain process predicate attributes (VG-19 / G-01) and domain object
+  // config Flags (G-06). scope="parent" | "ancestors" (or qualified
+  // "requestor-parent", "actor-parent", "source-parent", "target-process-parent",
+  // "lock-owner-parent", "creator-parent", etc.) routes a process-kind leaf to
+  // the nested ESP_PROCESS_CONFIG.parent_process_config chain instead of the
+  // process object's own Filter slot.
+  // - objectFlags: Flags written at +0 of the target domain object config
+  //   (0x01 = SKIP_IF_OBJECT_ABSENT on the 7 supporting object configs;
+  //   0x01..0x1F on child ESP_PROCESS_CONFIG).
+  // - parentFlags: Flags written at +0 of the target nested parent
+  //   ESP_PROCESS_CONFIG node (valid mask 0x1F; 0x08 and 0x10 mutually
+  //   exclusive).
+  // - parentDepth: 1-based depth (1..8) where the filter attaches along the
+  //   parent_process_config chain.
+  std::optional<std::uint32_t> objectFlags;
+  std::optional<std::uint32_t> parentFlags;
+  std::optional<std::uint32_t> parentDepth;
 
   // List outer operator (1=CONTAINS, 2=DOES_NOT_CONTAIN) and inner variants.
   std::uint32_t listOp = 0;
@@ -112,6 +148,19 @@ struct FilterNode {
   // [3]=PartitionId (+168), [4]=RegionSize, [5]=State, [6]=Protect, [7]=Type.
   std::array<std::string, 8> mbiFields{};
 
+  // Optional composite sub-predicate overrides (G-10).
+  SubPredicateOpts eaNameOpts;
+  SubPredicateOpts eaValueOpts;
+  SubPredicateOpts ecpGuidOpts;
+  SubPredicateOpts ecpUserModeOpts;
+  SubPredicateOpts ecpContentsOpts;
+  SubPredicateOpts tokenSidOrLuidOpts;
+  SubPredicateOpts tokenAttrOpts;
+  SubPredicateOpts sdOwnerOpts;
+  SubPredicateOpts sdGroupOpts;
+  SubPredicateOpts sdRawOpts;
+  std::array<SubPredicateOpts, 8> mbiFieldOpts{};
+
   std::vector<FilterNode> children;
 };
 
@@ -121,6 +170,9 @@ struct QueryRecipe {
   std::vector<unsigned> properties;
   bool context_set = false;
   bool context_enum = false;
+  std::optional<std::uint32_t> objectFlags;
+  std::optional<std::uint32_t> parentFlags;
+  std::optional<std::uint32_t> parentDepth;
 };
 
 // Rule-time event modification (<modify .../> -> ESP_EVENT_MODIFY 1..4).
@@ -140,6 +192,9 @@ struct PropertyBindingSpec {
   std::uint64_t bindingKey = 0;
   std::uint64_t lengthBindingKey = 0;
   std::uint32_t dataType = 0;  // For ESP_REG_DATA_CONFIG: 1=integer, 2=string, 3=binary
+  std::optional<std::uint32_t> objectFlags;
+  std::optional<std::uint32_t> parentFlags;
+  std::optional<std::uint32_t> parentDepth;
 };
 
 // Rule-time context key mutation (<context-write .../> -> 40B ESP_CONTEXT_KEY_UPDATE).
@@ -152,6 +207,9 @@ struct ContextWriteSpec {
   std::uint32_t transform = 0;    // 1..9 when operation == 5
   std::uint32_t valueType = 1;    // 1=integer, 2=string, 3=binary, 4=binding-key
   std::string value;
+  std::optional<std::uint32_t> objectFlags;
+  std::optional<std::uint32_t> parentFlags;
+  std::optional<std::uint32_t> parentDepth;
 };
 
 // Optional notification inclusion for standalone ESP_*_CONFIG value fields.
@@ -160,6 +218,15 @@ struct ValueIncludeSpec {
   bool include = true;
   std::uint32_t pathFormat = 0;  // 1=DOS, 2=NT for ESP_PATH_CONFIG
   bool includeEaBuffers = false;
+  std::string ecpGuid;           // For ESP_ECP_LIST_CONFIG.Descriptors[]
+  bool includeEcpContext = false;
+};
+
+// One <entry op="add|remove"> child inside <collection> (G-11).
+struct CollectionEntrySpec {
+  std::string value;
+  // 1 = ESP_COLLECTION_UPDATE_TYPE_ADD, 2 = ESP_COLLECTION_UPDATE_TYPE_REMOVE
+  std::uint32_t op = 1;
 };
 
 struct CollectionSpec {
@@ -168,10 +235,13 @@ struct CollectionSpec {
   std::uint32_t lifetime = 1;
   std::uint32_t stringFlags = 0x2;  // SUPPORT_PATTERN_MATCH default
   bool hasStringFlags = false;
+  bool supportPatternMatch = true;  // G-11: toggleable pattern match (0x2)
+  bool removeAllExisting = false;   // G-11: ESP_COLLECTION_UPDATE_FLAGS_REMOVE_ALL_EXISTING (0x1)
   bool open = false;
   esp::Guid guid{};
   bool hasGuid = false;
   std::vector<std::string> entries;
+  std::vector<CollectionEntrySpec> entryUpdates;
 };
 
 struct RuleSpec {
@@ -192,6 +262,7 @@ struct RuleSpec {
   std::optional<std::uint32_t> selector_override;
   std::optional<std::uint32_t> modifier_override;
   std::optional<std::uint32_t> modify_kind_override;
+  std::optional<std::uint32_t> block_reason_override;
   // Top-level <filter> / combinator siblings preserved without cross-family And
   // wrapping. When filters.size() == 1, filter mirrors filters[0] for callers
   // inspecting single-root rules.

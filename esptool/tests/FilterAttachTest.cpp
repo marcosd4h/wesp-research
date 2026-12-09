@@ -179,6 +179,7 @@ TEST_CASE("CorpusXmlValidation routes and encodes 100 percent of tier1 XML filte
       "fixture_collection_open_missing_guid.xml",
       "fixture_combinator_invalid_eventtype.xml",
       "fixture_process_create_process_bad_eventtype.xml",
+      "fixture_skip_if_absent_pipe_rejected.xml",
   };
 
   std::set<std::int32_t> covered_ctors;
@@ -224,7 +225,12 @@ TEST_CASE("CorpusXmlValidation routes and encodes 100 percent of tier1 XML filte
       for (const auto& q : rule.queries) {
         const ObjectSlotSpec* qslot = ResolveEventObjectSlotByKind(
             rule.eventType, q.kind, q.scope, allow_completion);
-        CHECK(qslot != nullptr);
+        const bool parent_q =
+            qslot == nullptr &&
+            ResolveParentChainObjectTarget(rule.eventType, q.kind, q.scope,
+                                           allow_completion)
+                .has_value();
+        CHECK((qslot != nullptr || parent_q));
       }
     }
   }

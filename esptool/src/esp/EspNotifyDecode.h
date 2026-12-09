@@ -394,6 +394,23 @@ inline void WalkAccessState(DecodedNotificationRaw& out,
                             NotifyReadableFn readable) {
   WalkTokenInfoPtr(out.object_slots, access.subject_token_info, prefix,
                    readable);
+  out.param_fields.push_back(
+      {"AccessState.Flags", std::format("0x{:X}", access.flags), false});
+  out.param_fields.push_back(
+      {"AccessState.RemainingDesiredAccess",
+       std::format("0x{:X}", access.remaining_desired_access), false});
+  out.param_fields.push_back(
+      {"AccessState.PreviouslyGrantedAccess",
+       std::format("0x{:X}", access.previously_granted_access), false});
+  out.param_fields.push_back(
+      {"AccessState.OriginalGrantedAccess",
+       std::format("0x{:X}", access.original_granted_access), false});
+  if (access.security_descriptor != nullptr) {
+    out.param_fields.push_back(
+        {"AccessState.SecurityDescriptor",
+         FormatSecurityDescriptorParam(access.security_descriptor, readable),
+         false});
+  }
 }
 
 inline void AppendUnicodeParam(DecodedNotificationRaw& out, std::string name,
@@ -402,6 +419,105 @@ inline void AppendUnicodeParam(DecodedNotificationRaw& out, std::string name,
   std::string utf8;
   if (DecodeCountedUnicodeString(us, utf8, readable) && !utf8.empty()) {
     out.param_fields.push_back({std::move(name), std::move(utf8), true});
+  }
+}
+
+inline void WalkRemoteClient(DecodedNotificationRaw& out,
+                             const EspRemoteClientRaw& rc,
+                             NotifyReadableFn readable) {
+  if (rc.is_present == 0) {
+    return;
+  }
+  AppendUnicodeParam(out, "RemoteClient.ShareName", rc.share_name, readable);
+  if (rc.user_sid != nullptr) {
+    out.param_fields.push_back(
+        {"RemoteClient.UserSid", FormatSidParam(rc.user_sid, readable), false});
+  }
+  if (rc.ip_address.address_family != 0) {
+    out.param_fields.push_back(
+        {"RemoteClient.IpAddress", FormatRemoteIpAddressParam(rc.ip_address),
+         false});
+  }
+  out.param_fields.push_back(
+      {"RemoteClient.Port", std::format("{}", rc.port), false});
+}
+
+inline void WalkEcpList(DecodedNotificationRaw& out,
+                        const EspEcpListRaw& ecp_list,
+                        NotifyReadableFn readable) {
+  constexpr std::size_t kMaxEcpDecodeEntries = 256;
+  if (ecp_list.descriptors_count == 0) {
+    return;
+  }
+  out.param_fields.push_back(
+      {"EcpList.Count", std::format("{}", ecp_list.descriptors_count), false});
+  if (ecp_list.descriptors == nullptr) {
+    return;
+  }
+  const std::size_t show =
+      std::min<std::size_t>(ecp_list.descriptors_count, kMaxEcpDecodeEntries);
+  const auto* base = reinterpret_cast<const std::byte*>(ecp_list.descriptors);
+  for (std::size_t i = 0; i < show; ++i) {
+    EspEcpDescriptorRaw desc{};
+    if (!ReadPod(base, i * sizeof(EspEcpDescriptorRaw), &desc, readable)) {
+      break;
+    }
+    out.param_fields.push_back(
+        {std::format("EcpList[{}]", i),
+         FormatEcpDescriptorParam(desc, readable), false});
+  }
+  if (ecp_list.descriptors_count > show) {
+    out.param_fields.push_back(
+        {"EcpList.Truncated",
+         std::format("true (shown={} total={})", show,
+                     ecp_list.descriptors_count),
+         false});
+  }
+}
+
+inline void WalkEaList(DecodedNotificationRaw& out,
+                       const EspEaListRaw& ea_list,
+                       NotifyReadableFn readable) {
+  constexpr std::size_t kMaxEaDecodeEntries = 256;
+  if (ea_list.descriptors_count == 0 || ea_list.descriptors == nullptr) {
+    return;
+  }
+  const std::size_t show =
+      std::min<std::size_t>(ea_list.descriptors_count, kMaxEaDecodeEntries);
+  const auto* base = reinterpret_cast<const std::byte*>(ea_list.descriptors);
+  for (std::size_t i = 0; i < show; ++i) {
+    EspEaDescriptorRaw desc{};
+    if (!ReadPod(base, i * sizeof(EspEaDescriptorRaw), &desc, readable)) {
+      break;
+    }
+    out.param_fields.push_back(
+        {std::format("ExtendedAttributes[{}]", i),
+         FormatEaDescriptorParam(desc, readable), false});
+  }
+  if (ea_list.descriptors_count > show) {
+    out.param_fields.push_back(
+        {"ExtendedAttributes.Truncated",
+         std::format("true (shown={} total={})", show,
+                     ea_list.descriptors_count),
+         false});
+  }
+}
+
+inline void AppendRegValueQuery(DecodedNotificationRaw& out,
+                                std::string_view prefix,
+                                const EspRegValueQueryRaw& query,
+                                NotifyReadableFn readable) {
+  out.param_fields.push_back(
+      {std::format("{}.DataType", prefix),
+       std::format("{}", query.data_type), false});
+  out.param_fields.push_back(
+      {std::format("{}.DataSize", prefix),
+       std::format("{}", query.data_size), false});
+  if (query.data_size > 0 && query.data != nullptr) {
+    out.param_fields.push_back(
+        {std::format("{}.Data", prefix),
+         FormatBoundedBufferParam(query.data, query.data_size, readable),
+         false});
   }
 }
 
@@ -501,6 +617,14 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
                               p.image_base_mapped_file_path, readable);
       out.param_fields.push_back(
           {"ImageBase", std::format("0x{:X}", p.image_base), false});
+      if (p.image_base_basic != nullptr) {
+        EspMemoryAddressBasicRaw mbi{};
+        if (ReadPod(reinterpret_cast<const std::byte*>(p.image_base_basic), 0,
+                    &mbi, readable)) {
+          out.param_fields.push_back(
+              {"ImageBaseBasic", FormatMemoryAddressBasicText(mbi), false});
+        }
+      }
       out.param_fields.push_back(
           {"ImageSize", std::format("0x{:X}", p.image_size), false});
       out.param_fields.push_back(
@@ -517,10 +641,14 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
           {"CreateOptions", std::format("0x{:X}", p.create_options), false});
       out.param_fields.push_back(
           {"CreateDisposition", std::format("{}", p.create_disposition), false});
-      if (p.remote_client.is_present != 0) {
-        detail::AppendUnicodeParam(out, "RemoteClient.ShareName",
-                                   p.remote_client.share_name, readable);
-      }
+      out.param_fields.push_back(
+          {"FileAttributes", std::format("0x{:X}", p.file_attributes), false});
+      out.param_fields.push_back(
+          {"ShareAccess", std::format("0x{:X}", p.share_access), false});
+      out.param_fields.push_back(
+          {"AllocationSize", std::format("{}", p.allocation_size), false});
+      detail::WalkEcpList(out, p.ecp_list, readable);
+      detail::WalkRemoteClient(out, p.remote_client, readable);
       detail::WalkAccessState(out, p.access_state, "access_state", readable);
       if (p.create_outcome_is_present != 0) {
         out.param_fields.push_back(
@@ -538,10 +666,12 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
           {"CreateOptions", std::format("0x{:X}", p.create_options), false});
       out.param_fields.push_back(
           {"CreateDisposition", std::format("{}", p.create_disposition), false});
-      if (p.remote_client.is_present != 0) {
-        detail::AppendUnicodeParam(out, "RemoteClient.ShareName",
-                                   p.remote_client.share_name, readable);
-      }
+      out.param_fields.push_back(
+          {"FileAttributes", std::format("0x{:X}", p.file_attributes), false});
+      out.param_fields.push_back(
+          {"ShareAccess", std::format("0x{:X}", p.share_access), false});
+      detail::WalkEcpList(out, p.ecp_list, readable);
+      detail::WalkRemoteClient(out, p.remote_client, readable);
       detail::WalkAccessState(out, p.access_state, "access_state", readable);
       return true;
     }
@@ -559,6 +689,13 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
       detail::AppendByteRangeParam(out, "WriteRange", p.write_range);
       out.param_fields.push_back(
           {"WriteBufferSize", std::format("{}", p.write_buffer_size), false});
+      if (p.write_buffer_size > 0 && p.write_buffer != nullptr) {
+        out.param_fields.push_back(
+            {"WriteBuffer",
+             FormatBoundedBufferParam(p.write_buffer, p.write_buffer_size,
+                                      readable),
+             false});
+      }
       return true;
     }
     case kEventFoCleanup: {
@@ -601,6 +738,16 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
            false});
       out.param_fields.push_back(
           {"AdvanceOnly", p.advance_only != 0 ? "true" : "false", false});
+      out.param_fields.push_back(
+          {"InformationBufferSize",
+           std::format("{}", p.information_buffer_size), false});
+      if (p.information_buffer_size > 0 && p.information_buffer != nullptr) {
+        out.param_fields.push_back(
+            {"InformationBuffer",
+             FormatBoundedBufferParam(p.information_buffer,
+                                      p.information_buffer_size, readable),
+             false});
+      }
       return true;
     }
     case kEventFsSetFileSecurity: {
@@ -610,6 +757,12 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
       out.param_fields.push_back(
           {"SecurityInformation", std::format("0x{:X}", p.security_information),
            false});
+      if (p.security_descriptor != nullptr) {
+        out.param_fields.push_back(
+            {"SecurityDescriptor",
+             FormatSecurityDescriptorParam(p.security_descriptor, readable),
+             false});
+      }
       return true;
     }
     case kEventFsQueryDirectoryInformation: {
@@ -630,6 +783,13 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
           {"ControlCode", std::format("0x{:X}", p.control_code), false});
       out.param_fields.push_back(
           {"InputBufferSize", std::format("{}", p.input_buffer_size), false});
+      if (p.input_buffer_size > 0 && p.input_buffer != nullptr) {
+        out.param_fields.push_back(
+            {"InputBuffer",
+             FormatBoundedBufferParam(p.input_buffer, p.input_buffer_size,
+                                      readable),
+             false});
+      }
       return true;
     }
     case kEventFsSetEa: {
@@ -639,6 +799,7 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
       out.param_fields.push_back(
           {"ExtendedAttributesCount",
            std::format("{}", p.extended_attributes.descriptors_count), false});
+      detail::WalkEaList(out, p.extended_attributes, readable);
       return true;
     }
     case kEventFsQueryOpenFile: {
@@ -701,7 +862,10 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
       detail::WalkVolumeInfo(out.object_slots, p.volume, "target_volume",
                              readable);
       out.param_fields.push_back(
-          {"DeviceType", std::format("0x{:X}", p.device_type), false});
+          {"DeviceType",
+           std::format("0x{:X} ({})", p.device_type,
+                       DeviceTypeName(p.device_type)),
+           false});
       return true;
     }
     case kEventVolumeDismount: {
@@ -721,6 +885,13 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
           {"ControlCode", std::format("0x{:X}", p.control_code), false});
       out.param_fields.push_back(
           {"InputBufferSize", std::format("{}", p.input_buffer_size), false});
+      if (p.input_buffer_size > 0 && p.input_buffer != nullptr) {
+        out.param_fields.push_back(
+            {"InputBuffer",
+             FormatBoundedBufferParam(p.input_buffer, p.input_buffer_size,
+                                      readable),
+             false});
+      }
       return true;
     }
     case kEventPipeCreate: {
@@ -731,6 +902,10 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
                                "target_pipe", p.pipe.object_info);
       out.param_fields.push_back(
           {"DesiredAccess", std::format("0x{:X}", p.desired_access), false});
+      out.param_fields.push_back(
+          {"CreateOptions", std::format("0x{:X}", p.create_options), false});
+      out.param_fields.push_back(
+          {"ShareAccess", std::format("0x{:X}", p.share_access), false});
       out.param_fields.push_back(
           {"NamedPipeType", std::format("{}", p.named_pipe_type), false});
       out.param_fields.push_back(
@@ -748,6 +923,8 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
           {"DesiredAccess", std::format("0x{:X}", p.desired_access), false});
       out.param_fields.push_back(
           {"CreateOptions", std::format("0x{:X}", p.create_options), false});
+      out.param_fields.push_back(
+          {"ShareAccess", std::format("0x{:X}", p.share_access), false});
       detail::WalkAccessState(out, p.access_state, "access_state", readable);
       return true;
     }
@@ -760,10 +937,20 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
       detail::AppendUnicodeParam(out, "Class", p.key_class, readable);
       out.param_fields.push_back(
           {"CreateOptions", std::format("0x{:X}", p.create_options), false});
+      if (p.security_descriptor != nullptr) {
+        out.param_fields.push_back(
+            {"SecurityDescriptor",
+             FormatSecurityDescriptorParam(p.security_descriptor, readable),
+             false});
+      }
       out.param_fields.push_back(
           {"DesiredAccess", std::format("0x{:X}", p.desired_access), false});
       out.param_fields.push_back(
           {"GrantedAccess", std::format("0x{:X}", p.granted_access), false});
+      out.param_fields.push_back(
+          {"Wow64Flags", std::format("0x{:X}", p.wow64_flags), false});
+      out.param_fields.push_back(
+          {"Attributes", std::format("0x{:X}", p.attributes), false});
       detail::WalkRegistryKeyObjectInfo(out.object_slots, p.result_object,
                                         "result_registry_key_object", readable);
       return true;
@@ -780,6 +967,10 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
           {"DesiredAccess", std::format("0x{:X}", p.desired_access), false});
       out.param_fields.push_back(
           {"GrantedAccess", std::format("0x{:X}", p.granted_access), false});
+      out.param_fields.push_back(
+          {"Wow64Flags", std::format("0x{:X}", p.wow64_flags), false});
+      out.param_fields.push_back(
+          {"Attributes", std::format("0x{:X}", p.attributes), false});
       detail::WalkRegistryKeyObjectInfo(out.object_slots, p.result_object,
                                         "result_registry_key_object", readable);
       return true;
@@ -799,10 +990,8 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
           out.object_slots, p.registry_key_object,
           "target_registry_key_object", readable);
       detail::AppendUnicodeParam(out, "ValueName", p.value_name, readable);
-      out.param_fields.push_back(
-          {"NewData.DataType", std::format("{}", p.new_data.data_type), false});
-      out.param_fields.push_back(
-          {"NewData.DataSize", std::format("{}", p.new_data.data_size), false});
+      detail::AppendRegValueQuery(out, "OldData", p.old_data, readable);
+      detail::AppendRegValueQuery(out, "NewData", p.new_data, readable);
       return true;
     }
     case kEventRegDeleteValueKey: {
@@ -812,6 +1001,7 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
           out.object_slots, p.registry_key_object,
           "target_registry_key_object", readable);
       detail::AppendUnicodeParam(out, "ValueName", p.value_name, readable);
+      detail::AppendRegValueQuery(out, "Data", p.data, readable);
       return true;
     }
     case kEventRegRenameKey: {
@@ -854,6 +1044,12 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
       out.param_fields.push_back(
           {"SecurityInformation", std::format("0x{:X}", p.security_information),
            false});
+      if (p.security_descriptor != nullptr) {
+        out.param_fields.push_back(
+            {"SecurityDescriptor",
+             FormatSecurityDescriptorParam(p.security_descriptor, readable),
+             false});
+      }
       return true;
     }
     case kEventRegQueryKey: {
@@ -978,8 +1174,28 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
           {"ImageHashAlgorithm", std::format("{}", p.image_hash_algorithm),
            false});
       out.param_fields.push_back(
+          {"ImageHashSize", std::format("{}", p.image_hash_size), false});
+      if (p.image_hash_size > 0 && p.image_hash != nullptr) {
+        out.param_fields.push_back(
+            {"ImageHash",
+             FormatBoundedBufferParam(p.image_hash, p.image_hash_size,
+                                      readable),
+             false});
+      }
+      out.param_fields.push_back(
           {"ThumbprintHashAlgorithm",
            std::format("{}", p.thumbprint_hash_algorithm), false});
+      out.param_fields.push_back(
+          {"CertificateThumbprintSize",
+           std::format("{}", p.certificate_thumbprint_size), false});
+      if (p.certificate_thumbprint_size > 0 &&
+          p.certificate_thumbprint != nullptr) {
+        out.param_fields.push_back(
+            {"CertificateThumbprint",
+             FormatBoundedBufferParam(p.certificate_thumbprint,
+                                      p.certificate_thumbprint_size, readable),
+             false});
+      }
       return true;
     }
     default:

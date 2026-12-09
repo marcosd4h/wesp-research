@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises ObCreateHandle (8000) Process union tag (+0 = 2) with
+  scope="parent" and parent-chain property query.
+-->
+<esptool>
+  <client name="esptool-ob-create-parent" altitude="413050"/>
+  <rules>
+    <rule name="ob-create-process-parent" event="ObCreateHandle"
+          eventType="8000" lifetime="transient" action="notify">
+      <filter type="10" scope="parent" property="20"
+              op="match" value="*cmd.exe"/>
+      <query kind="process" scope="parent" properties="6,20"/>
+    </rule>
+  </rules>
+</esptool>

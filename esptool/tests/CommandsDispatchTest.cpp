@@ -15,6 +15,7 @@
 #include "cli/Commands.h"
 #include "cli/Options.h"
 #include "esp/EspApi.h"
+#include "esp/EspFilterAbi.h"
 #include "esp/EspRefAbi.h"
 #include "esp/EspRuleAbi.h"
 #include "ipc/PipeChannel.h"
@@ -1645,5 +1646,250 @@ TEST_CASE("DispatchCommand covers service foreground --pipe fix, ESP_RULE_UPDATE
     Options ifeo_missing;
     ifeo_missing.command = "ifeo-tag";
     CHECK(DispatchCommand(ifeo_missing, env) == 2);
+  }
+}
+
+TEST_CASE("G-16/G-17/G-18/G-20: DispatchCommand wires custom context ops, collections mutations, queue options, and volume/desktop refs") {
+  using namespace esptool::esp;
+
+  static EspContextKeyUpdateRaw g_last_client_ctx{};
+  static EspContextKeyUpdateRaw g_last_obj_ctx{};
+  static EspCollectionDescriptorRaw g_last_col_desc{};
+  static std::uint32_t g_last_col_upd_flags = 0;
+  static std::uint32_t g_last_col_upd_count = 0;
+  static std::int64_t g_last_col_int0 = 0;
+  static Guid g_last_created_queue_guid{};
+  static std::uint32_t g_last_max_workers = 0xFFFFFFFFu;
+  static int g_arm_count = 0;
+  static Guid g_last_vol_ref{};
+  static std::wstring g_last_desk_ref;
+
+  CommandEnvironment env = MakeHostMockEnv();
+  env.esp_api_factory = [](const std::wstring& p) {
+    auto api = MakeBoundApi(p);
+    (void)api->BindExport(
+        "EspSetClientContextKey",
+        reinterpret_cast<FARPROC>(
+            +[](void**, const void* raw) -> EspResult {
+              std::memcpy(&g_last_client_ctx, raw, sizeof(g_last_client_ctx));
+              return kOk;
+            }));
+    (void)api->BindExport(
+        "EspSetEventObjectContextKey",
+        reinterpret_cast<FARPROC>(
+            +[](const void*, const void* raw) -> EspResult {
+              std::memcpy(&g_last_obj_ctx, raw, sizeof(g_last_obj_ctx));
+              return kOk;
+            }));
+    (void)api->BindExport(
+        "EspCreateCollection",
+        reinterpret_cast<FARPROC>(
+            +[](void**, const void* raw, void** out) -> EspResult {
+              std::memcpy(&g_last_col_desc, raw, sizeof(g_last_col_desc));
+              *out = NextMockPtr();
+              return kOk;
+            }));
+    (void)api->BindExport(
+        "EspUpdateCollection",
+        reinterpret_cast<FARPROC>(
+            +[](void**, std::uint32_t flags, std::uint32_t count,
+                const void* raw) -> EspResult {
+              g_last_col_upd_flags = flags;
+              g_last_col_upd_count = count;
+              if (g_last_col_desc.collection_type == kCollectionTypeInteger &&
+                  count > 0 && raw != nullptr) {
+                const auto* arr =
+                    static_cast<const CollectionIntegerUpdateEntry*>(raw);
+                g_last_col_int0 = arr[0].value;
+              }
+              return kOk;
+            }));
+    (void)api->BindExport(
+        "EspCreateEventQueue",
+        reinterpret_cast<FARPROC>(
+            +[](void**, const void* raw, void** out) -> EspResult {
+              const auto* desc = static_cast<const EventQueueDescriptor*>(raw);
+              g_last_created_queue_guid = desc->id;
+              *out = NextMockPtr();
+              return kOk;
+            }));
+    (void)api->BindExport(
+        "EspConnectEventQueueWithCallback",
+        reinterpret_cast<FARPROC>(
+            +[](void**, std::uint32_t max_w, void*, void*) -> EspResult {
+              g_last_max_workers = max_w;
+              return kOk;
+            }));
+    (void)api->BindExport(
+        "EspArmEventNotification",
+        reinterpret_cast<FARPROC>(+[](void**, void*) -> EspResult {
+          ++g_arm_count;
+          return kOk;
+        }));
+    (void)api->BindExport(
+        "EspCreateVolumeReference",
+        reinterpret_cast<FARPROC>(
+            +[](void**, const Guid* vol, void** out) -> EspResult {
+              g_last_vol_ref = *vol;
+              *out = NextMockPtr();
+              return kOk;
+            }));
+    (void)api->BindExport(
+        "EspCreateDesktopReference",
+        reinterpret_cast<FARPROC>(
+            +[](void**, const wchar_t* name, void** out) -> EspResult {
+              g_last_desk_ref = name != nullptr ? name : L"";
+              *out = NextMockPtr();
+              return kOk;
+            }));
+    return api;
+  };
+
+  // G-16: `context` with string, binary, modify+transform, and remove
+  {
+    g_last_client_ctx = {};
+    Options ctx_str;
+    ctx_str.command = "context";
+    ctx_str.context_key = "5";
+    ctx_str.context_value_type = "string";
+    ctx_str.context_value = "wesp-tag";
+    ctx_str.context_op = "create";
+    ctx_str.context_lifetime = "boot-session";
+    CHECK(DispatchCommand(ctx_str, env) == 0);
+    CHECK(g_last_client_ctx.key_id == 5);
+    CHECK(g_last_client_ctx.lifetime == kContextKeyLifetimeBootSession);
+    CHECK(g_last_client_ctx.operation == kContextKeyOpCreate);
+    CHECK(g_last_client_ctx.value_kind == kContextKeyValueUnicodeString);
+    CHECK(g_last_client_ctx.value.unicode_string.byte_length ==
+          8 * sizeof(wchar_t));
+
+    g_last_client_ctx = {};
+    Options ctx_bin;
+    ctx_bin.command = "context";
+    ctx_bin.context_key = "6";
+    ctx_bin.context_value_type = "binary";
+    ctx_bin.context_value = "deadbeef";
+    CHECK(DispatchCommand(ctx_bin, env) == 0);
+    CHECK(g_last_client_ctx.value_kind == kContextKeyValueBinary);
+    CHECK(g_last_client_ctx.value.binary.byte_length == 4u);
+
+    g_last_client_ctx = {};
+    Options ctx_mod;
+    ctx_mod.command = "context";
+    ctx_mod.context_key = "7";
+    ctx_mod.context_op = "modify";
+    ctx_mod.context_transform = "div";
+    ctx_mod.context_value = "3";
+    CHECK(DispatchCommand(ctx_mod, env) == 0);
+    CHECK(g_last_client_ctx.operation == kContextKeyOpModify);
+    CHECK(g_last_client_ctx.numeric_modify_op == kContextKeyModifyDiv);
+    CHECK(g_last_client_ctx.value.u64_val == 3ULL);
+
+    // Invalid modify div-by-0 fails closed pre-hop with exit 2
+    Options bad_mod = ctx_mod;
+    bad_mod.context_value = "0";
+    CHECK(DispatchCommand(bad_mod, env) == 2);
+
+    g_last_client_ctx = {};
+    Options ctx_del;
+    ctx_del.command = "context";
+    ctx_del.context_key = "7";
+    ctx_del.context_remove = true;
+    CHECK(DispatchCommand(ctx_del, env) == 0);
+    CHECK(g_last_client_ctx.operation == kContextKeyOpDelete);
+
+    // `refs` with --context-transform forwards EspContextKeyUpdateRaw to object
+    g_last_obj_ctx = {};
+    Options ref_mod;
+    ref_mod.command = "refs";
+    ref_mod.kind = "process";
+    ref_mod.pid = "self";
+    ref_mod.context_key = "9";
+    ref_mod.context_op = "modify";
+    ref_mod.context_transform = "add";
+    ref_mod.context_value = "10";
+    CHECK(DispatchCommand(ref_mod, env) == 0);
+    CHECK(g_last_obj_ctx.key_id == 9);
+    CHECK(g_last_obj_ctx.operation == kContextKeyOpModify);
+    CHECK(g_last_obj_ctx.numeric_modify_op == kContextKeyModifyAdd);
+    CHECK(g_last_obj_ctx.value.u64_val == 10ULL);
+  }
+
+  // G-17: `collections` with lifetime, custom GUID, stringFlags, signed INT64 add, replace-all
+  {
+    g_last_col_desc = {};
+    g_last_col_upd_flags = 0;
+    g_last_col_upd_count = 0;
+    g_last_col_int0 = 0;
+    g_collection_enum_stage = 1;  // return 0 entries from mock enum
+    Options col;
+    col.command = "collections";
+    col.collection_type = kCollectionTypeInteger;
+    col.collection_type_set = true;
+    col.collection_lifetime = kCollectionLifetimeBootSession;
+    col.collection_lifetime_set = true;
+    col.collection_id = "{AABB1122-3344-5566-7788-99AABBCCDDEE}";
+    col.collection_add = {"-42", "99"};
+    col.replace_all = true;
+    CHECK(DispatchCommand(col, env) == 0);
+    CHECK(g_last_col_desc.id.data1 == 0xAABB1122u);
+    CHECK(g_last_col_desc.collection_type == kCollectionTypeInteger);
+    CHECK(g_last_col_desc.lifetime == kCollectionLifetimeBootSession);
+    CHECK(g_last_col_upd_flags == kCollectionUpdateFlagRemoveAllExisting);
+    CHECK(g_last_col_upd_count == 2u);
+    CHECK(g_last_col_int0 == -42LL);
+
+    // String collection with --no-pattern-match --case-sensitive -> StringFlags == 0x1
+    g_last_col_desc = {};
+    Options scol;
+    scol.command = "collections";
+    scol.collection_type = kCollectionTypeString;
+    scol.no_pattern_match = true;
+    scol.case_sensitive = true;
+    scol.collection_add = {"exact.exe"};
+    CHECK(DispatchCommand(scol, env) == 0);
+    CHECK(g_last_col_desc.string_flags == kCollectionStringFlagCaseSensitive);
+  }
+
+  // G-18: `--queue-guid`, `--max-workers`, `--queue-buffers` on `connect` & bad GUID rejection
+  {
+    Options bad_qg;
+    bad_qg.command = "connect";
+    bad_qg.queue_guid = "not-a-guid";
+    CHECK(DispatchCommand(bad_qg, env) == 2);
+
+    g_last_created_queue_guid = {};
+    g_last_max_workers = 0xFFFFFFFFu;
+    g_arm_count = 0;
+    Options conn;
+    conn.command = "connect";
+    conn.queue_guid = "{55667788-1122-3344-5566-778899AABBCC}";
+    conn.max_workers = 2u;
+    conn.max_workers_set = true;
+    conn.queue_buffers = 4u;
+    conn.queue_buffers_set = true;
+    CHECK(DispatchCommand(conn, env) == 0);
+    CHECK(g_last_created_queue_guid.data1 == 0x55667788u);
+    CHECK(g_last_max_workers == 2u);
+    CHECK(g_arm_count == 4);
+  }
+
+  // Volume and Desktop `refs` CLI dispatch
+  {
+    g_last_vol_ref = {};
+    Options vref;
+    vref.command = "refs";
+    vref.kind = "volume";
+    vref.volume = "{DEADBEEF-1111-2222-3333-444455556666}";
+    CHECK(DispatchCommand(vref, env) == 0);
+    CHECK(g_last_vol_ref.data1 == 0xDEADBEEFu);
+
+    g_last_desk_ref.clear();
+    Options dref;
+    dref.command = "refs";
+    dref.kind = "desktop";
+    dref.object_name = "WinSta0\\Default";
+    CHECK(DispatchCommand(dref, env) == 0);
+    CHECK(g_last_desk_ref == L"WinSta0\\Default");
   }
 }

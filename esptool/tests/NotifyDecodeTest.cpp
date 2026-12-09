@@ -1,3 +1,5 @@
+#include <Windows.h>
+#include <sddl.h>
 #include <doctest.h>
 
 #include <array>
@@ -5,6 +7,7 @@
 #include <cstdint>
 #include <new>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "esp/EspEventIds.h"
@@ -262,4 +265,297 @@ TEST_CASE("DecodeEventParameters walks FileObject target union, RegistryKeyObjec
     REQUIRE(out.object_slots.size() == 1);
     CHECK(out.object_slots[0].object_type == EspEventObjectType::Desktop);
   }
+}
+
+TEST_CASE("G-09: DecodeEventParameters decodes all extended parameter fields safely") {
+  using namespace esptool::esp;
+
+  auto find_param = [](const DecodedNotificationRaw& n,
+                       std::string_view name) -> std::string {
+    for (const NotificationParamField& pf : n.param_fields) {
+      if (pf.name == name) {
+        return pf.value;
+      }
+    }
+    return {};
+  };
+
+  PSECURITY_DESCRIPTOR raw_sd = nullptr;
+  ULONG sd_size = 0;
+  REQUIRE(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+      L"O:SYG:SYD:(A;;GA;;;SY)", SDDL_REVISION_1, &raw_sd, &sd_size));
+  PSID owner_sid = nullptr;
+  BOOL owner_def = FALSE;
+  REQUIRE(GetSecurityDescriptorOwner(raw_sd, &owner_sid, &owner_def));
+  REQUIRE(owner_sid != nullptr);
+
+  // 1002 ProcessLoadImage: image_base_basic
+  {
+    EspMemoryAddressBasicRaw mbi{};
+    mbi.base_address = 0x140000000ULL;
+    mbi.allocation_base = 0x140000000ULL;
+    mbi.allocation_protect = 0x80u;
+    mbi.partition_id = 2u;
+    mbi.region_size = 0x2000u;
+    mbi.state = 0x1000u;
+    mbi.protect = 0x20u;
+    mbi.type = 0x1000000u;
+    EspProcessLoadImageParametersRaw p{};
+    p.image_base = 0x140000000ULL;
+    p.image_base_basic = &mbi;
+    DecodedNotificationRaw out{};
+    REQUIRE(DecodeEventParameters(
+        kEventProcessLoadImage, reinterpret_cast<const std::byte*>(&p), out));
+    const std::string basic = find_param(out, "ImageBaseBasic");
+    CHECK(basic.find("base=0x140000000") != std::string::npos);
+    CHECK(basic.find("alloc_protect=0x80") != std::string::npos);
+    CHECK(basic.find("partition=2") != std::string::npos);
+  }
+
+  // 2000 FoCreate: FileAttributes, ShareAccess, AllocationSize, EcpList, RemoteClient (IPv4+SID+Port), AccessState
+  {
+    const std::array<std::uint8_t, 4> ecp_ctx = {0xCA, 0xFE, 0xBA, 0xBE};
+    EspEcpDescriptorRaw ecp{};
+    ecp.ecp.data1 = 0x11223344u;
+    ecp.is_from_user_mode = 1u;
+    ecp.ecp_context_size = static_cast<std::uint32_t>(ecp_ctx.size());
+    ecp.ecp_context = ecp_ctx.data();
+
+    EspFoCreateParametersRaw p{};
+    p.file_attributes = 0x20u;
+    p.share_access = 0x07u;
+    p.allocation_size = 4096ULL;
+    p.ecp_list = {1u, 0u, &ecp};
+    p.remote_client.is_present = 1u;
+    p.remote_client.user_sid = owner_sid;
+    p.remote_client.ip_address.address_family = 2u;  // AF_INET
+    p.remote_client.ip_address.address[0] = 10;
+    p.remote_client.ip_address.address[1] = 20;
+    p.remote_client.ip_address.address[2] = 30;
+    p.remote_client.ip_address.address[3] = 40;
+    p.remote_client.port = 445u;
+    p.access_state.flags = 0x10u;
+    p.access_state.remaining_desired_access = 0x20u;
+    p.access_state.previously_granted_access = 0x30u;
+    p.access_state.original_granted_access = 0x40u;
+    p.access_state.security_descriptor = raw_sd;
+
+    DecodedNotificationRaw out{};
+    REQUIRE(DecodeEventParameters(
+        kEventFoCreate, reinterpret_cast<const std::byte*>(&p), out));
+    CHECK(find_param(out, "FileAttributes") == "0x20");
+    CHECK(find_param(out, "ShareAccess") == "0x7");
+    CHECK(find_param(out, "AllocationSize") == "4096");
+    CHECK(find_param(out, "EcpList.Count") == "1");
+    CHECK(find_param(out, "EcpList[0]").find("11223344") != std::string::npos);
+    CHECK(find_param(out, "EcpList[0]").find("cafebabe") != std::string::npos);
+    CHECK(find_param(out, "RemoteClient.UserSid") == "S-1-5-18");
+    CHECK(find_param(out, "RemoteClient.IpAddress") == "10.20.30.40");
+    CHECK(find_param(out, "RemoteClient.Port") == "445");
+    CHECK(find_param(out, "AccessState.Flags") == "0x10");
+    CHECK(find_param(out, "AccessState.RemainingDesiredAccess") == "0x20");
+    CHECK(find_param(out, "AccessState.PreviouslyGrantedAccess") == "0x30");
+    CHECK(find_param(out, "AccessState.OriginalGrantedAccess") == "0x40");
+    CHECK(find_param(out, "AccessState.SecurityDescriptor").find("SY") !=
+          std::string::npos);
+  }
+
+  // 2001 FoOpen: IPv6 RemoteClient + FileAttributes + ShareAccess + AccessState
+  {
+    EspFoOpenParametersRaw p{};
+    p.file_attributes = 0x80u;
+    p.share_access = 0x03u;
+    p.remote_client.is_present = 1u;
+    p.remote_client.ip_address.address_family = 23u;  // AF_INET6 ::1
+    p.remote_client.ip_address.address[15] = 1u;
+    p.remote_client.port = 54321u;
+    p.access_state.original_granted_access = 0x120089u;
+    DecodedNotificationRaw out{};
+    REQUIRE(DecodeEventParameters(
+        kEventFoOpen, reinterpret_cast<const std::byte*>(&p), out));
+    CHECK(find_param(out, "FileAttributes") == "0x80");
+    CHECK(find_param(out, "ShareAccess") == "0x3");
+    CHECK(find_param(out, "RemoteClient.IpAddress") == "::1");
+    CHECK(find_param(out, "RemoteClient.Port") == "54321");
+    CHECK(find_param(out, "AccessState.OriginalGrantedAccess") == "0x120089");
+  }
+
+  // 5000 PipeCreate & 6000 MailslotCreate: CreateOptions, ShareAccess, AccessState
+  {
+    EspPipeCreateParametersRaw pp{};
+    pp.create_options = 0x40u;
+    pp.share_access = 0x03u;
+    pp.access_state.flags = 0x5u;
+    DecodedNotificationRaw out_p{};
+    REQUIRE(DecodeEventParameters(
+        kEventPipeCreate, reinterpret_cast<const std::byte*>(&pp), out_p));
+    CHECK(find_param(out_p, "CreateOptions") == "0x40");
+    CHECK(find_param(out_p, "ShareAccess") == "0x3");
+    CHECK(find_param(out_p, "AccessState.Flags") == "0x5");
+
+    EspMailslotCreateParametersRaw mp{};
+    mp.create_options = 0x20u;
+    mp.share_access = 0x01u;
+    mp.access_state.previously_granted_access = 0x99u;
+    DecodedNotificationRaw out_m{};
+    REQUIRE(DecodeEventParameters(
+        kEventMailslotCreate, reinterpret_cast<const std::byte*>(&mp), out_m));
+    CHECK(find_param(out_m, "CreateOptions") == "0x20");
+    CHECK(find_param(out_m, "ShareAccess") == "0x1");
+    CHECK(find_param(out_m, "AccessState.PreviouslyGrantedAccess") == "0x99");
+  }
+
+  // 2003 FoWrite: WriteBuffer bytes
+  {
+    const std::array<std::uint8_t, 4> wb = {0xDE, 0xAD, 0xBE, 0xEF};
+    EspFoWriteParametersRaw p{};
+    p.write_buffer_size = 4u;
+    p.write_buffer = wb.data();
+    DecodedNotificationRaw out{};
+    REQUIRE(DecodeEventParameters(
+        kEventFoWrite, reinterpret_cast<const std::byte*>(&p), out));
+    CHECK(find_param(out, "WriteBuffer") == "size=4 hex=deadbeef");
+  }
+
+  // 3002 FsSetFileInformation: InformationBufferSize + InformationBuffer
+  {
+    const std::array<std::uint8_t, 3> ib = {0x01, 0x02, 0x03};
+    EspFsSetFileInformationParametersRaw p{};
+    p.information_buffer_size = 3u;
+    p.information_buffer = ib.data();
+    DecodedNotificationRaw out{};
+    REQUIRE(DecodeEventParameters(
+        kEventFsSetFileInformation, reinterpret_cast<const std::byte*>(&p),
+        out));
+    CHECK(find_param(out, "InformationBufferSize") == "3");
+    CHECK(find_param(out, "InformationBuffer") == "size=3 hex=010203");
+  }
+
+  // 3003 FsSetFileSecurity, 7000 RegCreateKey, 7008 RegSetKeySecurity: SecurityDescriptor + 7000/7001 Wow64Flags/Attributes
+  {
+    EspFsSetFileSecurityParametersRaw fs_sec{};
+    fs_sec.security_descriptor = raw_sd;
+    DecodedNotificationRaw out_fs{};
+    REQUIRE(DecodeEventParameters(
+        kEventFsSetFileSecurity, reinterpret_cast<const std::byte*>(&fs_sec),
+        out_fs));
+    CHECK(find_param(out_fs, "SecurityDescriptor").find("SY") !=
+          std::string::npos);
+
+    EspRegCreateKeyParametersRaw rc{};
+    rc.security_descriptor = raw_sd;
+    rc.wow64_flags = 0x100u;
+    rc.attributes = 0x40u;
+    DecodedNotificationRaw out_rc{};
+    REQUIRE(DecodeEventParameters(
+        kEventRegCreateKey, reinterpret_cast<const std::byte*>(&rc), out_rc));
+    CHECK(find_param(out_rc, "SecurityDescriptor").find("SY") !=
+          std::string::npos);
+    CHECK(find_param(out_rc, "Wow64Flags") == "0x100");
+    CHECK(find_param(out_rc, "Attributes") == "0x40");
+
+    EspRegOpenKeyParametersRaw ro{};
+    ro.wow64_flags = 0x200u;
+    ro.attributes = 0x240u;
+    DecodedNotificationRaw out_ro{};
+    REQUIRE(DecodeEventParameters(
+        kEventRegOpenKey, reinterpret_cast<const std::byte*>(&ro), out_ro));
+    CHECK(find_param(out_ro, "Wow64Flags") == "0x200");
+    CHECK(find_param(out_ro, "Attributes") == "0x240");
+
+    EspRegSetKeySecurityParametersRaw rs{};
+    rs.security_descriptor = raw_sd;
+    DecodedNotificationRaw out_rs{};
+    REQUIRE(DecodeEventParameters(
+        kEventRegSetKeySecurity, reinterpret_cast<const std::byte*>(&rs),
+        out_rs));
+    CHECK(find_param(out_rs, "SecurityDescriptor").find("SY") !=
+          std::string::npos);
+  }
+
+  // 3005 FsFsctlFile & 4002 VolumeFsctl: InputBuffer bytes
+  {
+    const std::array<std::uint8_t, 2> inb = {0xAA, 0x55};
+    EspFsFsctlFileParametersRaw f{};
+    f.input_buffer_size = 2u;
+    f.input_buffer = inb.data();
+    DecodedNotificationRaw out_f{};
+    REQUIRE(DecodeEventParameters(
+        kEventFsFsctlFile, reinterpret_cast<const std::byte*>(&f), out_f));
+    CHECK(find_param(out_f, "InputBuffer") == "size=2 hex=aa55");
+
+    EspVolumeFsctlParametersRaw v{};
+    v.input_buffer_size = 2u;
+    v.input_buffer = inb.data();
+    DecodedNotificationRaw out_v{};
+    REQUIRE(DecodeEventParameters(
+        kEventVolumeFsctl, reinterpret_cast<const std::byte*>(&v), out_v));
+    CHECK(find_param(out_v, "InputBuffer") == "size=2 hex=aa55");
+  }
+
+  // 3006 FsSetEa: individual ESP_EA_DESCRIPTOR entries
+  {
+    const char ea0_name[] = "EA_ONE";
+    const std::array<std::uint8_t, 2> ea0_val = {0x11, 0x22};
+    EspEaDescriptorRaw eas[1]{};
+    eas[0].flags = 0x80u;
+    eas[0].ea_name = ea0_name;
+    eas[0].ea_value_size = 2u;
+    eas[0].ea_value = ea0_val.data();
+    EspFsSetEaParametersRaw p{};
+    p.extended_attributes = {1u, 0u, eas};
+    DecodedNotificationRaw out{};
+    REQUIRE(DecodeEventParameters(
+        kEventFsSetEa, reinterpret_cast<const std::byte*>(&p), out));
+    CHECK(find_param(out, "ExtendedAttributesCount") == "1");
+    const std::string ea0 = find_param(out, "ExtendedAttributes[0]");
+    CHECK(ea0.find("EA_ONE") != std::string::npos);
+    CHECK(ea0.find("1122") != std::string::npos);
+  }
+
+  // 7003 RegSetValueKey (OldData + NewData bytes) & 7004 RegDeleteValueKey (Data bytes)
+  {
+    const std::array<std::uint8_t, 4> old_b = {0x01, 0x00, 0x00, 0x00};
+    const std::array<std::uint8_t, 4> new_b = {0x2A, 0x00, 0x00, 0x00};
+    EspRegSetValueKeyParametersRaw p{};
+    p.old_data = {4u, 4u, old_b.data()};
+    p.new_data = {4u, 4u, new_b.data()};
+    DecodedNotificationRaw out{};
+    REQUIRE(DecodeEventParameters(
+        kEventRegSetValueKey, reinterpret_cast<const std::byte*>(&p), out));
+    CHECK(find_param(out, "OldData.DataType") == "4");
+    CHECK(find_param(out, "OldData.DataSize") == "4");
+    CHECK(find_param(out, "OldData.Data") == "size=4 hex=01000000");
+    CHECK(find_param(out, "NewData.Data") == "size=4 hex=2a000000");
+
+    EspRegDeleteValueKeyParametersRaw d{};
+    d.data = {1u, 4u, new_b.data()};
+    DecodedNotificationRaw out_d{};
+    REQUIRE(DecodeEventParameters(
+        kEventRegDeleteValueKey, reinterpret_cast<const std::byte*>(&d),
+        out_d));
+    CHECK(find_param(out_d, "Data.DataType") == "1");
+    CHECK(find_param(out_d, "Data.DataSize") == "4");
+    CHECK(find_param(out_d, "Data.Data") == "size=4 hex=2a000000");
+  }
+
+  // 9000 BootLoadDriver: ImageHash & CertificateThumbprint
+  {
+    const std::array<std::uint8_t, 4> img_h = {0xAB, 0xCD, 0xEF, 0x01};
+    const std::array<std::uint8_t, 3> thumb = {0x99, 0x88, 0x77};
+    EspBootLoadDriverParametersRaw p{};
+    p.image_hash_size = 4u;
+    p.image_hash = img_h.data();
+    p.certificate_thumbprint_size = 3u;
+    p.certificate_thumbprint = thumb.data();
+    DecodedNotificationRaw out{};
+    REQUIRE(DecodeEventParameters(
+        kEventBootLoadDriver, reinterpret_cast<const std::byte*>(&p), out));
+    CHECK(find_param(out, "ImageHashSize") == "4");
+    CHECK(find_param(out, "ImageHash") == "size=4 hex=abcdef01");
+    CHECK(find_param(out, "CertificateThumbprintSize") == "3");
+    CHECK(find_param(out, "CertificateThumbprint") == "size=3 hex=998877");
+  }
+
+  LocalFree(raw_sd);
 }

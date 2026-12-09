@@ -678,3 +678,126 @@ TEST_CASE("Explicit empty value, >0x7FFF wchar overflow guard, 9000 RegistryPath
   session.Disconnect();
   g_fmock = nullptr;
 }
+
+TEST_CASE("G-10 composite comparand sub-predicate overrides, G-19 empty-value inference, and G-05 signed INT64") {
+  using namespace esptool::esp;
+  using namespace esptool::model;
+
+  // G-05: ParseComparandSignedInt64 handles negative decimal values.
+  std::int64_t signed_val = 0;
+  REQUIRE(ParseComparandSignedInt64("-42", signed_val));
+  CHECK(signed_val == -42);
+  REQUIRE(ParseComparandSignedInt64("0x10", signed_val));
+  CHECK(signed_val == 16);
+
+  void* fake_int_col = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0xA1));
+  void* fake_str_col = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0xA2));
+  void* fake_bin_col = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0xA3));
+  CollectionResolverFn typed_resolver = [&](const FilterNode& n, std::uint32_t t,
+                                            void*& out) -> bool {
+    if (n.collectionName == "int_col" && t == kCollectionTypeInteger) {
+      out = fake_int_col;
+      return true;
+    }
+    if (n.collectionName == "str_col" && t == kCollectionTypeString) {
+      out = fake_str_col;
+      return true;
+    }
+    if (n.collectionName == "bin_col" && t == kCollectionTypeBinary) {
+      out = fake_bin_col;
+      return true;
+    }
+    return false;
+  };
+
+  ComparandArena arena;
+  EncodedComparand enc{};
+
+  // G-19: ContextKey & RegData empty-value type inference via named collection.
+  {
+    FilterNode ck_int;
+    ck_int.type = kFilterCtorProcess;
+    ck_int.propertyId = 0x80000001u;
+    ck_int.collectionName = "int_col";
+    REQUIRE(EncodeFilterComparand(ck_int, arena, enc, typed_resolver) == kOk);
+    const auto* raw = static_cast<const EspContextKeyComparisonRaw*>(enc.payload);
+    CHECK(raw->comparison_type == 3u);  // INTEGER
+    CHECK(raw->comparison.integer.comparison_type == 11u);
+    CHECK(raw->comparison.integer.u.collection == fake_int_col);
+
+    FilterNode rd_bin;
+    rd_bin.type = 0;
+    rd_bin.field = "NewData";
+    rd_bin.collectionName = "bin_col";
+    REQUIRE(EncodeFilterComparand(rd_bin, arena, enc, typed_resolver) == kOk);
+    const auto* rdraw = static_cast<const EspRegDataComparisonRaw*>(enc.payload);
+    CHECK(rdraw->comparison_type == 3u);  // BINARY
+    CHECK(rdraw->comparison.binary.comparison_type == 3u);
+    CHECK(rdraw->comparison.binary.u.collection == fake_bin_col);
+
+    FilterNode ck_bk;
+    ck_bk.type = kFilterCtorProcess;
+    ck_bk.propertyId = 0x80000002u;
+    ck_bk.opName = "gt";
+    ck_bk.hasBindingKey = true;
+    ck_bk.bindingKey = 99u;
+    REQUIRE(EncodeFilterComparand(ck_bk, arena, enc, typed_resolver) == kOk);
+    const auto* ckraw = static_cast<const EspContextKeyComparisonRaw*>(enc.payload);
+    CHECK(ckraw->comparison_type == 3u);  // INTEGER inferred from "gt"
+    CHECK(ckraw->comparison.integer.u.value.source_type == kEspValueSourceBindingKey);
+    CHECK(ckraw->comparison.integer.u.value.raw_or_binding_key == 99u);
+  }
+
+  // G-10: EcpList with ecpGuidOp="ne", ecpContentsOp="ne", offsets/lengths.
+  {
+    const auto doc = ParseRuleText(
+        R"(<esptool><rule name="ecp-sub" event="FoCreate" action="notify">)"
+        R"(<filter type="0" field="EcpList" listOp="contains" )"
+        R"(ecpGuid="{11111111-2222-3333-4444-555555555555}" ecpGuidOp="ne" )"
+        R"(ecpContents="0xdeadbeef" ecpContentsOp="ne" ecpContentsLhsOffset="4" ecpContentsLhsLength="4"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(doc.ok);
+    REQUIRE(EncodeFilterComparand(doc.document.rules[0].filter, arena, enc,
+                                  typed_resolver) == kOk);
+    const auto* ecp = static_cast<const EspEcpListComparisonRaw*>(enc.payload);
+    CHECK(ecp->ecp.comparison_type == 2u);  // NOT_EQUALS
+    CHECK(ecp->contents.comparison_type == 2u);
+    CHECK(ecp->contents.lhs_offset == 4u);
+    CHECK(ecp->contents.lhs_length == 4u);
+  }
+
+  // G-10: EaList, TokenGroups, TokenPrivileges, MemoryAddressBasic, SecurityDescriptor sub-overrides.
+  {
+    const auto doc = ParseRuleText(
+        R"(<esptool><rule name="sd-sub" event="FsSetFileSecurity" action="notify">)"
+        R"(<filter type="0" field="SecurityDescriptor" )"
+        R"(sdOwner="S-1-5-18" sdOwnerOp="ne" sdGroupBindingKey="55" )"
+        R"(sdRaw="0x01020304" sdRawOp="ne" sdRawLhsOffset="2" sdRawLhsLength="4"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(doc.ok);
+    REQUIRE(EncodeFilterComparand(doc.document.rules[0].filter, arena, enc,
+                                  typed_resolver) == kOk);
+    const auto* sd =
+        static_cast<const EspSecurityDescriptorComparisonRaw*>(enc.payload);
+    CHECK(sd->owner.comparison_type == 2u);
+    CHECK(sd->primary_group.format == 1u);
+    CHECK(sd->primary_group.sid.binding_key == 55u);
+    CHECK(sd->raw.comparison_type == 2u);
+    CHECK(sd->raw.lhs_offset == 2u);
+    CHECK(sd->raw.lhs_length == 4u);
+
+    const auto mbi_doc = ParseRuleText(
+        R"(<esptool><rule name="mbi-sub" event="ProcessLoadImage" action="notify">)"
+        R"(<filter type="0" field="ImageBaseBasic" protect="0x40" protectOp="any_bit_set" protectLhsTransforms="bitand:0xff" regionSizeCollection="int_col"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(mbi_doc.ok);
+    REQUIRE(EncodeFilterComparand(mbi_doc.document.rules[0].filter, arena, enc,
+                                  typed_resolver) == kOk);
+    const auto* mbi =
+        static_cast<const EspMemoryAddressBasicComparisonRaw*>(enc.payload);
+    CHECK(mbi->protect.comparison_type == 9u);  // IS_ANY_FLAG_SET
+    CHECK(mbi->protect.lhs_transform_list.transforms_count == 1u);
+    CHECK(mbi->region_size.comparison_type == 11u);  // IS_IN_COLLECTION
+    CHECK(mbi->region_size.u.collection == fake_int_col);
+  }
+}

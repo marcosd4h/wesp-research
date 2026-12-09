@@ -522,6 +522,240 @@ Invoke-MonitorTrigger -Title 'context_ops_1_to_5' -RulesPath (Join-Path $RulesDi
     '$nt:C:\tools\esptool_ctx_op3.txt' = ('$nt:' + $ctxOp3)
 } -ExpectEvent '2000' -ExpectText 'ok\s+EspQueryClientProperties'
 
+# ---------------------------------------------------------------------------
+# Phase 2 SDK-parity corpus coverage (parent-chain, bind-property, include-value,
+# skipIfAbsent, IoOperationConfig base slots, AccessState+SubjectToken,
+# signed INT64 & literal string collections, context-write transforms/types,
+# bitwise/list/context filter ops, and composite comparand non-EQUALS sub-ops)
+# ---------------------------------------------------------------------------
+$badSkipPipe = New-UniqueRules (Join-Path $RulesDir 'fixture_skip_if_absent_pipe_rejected.xml')
+if (-not $badSkipPipe) {
+    Add-Case 'sys_rules_fixture_skip_if_absent_pipe_rejected' '0' 1 'rules' $script:LastRulesError
+} else {
+    $code = Invoke-SystemEsp 'fixture_skip_if_absent_pipe_rejected' (
+        "--worker rules --no-provision --dll `"$Dll`" --rules `"$badSkipPipe`""
+    ) 30
+    Add-Case 'sys_rules_fixture_skip_if_absent_pipe_rejected' '1' $code 'rules' 'skipIfAbsent on Flags==0 Pipe rejected fail-closed'
+}
+
+$psParentTrig = "powershell -NoProfile -Command `"Start-Process -FilePath '$($script:Trig.Path)' -ArgumentList '/c','echo','esptool-parent-pos' -Wait -NoNewWindow`""
+$psGrandTrig = "powershell -NoProfile -Command `"Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','$($script:Trig.Path) /c echo esptool-anc-pos' -Wait -NoNewWindow`""
+$cmdGrandNeg = "cmd.exe /c $($script:Trig.Path) /c echo esptool-anc-neg"
+
+Invoke-MonitorTrigger -Title 'filter_parent_chain_1000' `
+    -RulesPath (Join-Path $RulesDir 'filter_process_create_parent_chain.xml') `
+    -NegativeTriggerLines @($script:TrigCmd) `
+    -TriggerLines @($psParentTrig) `
+    -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000' -ExpectText 'ok\s+EspQueryProcessProperties'
+
+Invoke-MonitorTrigger -Title 'filter_ancestors_1000' `
+    -RulesPath (Join-Path $RulesDir 'filter_process_create_ancestors.xml') `
+    -NegativeTriggerLines @($cmdGrandNeg) `
+    -TriggerLines @($psGrandTrig) `
+    -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
+
+Invoke-MonitorTrigger -Title 'filter_parent_depth2_1000' `
+    -RulesPath (Join-Path $RulesDir 'filter_process_create_parent_depth2.xml') `
+    -NegativeTriggerLines @($psParentTrig) `
+    -TriggerLines @($psGrandTrig) `
+    -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
+
+reg.exe add HKLM\SOFTWARE\esptool_parent_reg_probe /f | Out-Null
+try {
+    Invoke-MonitorTrigger -Title 'filter_reg_open_actor_parent' `
+        -RulesPath (Join-Path $RulesDir 'filter_reg_open_actor_parent.xml') `
+        -NegativeTriggerLines @('reg.exe query HKLM\SOFTWARE\esptool_parent_reg_probe') `
+        -TriggerLines @("powershell -NoProfile -Command `"Start-Process -FilePath 'reg.exe' -ArgumentList 'query','HKLM\SOFTWARE\esptool_parent_reg_probe' -Wait -NoNewWindow`"") `
+        -Want '0' -ExpectEvent '7001'
+} finally {
+    reg.exe delete HKLM\SOFTWARE\esptool_parent_reg_probe /f | Out-Null
+}
+
+Invoke-MonitorTrigger -Title 'filter_ob_create_proc_parent' `
+    -RulesPath (Join-Path $RulesDir 'filter_ob_create_process_parent.xml') `
+    -NegativeTriggerLines @(
+        "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-ThreadHandle.ps1`" -SkipDesktop"
+    ) `
+    -TriggerLines @(
+        ('"' + $script:Trig.Path + '" /c powershell -NoProfile -ExecutionPolicy Bypass -File "' + $script:Root + '\Trigger-ThreadHandle.ps1" -SkipDesktop')
+    ) `
+    -Want '0' -Replace $script:ProcReplace -ExpectEvent '8000' -ExpectText 'ok\s+EspQueryProcessProperties'
+
+Invoke-MonitorTrigger -Title 'filter_ob_dup_proc_parent' `
+    -RulesPath (Join-Path $RulesDir 'filter_ob_dup_process_parent.xml') `
+    -NegativeTriggerLines @(
+        "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-ThreadHandle.ps1`" -SkipDesktop"
+    ) `
+    -TriggerLines @(
+        ('"' + $script:Trig.Path + '" /c powershell -NoProfile -ExecutionPolicy Bypass -File "' + $script:Root + '\Trigger-ThreadHandle.ps1" -SkipDesktop')
+    ) `
+    -Want '0' -Replace $script:ProcReplace -ExpectEvent '8001'
+
+Invoke-MonitorTrigger -Title 'filter_bind_property_self' `
+    -RulesPath (Join-Path $RulesDir 'filter_bind_property_process_self.xml') `
+    -NegativeTriggerLines @($script:TrigCmd) `
+    -TriggerLines @(
+        ('"' + $script:Trig.Path + '" /c ' + $script:Trig.Path + ' /c echo esptool-bind-self-pos')
+    ) `
+    -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
+
+$brBindFile = Join-Path $OutDir 'esptool_br_bind_target.txt'
+Set-Content -LiteralPath $brBindFile -Value ('0' * 128) -Encoding ASCII
+Invoke-MonitorTrigger -Title 'filter_fowrite_br_bind_ops' `
+    -RulesPath (Join-Path $RulesDir 'filter_fo_write_byterange_bind_ops.xml') `
+    -NegativeTriggerLines @(
+        ((New-PendingTrigger 'fowrite') + " -FilePath `"$brBindFile`" -WriteOffset 64 -WriteAscii tail")
+    ) `
+    -TriggerLines @(
+        ((New-PendingTrigger 'fowrite') + " -FilePath `"$brBindFile`" -WriteOffset 4 -WriteAscii brpos")
+    ) `
+    -Want '0' -Replace @{ '$nt:C:\tools\esptool_br_bind_target.txt' = ('$nt:' + $brBindFile) } -ExpectEvent '2003'
+
+$incEcpLocal = Join-Path $OutDir 'esptool_inc_ecp_rc.txt'
+$incEcpUnc = '\\127.0.0.1\' + $incEcpLocal.Substring(0, 1) + '$' + $incEcpLocal.Substring(2)
+Remove-Item -LiteralPath $incEcpLocal -Force -ErrorAction SilentlyContinue
+Invoke-MonitorTrigger -Title 'include_value_ecp_remoteclient' `
+    -RulesPath (Join-Path $RulesDir 'monitor_include_value_ecp_remoteclient.xml') `
+    -DirectAdminTrigger `
+    -TriggerLines @("echo smb-inc> `"$incEcpUnc`"") `
+    -Want '0' -Replace @{ '$nt:C:\tools\esptool_inc_ecp_rc.txt' = ('$nt:' + $incEcpLocal) } -ExpectEvent '2000'
+
+reg.exe add HKLM\SOFTWARE\esptool_inc_regval /v Val /t REG_SZ /d oldval /f | Out-Null
+try {
+    Invoke-MonitorTrigger -Title 'include_value_reg_olddata' `
+        -RulesPath (Join-Path $RulesDir 'monitor_include_value_reg_olddata.xml') `
+        -TriggerLines @('reg.exe add HKLM\SOFTWARE\esptool_inc_regval /v Val /t REG_SZ /d newval /f') `
+        -Want '0' -ExpectEvent '7003'
+} finally {
+    reg.exe delete HKLM\SOFTWARE\esptool_inc_regval /f | Out-Null
+}
+
+$skipPos = Join-Path $OutDir 'esptool_skip_absent.txt'
+$skipNeg = Join-Path $OutDir 'esptool_skip_absent_neg.txt'
+Set-Content -LiteralPath $skipPos -Value 'skip-pos' -Encoding ASCII
+Set-Content -LiteralPath $skipNeg -Value 'skip-neg' -Encoding ASCII
+Invoke-MonitorTrigger -Title 'filter_foopen_skip_if_absent' `
+    -RulesPath (Join-Path $RulesDir 'filter_fo_open_skip_if_absent.xml') `
+    -NegativeTriggerLines @("type `"$skipNeg`"") `
+    -TriggerLines @("type `"$skipPos`"") `
+    -Want '0' -Replace @{ '$nt:C:\tools\esptool_skip_absent.txt' = ('$nt:' + $skipPos) } -ExpectEvent '2001'
+
+Invoke-MonitorTrigger -Title 'filter_foopen_io_base_slots' `
+    -RulesPath (Join-Path $RulesDir 'filter_fo_open_io_base_slots.xml') `
+    -NegativeTriggerLines @("type `"$foNegPath`"") `
+    -TriggerLines @("type `"$foPath`"") `
+    -Want '0' -Replace @{ '$nt:C:\tools\esptool_io_base_open.txt' = $foNt } -ExpectEvent '2001'
+
+$ioWrPos = Join-Path $OutDir 'esptool_io_base_write.txt'
+$ioWrNeg = Join-Path $OutDir 'esptool_io_base_write_neg.txt'
+Set-Content -LiteralPath $ioWrPos -Value 'iowr-pos' -Encoding ASCII
+Set-Content -LiteralPath $ioWrNeg -Value 'iowr-neg' -Encoding ASCII
+Invoke-MonitorTrigger -Title 'filter_fowrite_io_base_slots' `
+    -RulesPath (Join-Path $RulesDir 'filter_fo_write_io_base_slots.xml') `
+    -NegativeTriggerLines @(((New-PendingTrigger 'fowrite') + " -FilePath `"$ioWrNeg`" -WriteAscii neg")) `
+    -TriggerLines @(((New-PendingTrigger 'fowrite') + " -FilePath `"$ioWrPos`" -WriteAscii pos")) `
+    -Want '0' -Replace @{ '$nt:C:\tools\esptool_io_base_write.txt' = ('$nt:' + $ioWrPos) } -ExpectEvent '2003'
+
+$asFoPos = Join-Path $OutDir 'esptool_access_state_fo.txt'
+Remove-Item -LiteralPath $asFoPos -Force -ErrorAction SilentlyContinue
+Invoke-MonitorTrigger -Title 'filter_focreate_access_state_subject' `
+    -RulesPath (Join-Path $RulesDir 'filter_fo_create_access_state_subject_token.xml') `
+    -NegativeTriggerLines @(
+        "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-CreateNew.ps1`" -Path `"$asFoPos`" -DesiredAccess 128"
+    ) `
+    -TriggerLines @(
+        "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-CreateNew.ps1`" -Path `"$asFoPos`" -DesiredAccess 1073741824"
+    ) `
+    -Want '0' -Replace @{ '$nt:C:\tools\esptool_access_state_fo.txt' = ('$nt:' + $asFoPos) } -ExpectEvent '2000' -ExpectText 'ok\s+EspQueryTokenProperties'
+
+Invoke-MonitorTrigger -Title 'filter_pipecreate_access_state_subject' `
+    -RulesPath (Join-Path $RulesDir 'filter_pipe_create_access_state_subject_token.xml') `
+    -NegativeTriggerLines @((New-PendingTrigger 'pipe' 'esptool_pipe_as_neg')) `
+    -TriggerLines @((New-PendingTrigger 'pipe' 'esptool_pipe_as_pos')) `
+    -Want '0' -ExpectEvent '5000'
+
+Invoke-MonitorTrigger -Title 'filter_coll_signed_int64_literal_str' `
+    -RulesPath (Join-Path $RulesDir 'filter_collection_signed_int64_and_literal_string.xml') `
+    -NegativeTriggerLines @($script:NegTrigCmd) `
+    -TriggerLines @($script:TrigCmd) `
+    -Want '0' -Replace $script:ProcReplace -ExpectEvent '1000'
+
+$ctxTf1 = Join-Path $OutDir 'esptool_ctx_tf1.txt'
+$ctxTf2 = Join-Path $OutDir 'esptool_ctx_tf2.txt'
+$ctxTf3 = Join-Path $OutDir 'esptool_ctx_tf3.txt'
+$ctxTfNeg = Join-Path $OutDir 'esptool_ctx_tf_neg.txt'
+Invoke-MonitorTrigger -Title 'context_transforms_and_types' `
+    -RulesPath (Join-Path $RulesDir 'monitor_context_transforms_and_types.xml') `
+    -NegativeTriggerLines @("echo neg> `"$ctxTfNeg`"") `
+    -TriggerLines @(
+        "echo tf1> `"$ctxTf1`""
+        "echo tf2> `"$ctxTf2`""
+        "echo tf3> `"$ctxTf3`""
+    ) `
+    -Want '0' -Replace @{
+        '$nt:C:\tools\esptool_ctx_tf1.txt' = ('$nt:' + $ctxTf1)
+        '$nt:C:\tools\esptool_ctx_tf2.txt' = ('$nt:' + $ctxTf2)
+        '$nt:C:\tools\esptool_ctx_tf3.txt' = ('$nt:' + $ctxTf3)
+    } -ExpectEvent '2000' -ExpectText 'ok\s+EspQueryClientProperties'
+
+$bwPos = Join-Path $OutDir 'esptool_attr_bw_pos.txt'
+$bwNeg = Join-Path $OutDir 'esptool_attr_bw_neg.txt'
+Set-Content -LiteralPath $bwPos -Value 'bw-pos' -Encoding ASCII
+Set-Content -LiteralPath $bwNeg -Value 'bw-neg' -Encoding ASCII
+attrib.exe +a -h -s $bwPos | Out-Null
+attrib.exe +a +h -s $bwNeg | Out-Null
+try {
+    Invoke-MonitorTrigger -Title 'filter_file_attr_bitwise_ops' `
+        -RulesPath (Join-Path $RulesDir 'filter_file_attributes_bitwise_ops.xml') `
+        -NegativeTriggerLines @("type `"$bwNeg`"") `
+        -TriggerLines @("type `"$bwPos`"") `
+        -Want '0' -ExpectEvent '2001'
+} finally {
+    attrib.exe -h $bwNeg | Out-Null
+}
+
+$eaSubFile = Join-Path $OutDir 'esptool_ea_subop.txt'
+Set-Content -LiteralPath $eaSubFile -Value 'ea-sub' -Encoding ASCII
+Invoke-MonitorTrigger -Title 'comparand_ea_list_subop' `
+    -RulesPath (Join-Path $RulesDir 'filter_comparand_ea_list_subop.xml') `
+    -NegativeTriggerLines @(((New-PendingTrigger 'setea') + " -FilePath `"$eaSubFile`" -EaName WespSubEa -EaValue 1")) `
+    -TriggerLines @(((New-PendingTrigger 'setea') + " -FilePath `"$eaSubFile`" -EaName WespSubEa -EaValue 2")) `
+    -Want '0' -Replace @{ '$nt:C:\tools\esptool_ea_subop.txt' = ('$nt:' + $eaSubFile) } -ExpectEvent '3006'
+
+$ecpSubFile = Join-Path $OutDir 'esptool_ecp_subop.txt'
+$ecpSubNeg = Join-Path $OutDir 'esptool_ecp_subop_neg.txt'
+$ecpSubUnc = '\\127.0.0.1\' + $ecpSubFile.Substring(0, 1) + '$' + $ecpSubFile.Substring(2)
+Invoke-MonitorTrigger -Title 'comparand_ecp_list_subop' `
+    -RulesPath (Join-Path $RulesDir 'filter_comparand_ecp_list_subop.xml') `
+    -DirectAdminTrigger `
+    -NegativeTriggerLines @("echo neg> `"$ecpSubNeg`"") `
+    -TriggerLines @("echo smb> `"$ecpSubUnc`"") `
+    -Want '0' -Replace @{ '$nt:C:\tools\esptool_ecp_subop.txt' = ('$nt:' + $ecpSubFile) } -ExpectEvent '2000'
+
+Invoke-MonitorTrigger -Title 'comparand_token_subops' `
+    -RulesPath (Join-Path $RulesDir 'filter_comparand_token_subops.xml') `
+    -NegativeTriggerLines @('"' + $script:Trig.Path + '" /c echo esptool-tsub-neg') `
+    -TriggerLines @('"' + $script:Trig.Path + '" /c echo esptool-tsub-pos') `
+    -Want '0' -ExpectEvent '1000'
+
+Invoke-MonitorTrigger -Title 'comparand_mbi_subops' `
+    -RulesPath (Join-Path $RulesDir 'filter_comparand_mbi_subops.xml') `
+    -NegativeTriggerLines @($script:NegTrigCmd) `
+    -TriggerLines @($script:TrigCmd) `
+    -Want '0' -Replace $script:ProcReplace -ExpectEvent '1002'
+
+$sdSubPos = Join-Path $OutDir 'esptool_sdsub_pos.txt'
+$sdSubNeg = Join-Path $OutDir 'esptool_sdsub_neg.txt'
+Set-Content -LiteralPath $sdSubPos -Value 'sd-sub-pos' -Encoding ASCII
+Set-Content -LiteralPath $sdSubNeg -Value 'sd-sub-neg' -Encoding ASCII
+icacls.exe $sdSubPos /setowner '*S-1-5-32-544' | Out-Null
+icacls.exe $sdSubNeg /setowner '*S-1-5-18' | Out-Null
+Invoke-MonitorTrigger -Title 'comparand_sd_subops' `
+    -RulesPath (Join-Path $RulesDir 'filter_comparand_sd_subops.xml') `
+    -NegativeTriggerLines @("type `"$sdSubNeg`"") `
+    -TriggerLines @("type `"$sdSubPos`"") `
+    -Want '0' -ExpectEvent '2001'
+
 Invoke-DenyCoverageSuite
 
 Write-Output '===== xml coverage done ====='

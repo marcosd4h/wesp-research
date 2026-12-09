@@ -617,36 +617,162 @@ namespace {
   return true;
 }
 
-[[nodiscard]] bool EncodeSimpleIntegerSlot(std::string_view spec_text,
-                                           EspIntegerComparisonRaw& out) {
+[[nodiscard]] bool HasSubPredicateContent(
+    std::string_view val, const model::SubPredicateOpts& opts) noexcept {
+  return !text::Trim(val).empty() || !opts.collectionName.empty() ||
+         opts.hasBindingKey;
+}
+
+[[nodiscard]] model::FilterNode MakeSubFilterNode(
+    std::string_view val, const model::SubPredicateOpts& opts,
+    const model::FilterNode* parent_for_offsets = nullptr) {
+  model::FilterNode sub{};
+  sub.kind = model::FilterKind::Leaf;
+  sub.value = std::string(val);
+  sub.hasValue = !val.empty();
+  sub.opName = opts.opName;
+  sub.collectionName = opts.collectionName;
+  sub.caseSensitive = opts.caseSensitive;
+  sub.hasBindingKey = opts.hasBindingKey;
+  sub.bindingKey = opts.bindingKey;
+  sub.lhsTransforms = opts.lhsTransforms;
+  sub.rhsTransforms = opts.rhsTransforms;
+  sub.lhsOffset = opts.lhsOffset;
+  sub.lhsLength = opts.lhsLength;
+  sub.rhsOffset = opts.rhsOffset;
+  sub.rhsLength = opts.rhsLength;
+  if (parent_for_offsets != nullptr) {
+    if (sub.lhsOffset == 0) sub.lhsOffset = parent_for_offsets->lhsOffset;
+    if (sub.lhsLength == 0) sub.lhsLength = parent_for_offsets->lhsLength;
+    if (sub.rhsOffset == 0) sub.rhsOffset = parent_for_offsets->rhsOffset;
+    if (sub.rhsLength == 0) sub.rhsLength = parent_for_offsets->rhsLength;
+  }
+  return sub;
+}
+
+[[nodiscard]] bool EncodeSubIntegerSlot(
+    std::string_view spec_text, const model::SubPredicateOpts& opts,
+    ComparandArena& arena, const CollectionResolverFn& resolve_collection,
+    EspIntegerComparisonRaw& out) {
   out = {};
   const std::string_view trimmed = text::Trim(spec_text);
-  if (trimmed.empty()) {
+  if (trimmed.empty() && opts.collectionName.empty() && !opts.hasBindingKey) {
     return true;
   }
-  std::uint32_t op = 1;
+  std::string op_name = opts.opName;
   std::string_view val_part = trimmed;
-  if (const std::size_t colon = trimmed.find(':');
-      colon != std::string_view::npos &&
-      !(colon == 1 && trimmed[0] == '0')) {
-    bool wrap = false;
-    if (!ResolveComparandOperator(EspComparisonType::Integer,
-                                  trimmed.substr(0, colon), op, wrap)) {
+  if (op_name.empty() && !trimmed.empty()) {
+    if (const std::size_t colon = trimmed.find(':');
+        colon != std::string_view::npos &&
+        !(colon == 1 && trimmed[0] == '0')) {
+      op_name = std::string(trimmed.substr(0, colon));
+      val_part = trimmed.substr(colon + 1);
+    }
+  }
+  model::FilterNode sub = MakeSubFilterNode(val_part, opts);
+  sub.opName = std::move(op_name);
+  return EncodeIntegerSub(sub, arena, resolve_collection, out);
+}
+
+[[nodiscard]] bool EncodeSubBinarySlot(
+    std::string_view val, bool allow_ascii_raw,
+    const model::SubPredicateOpts& opts, const model::FilterNode& parent,
+    bool inherit_parent_offsets, ComparandArena& arena,
+    const CollectionResolverFn& resolve_collection,
+    EspBinaryComparisonRaw& out) {
+  model::FilterNode sub = MakeSubFilterNode(
+      val, opts, inherit_parent_offsets ? &parent : nullptr);
+  return EncodeBinarySub(sub, allow_ascii_raw, arena, resolve_collection, out);
+}
+
+[[nodiscard]] bool EncodeSubSidSlot(std::string_view val,
+                                    std::uint32_t format_hint,
+                                    const model::SubPredicateOpts& opts,
+                                    bool fallback_has_binding_key,
+                                    std::uint64_t fallback_binding_key,
+                                    ComparandArena& arena,
+                                    EspSidComparisonRaw& out) {
+  std::uint32_t op = 1;
+  bool wrap = false;
+  if (!opts.opName.empty()) {
+    if (!ResolveComparandOperator(EspComparisonType::Sid, opts.opName, op,
+                                  wrap)) {
       return false;
     }
-    val_part = trimmed.substr(colon + 1);
   }
-  std::uint64_t parsed = 0;
-  if (!ParseInt64Flexible(val_part, parsed)) {
+  const bool has_bk = opts.hasBindingKey || fallback_has_binding_key;
+  const std::uint64_t bk =
+      opts.hasBindingKey ? opts.bindingKey : fallback_binding_key;
+  return EncodeSidString(op, format_hint, has_bk, bk, val, arena, out);
+}
+
+[[nodiscard]] bool IsIntegerOnlyOperator(std::string_view op_name) noexcept {
+  if (op_name.empty()) {
     return false;
   }
-  out.comparison_type = op;
-  out.u.value.source_type = kEspValueSourceRaw;
-  out.u.value.raw_or_binding_key = parsed;
-  return true;
+  std::uint32_t op = 0;
+  bool wrap = false;
+  if (!ResolveComparandOperator(EspComparisonType::Integer, op_name, op,
+                                wrap)) {
+    return false;
+  }
+  return op >= 3u && op <= 10u;
+}
+
+// Infers (Integer=1, String=2, Binary=3) when contextOp / regDataType is
+// omitted, inspecting named collections and type-specific modifiers before
+// falling back to value/string inference (G-19).
+[[nodiscard]] std::uint32_t InferPolymorphicDataKind(
+    const model::FilterNode& node,
+    const CollectionResolverFn& resolve_collection) {
+  if (!node.collectionName.empty() && resolve_collection) {
+    void* col = nullptr;
+    if (resolve_collection(node, kCollectionTypeInteger, col) &&
+        col != nullptr) {
+      return 1u;
+    }
+    col = nullptr;
+    if (resolve_collection(node, kCollectionTypeString, col) &&
+        col != nullptr) {
+      return 2u;
+    }
+    col = nullptr;
+    if (resolve_collection(node, kCollectionTypeBinary, col) &&
+        col != nullptr) {
+      return 3u;
+    }
+  }
+  if (!node.lhsTransforms.empty() || !node.rhsTransforms.empty() ||
+      IsIntegerOnlyOperator(node.opName)) {
+    return 1u;
+  }
+  if (node.lhsOffset != 0 || node.lhsLength != 0 || node.rhsOffset != 0 ||
+      node.rhsLength != 0) {
+    return 3u;
+  }
+  if (node.caseSensitive.has_value() || EqI(node.opName, "contains") ||
+      EqI(node.opName, "match") || EqI(node.opName, "pattern_match") ||
+      EqI(node.opName, "pattern-match")) {
+    return 2u;
+  }
+  std::uint64_t dummy = 0;
+  if (ParseInt64Flexible(node.value, dummy)) {
+    return 1u;
+  }
+  return 2u;
 }
 
 }  // namespace
+
+bool ParseComparandSignedInt64(std::string_view raw,
+                               std::int64_t& out) noexcept {
+  std::uint64_t bits = 0;
+  if (!ParseInt64Flexible(raw, bits)) {
+    return false;
+  }
+  out = static_cast<std::int64_t>(bits);
+  return true;
+}
 
 bool ParseBinaryFilterBytes(std::string_view raw, bool allow_ascii_raw,
                             std::vector<std::uint8_t>& out) {
@@ -1010,15 +1136,13 @@ EspResult EncodeFilterComparand(
         return finish(raw);
       }
       if (sub == 0) {
-        std::uint64_t dummy = 0;
         if (node.opName.empty() && node.value.empty() && !node.hasBindingKey &&
             node.collectionName.empty()) {
           return kInvalidArg;
         }
-        sub = (ParseInt64Flexible(node.value, dummy) &&
-               !EqI(node.opName, "contains") && !EqI(node.opName, "match"))
-                  ? 3u
-                  : 4u;
+        const std::uint32_t inferred =
+            InferPolymorphicDataKind(node, resolve_collection);
+        sub = inferred == 1u ? 3u : (inferred == 3u ? 5u : 4u);
       }
       raw.comparison_type = sub;
       if (sub == 3) {
@@ -1122,16 +1246,17 @@ EspResult EncodeFilterComparand(
           !node.eaName.empty() ? std::string_view(node.eaName)
                                : std::string_view(node.value);
       bool any = false;
-      if (!ea_name.empty()) {
-        if (!EncodeBinaryRawValue(1, 0, 0, 0, 0, false, 0, ea_name, true, arena,
-                                  raw.ea_name)) {
+      if (HasSubPredicateContent(ea_name, node.eaNameOpts)) {
+        if (!EncodeSubBinarySlot(ea_name, true, node.eaNameOpts, node, false,
+                                 arena, resolve_collection, raw.ea_name)) {
           return kInvalidArg;
         }
         any = true;
       }
-      if (!node.eaValue.empty()) {
-        if (!EncodeBinaryRawValue(1, 0, 0, 0, 0, false, 0, node.eaValue, true,
-                                  arena, raw.ea_value)) {
+      if (HasSubPredicateContent(node.eaValue, node.eaValueOpts)) {
+        if (!EncodeSubBinarySlot(node.eaValue, true, node.eaValueOpts, node,
+                                 false, arena, resolve_collection,
+                                 raw.ea_value)) {
           return kInvalidArg;
         }
         any = true;
@@ -1151,29 +1276,73 @@ EspResult EncodeFilterComparand(
           !node.ecpGuid.empty() ? std::string_view(node.ecpGuid)
                                 : std::string_view(node.value);
       bool any = false;
-      if (!guid_str.empty()) {
-        std::array<std::uint8_t, text::kGuidOctets> guid_bytes{};
-        if (!text::ParseGuid(guid_str, guid_bytes)) {
+      if (HasSubPredicateContent(guid_str, node.ecpGuidOpts)) {
+        if (!node.ecpGuidOpts.collectionName.empty() ||
+            node.ecpGuidOpts.hasBindingKey) {
+          if (!EncodeSubBinarySlot(guid_str, false, node.ecpGuidOpts, node,
+                                   false, arena, resolve_collection, raw.ecp)) {
+            return kInvalidArg;
+          }
+        } else {
+          std::uint32_t ecp_op = 1;
+          bool wrap = false;
+          if (!node.ecpGuidOpts.opName.empty() &&
+              !ResolveComparandOperator(EspComparisonType::Binary,
+                                        node.ecpGuidOpts.opName, ecp_op,
+                                        wrap)) {
+            return kInvalidArg;
+          }
+          if (ecp_op == 3u) {
+            if (!EncodeSubBinarySlot(guid_str, false, node.ecpGuidOpts, node,
+                                     false, arena, resolve_collection,
+                                     raw.ecp)) {
+              return kInvalidArg;
+            }
+          } else {
+            std::array<std::uint8_t, text::kGuidOctets> guid_bytes{};
+            if (!text::ParseGuid(guid_str, guid_bytes)) {
+              return kInvalidArg;
+            }
+            std::vector<std::uint8_t> vec(guid_bytes.begin(), guid_bytes.end());
+            raw.ecp.comparison_type = ecp_op;
+            raw.ecp.lhs_offset = node.ecpGuidOpts.lhsOffset;
+            raw.ecp.lhs_length = node.ecpGuidOpts.lhsLength;
+            raw.ecp.u.value.source_type = kEspValueSourceRaw;
+            raw.ecp.u.value.offset = node.ecpGuidOpts.rhsOffset;
+            raw.ecp.u.value.length = node.ecpGuidOpts.rhsLength;
+            raw.ecp.u.value.u.raw.byte_length =
+                static_cast<std::uint32_t>(vec.size());
+            raw.ecp.u.value.u.raw.buffer = arena.StoreBytes(std::move(vec));
+          }
+        }
+        any = true;
+      }
+      if (node.ecpIsFromUserMode.has_value() ||
+          node.ecpUserModeOpts.hasBindingKey) {
+        std::uint32_t um_op = 1;
+        bool wrap = false;
+        if (!node.ecpUserModeOpts.opName.empty() &&
+            !ResolveComparandOperator(EspComparisonType::Bool,
+                                      node.ecpUserModeOpts.opName, um_op,
+                                      wrap)) {
           return kInvalidArg;
         }
-        std::vector<std::uint8_t> vec(guid_bytes.begin(), guid_bytes.end());
-        raw.ecp.comparison_type = 1;
-        raw.ecp.u.value.source_type = kEspValueSourceRaw;
-        raw.ecp.u.value.u.raw.byte_length =
-            static_cast<std::uint32_t>(vec.size());
-        raw.ecp.u.value.u.raw.buffer = arena.StoreBytes(std::move(vec));
+        raw.is_from_user_mode.comparison_type = um_op;
+        if (node.ecpUserModeOpts.hasBindingKey) {
+          raw.is_from_user_mode.source_type = kEspValueSourceBindingKey;
+          raw.is_from_user_mode.raw_or_binding_key =
+              node.ecpUserModeOpts.bindingKey;
+        } else {
+          raw.is_from_user_mode.source_type = kEspValueSourceRaw;
+          raw.is_from_user_mode.raw_or_binding_key =
+              *node.ecpIsFromUserMode ? 1u : 0u;
+        }
         any = true;
       }
-      if (node.ecpIsFromUserMode.has_value()) {
-        raw.is_from_user_mode.comparison_type = 1;
-        raw.is_from_user_mode.source_type = kEspValueSourceRaw;
-        raw.is_from_user_mode.raw_or_binding_key =
-            *node.ecpIsFromUserMode ? 1u : 0u;
-        any = true;
-      }
-      if (!node.ecpContents.empty()) {
-        if (!EncodeBinaryRawValue(1, 0, 0, 0, 0, false, 0, node.ecpContents,
-                                  false, arena, raw.contents)) {
+      if (HasSubPredicateContent(node.ecpContents, node.ecpContentsOpts)) {
+        if (!EncodeSubBinarySlot(node.ecpContents, false, node.ecpContentsOpts,
+                                 node, /*inherit_parent_offsets=*/true, arena,
+                                 resolve_collection, raw.contents)) {
           return kInvalidArg;
         }
         any = true;
@@ -1223,11 +1392,7 @@ EspResult EncodeFilterComparand(
       EspRegDataComparisonRaw raw{};
       std::uint32_t kind = node.regDataType;
       if (kind == 0) {
-        std::uint64_t dummy = 0;
-        kind = (ParseInt64Flexible(node.value, dummy) &&
-                !EqI(node.opName, "contains") && !EqI(node.opName, "match"))
-                   ? 1u
-                   : 2u;
+        kind = InferPolymorphicDataKind(node, resolve_collection);
       }
       raw.comparison_type = kind;
       if (kind == 1) {
@@ -1282,17 +1447,19 @@ EspResult EncodeFilterComparand(
         return kInvalidArg;
       }
       bool any = false;
-      if (!node.value.empty() || node.hasBindingKey) {
-        if (!EncodeSidString(1, node.sidFormat, node.hasBindingKey,
-                             node.bindingKey, node.value, arena,
-                             raw.sid_comparison)) {
+      if (!node.value.empty() || node.hasBindingKey ||
+          node.tokenSidOrLuidOpts.hasBindingKey) {
+        if (!EncodeSubSidSlot(node.value, node.sidFormat,
+                              node.tokenSidOrLuidOpts, node.hasBindingKey,
+                              node.bindingKey, arena, raw.sid_comparison)) {
           return kInvalidArg;
         }
         any = true;
       }
-      if (!node.tokenAttributes.empty()) {
-        if (!EncodeSimpleIntegerSlot(node.tokenAttributes,
-                                     raw.attributes_comparison)) {
+      if (HasSubPredicateContent(node.tokenAttributes, node.tokenAttrOpts)) {
+        if (!EncodeSubIntegerSlot(node.tokenAttributes, node.tokenAttrOpts,
+                                  arena, resolve_collection,
+                                  raw.attributes_comparison)) {
           return kInvalidArg;
         }
         any = true;
@@ -1309,22 +1476,54 @@ EspResult EncodeFilterComparand(
         return kInvalidArg;
       }
       bool any = false;
-      if (!node.value.empty()) {
-        std::vector<std::uint8_t> luid_bytes;
-        if (!ParseLuidBytes(node.value, luid_bytes)) {
-          return kInvalidArg;
+      if (HasSubPredicateContent(node.value, node.tokenSidOrLuidOpts)) {
+        if (!node.tokenSidOrLuidOpts.collectionName.empty() ||
+            node.tokenSidOrLuidOpts.hasBindingKey) {
+          if (!EncodeSubBinarySlot(node.value, false, node.tokenSidOrLuidOpts,
+                                   node, false, arena, resolve_collection,
+                                   raw.luid_comparison)) {
+            return kInvalidArg;
+          }
+        } else {
+          std::uint32_t luid_op = 1;
+          bool wrap = false;
+          if (!node.tokenSidOrLuidOpts.opName.empty() &&
+              !ResolveComparandOperator(EspComparisonType::Binary,
+                                        node.tokenSidOrLuidOpts.opName, luid_op,
+                                        wrap)) {
+            return kInvalidArg;
+          }
+          if (luid_op == 3u) {
+            if (!EncodeSubBinarySlot(node.value, false, node.tokenSidOrLuidOpts,
+                                     node, false, arena, resolve_collection,
+                                     raw.luid_comparison)) {
+              return kInvalidArg;
+            }
+          } else {
+            std::vector<std::uint8_t> luid_bytes;
+            if (!ParseLuidBytes(node.value, luid_bytes)) {
+              return kInvalidArg;
+            }
+            raw.luid_comparison.comparison_type = luid_op;
+            raw.luid_comparison.lhs_offset = node.tokenSidOrLuidOpts.lhsOffset;
+            raw.luid_comparison.lhs_length = node.tokenSidOrLuidOpts.lhsLength;
+            raw.luid_comparison.u.value.source_type = kEspValueSourceRaw;
+            raw.luid_comparison.u.value.offset =
+                node.tokenSidOrLuidOpts.rhsOffset;
+            raw.luid_comparison.u.value.length =
+                node.tokenSidOrLuidOpts.rhsLength;
+            raw.luid_comparison.u.value.u.raw.byte_length =
+                static_cast<std::uint32_t>(luid_bytes.size());
+            raw.luid_comparison.u.value.u.raw.buffer =
+                arena.StoreBytes(std::move(luid_bytes));
+          }
         }
-        raw.luid_comparison.comparison_type = 1;
-        raw.luid_comparison.u.value.source_type = kEspValueSourceRaw;
-        raw.luid_comparison.u.value.u.raw.byte_length =
-            static_cast<std::uint32_t>(luid_bytes.size());
-        raw.luid_comparison.u.value.u.raw.buffer =
-            arena.StoreBytes(std::move(luid_bytes));
         any = true;
       }
-      if (!node.tokenAttributes.empty()) {
-        if (!EncodeSimpleIntegerSlot(node.tokenAttributes,
-                                     raw.attributes_comparison)) {
+      if (HasSubPredicateContent(node.tokenAttributes, node.tokenAttrOpts)) {
+        if (!EncodeSubIntegerSlot(node.tokenAttributes, node.tokenAttrOpts,
+                                  arena, resolve_collection,
+                                  raw.attributes_comparison)) {
           return kInvalidArg;
         }
         any = true;
@@ -1523,8 +1722,9 @@ EspResult EncodeFilterComparand(
       };
       bool any = false;
       for (std::size_t i = 0; i < 8; ++i) {
-        if (!node.mbiFields[i].empty()) {
-          if (!EncodeSimpleIntegerSlot(node.mbiFields[i], *slots[i])) {
+        if (HasSubPredicateContent(node.mbiFields[i], node.mbiFieldOpts[i])) {
+          if (!EncodeSubIntegerSlot(node.mbiFields[i], node.mbiFieldOpts[i],
+                                    arena, resolve_collection, *slots[i])) {
             return kInvalidArg;
           }
           any = true;
@@ -1539,16 +1739,16 @@ EspResult EncodeFilterComparand(
     case EspComparisonType::SecurityDescriptor: {
       EspSecurityDescriptorComparisonRaw raw{};
       bool any = false;
-      if (!node.sdOwner.empty()) {
-        if (!EncodeSidString(1, node.sidFormat, false, 0, node.sdOwner, arena,
-                             raw.owner)) {
+      if (!node.sdOwner.empty() || node.sdOwnerOpts.hasBindingKey) {
+        if (!EncodeSubSidSlot(node.sdOwner, node.sidFormat, node.sdOwnerOpts,
+                              false, 0, arena, raw.owner)) {
           return kInvalidArg;
         }
         any = true;
       }
-      if (!node.sdGroup.empty()) {
-        if (!EncodeSidString(1, node.sidFormat, false, 0, node.sdGroup, arena,
-                             raw.primary_group)) {
+      if (!node.sdGroup.empty() || node.sdGroupOpts.hasBindingKey) {
+        if (!EncodeSubSidSlot(node.sdGroup, node.sidFormat, node.sdGroupOpts,
+                              false, 0, arena, raw.primary_group)) {
           return kInvalidArg;
         }
         any = true;
@@ -1556,26 +1756,62 @@ EspResult EncodeFilterComparand(
       const std::string_view sd_raw =
           !node.sdRaw.empty() ? std::string_view(node.sdRaw)
                               : std::string_view(node.value);
-      if (!sd_raw.empty()) {
-        std::vector<std::uint8_t> sd_bytes;
-        if (!ParseBinaryText(sd_raw, false, sd_bytes)) {
-          const std::wstring sddl = text::ToUtf16(sd_raw);
-          PSECURITY_DESCRIPTOR psd = nullptr;
-          ULONG psd_len = 0;
-          if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                  sddl.c_str(), SDDL_REVISION_1, &psd, &psd_len) ||
-              psd == nullptr || psd_len == 0) {
+      if (HasSubPredicateContent(sd_raw, node.sdRawOpts)) {
+        if (!node.sdRawOpts.collectionName.empty() ||
+            node.sdRawOpts.hasBindingKey) {
+          if (!EncodeSubBinarySlot(sd_raw, false, node.sdRawOpts, node,
+                                   /*inherit_parent_offsets=*/true, arena,
+                                   resolve_collection, raw.raw)) {
             return kInvalidArg;
           }
-          sd_bytes.resize(psd_len);
-          std::memcpy(sd_bytes.data(), psd, psd_len);
-          LocalFree(psd);
+        } else {
+          std::uint32_t sd_op = 1;
+          bool wrap = false;
+          if (!node.sdRawOpts.opName.empty() &&
+              !ResolveComparandOperator(EspComparisonType::Binary,
+                                        node.sdRawOpts.opName, sd_op, wrap)) {
+            return kInvalidArg;
+          }
+          if (sd_op == 3u) {
+            if (!EncodeSubBinarySlot(sd_raw, false, node.sdRawOpts, node, true,
+                                     arena, resolve_collection, raw.raw)) {
+              return kInvalidArg;
+            }
+          } else {
+            std::vector<std::uint8_t> sd_bytes;
+            if (!ParseBinaryText(sd_raw, false, sd_bytes)) {
+              const std::wstring sddl = text::ToUtf16(sd_raw);
+              PSECURITY_DESCRIPTOR psd = nullptr;
+              ULONG psd_len = 0;
+              if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                      sddl.c_str(), SDDL_REVISION_1, &psd, &psd_len) ||
+                  psd == nullptr || psd_len == 0) {
+                return kInvalidArg;
+              }
+              sd_bytes.resize(psd_len);
+              std::memcpy(sd_bytes.data(), psd, psd_len);
+              LocalFree(psd);
+            }
+            raw.raw.comparison_type = sd_op;
+            raw.raw.lhs_offset = node.sdRawOpts.lhsOffset != 0
+                                     ? node.sdRawOpts.lhsOffset
+                                     : node.lhsOffset;
+            raw.raw.lhs_length = node.sdRawOpts.lhsLength != 0
+                                     ? node.sdRawOpts.lhsLength
+                                     : node.lhsLength;
+            raw.raw.u.value.source_type = kEspValueSourceRaw;
+            raw.raw.u.value.offset = node.sdRawOpts.rhsOffset != 0
+                                         ? node.sdRawOpts.rhsOffset
+                                         : node.rhsOffset;
+            raw.raw.u.value.length = node.sdRawOpts.rhsLength != 0
+                                         ? node.sdRawOpts.rhsLength
+                                         : node.rhsLength;
+            raw.raw.u.value.u.raw.byte_length =
+                static_cast<std::uint32_t>(sd_bytes.size());
+            raw.raw.u.value.u.raw.buffer =
+                arena.StoreBytes(std::move(sd_bytes));
+          }
         }
-        raw.raw.comparison_type = 1;
-        raw.raw.u.value.source_type = kEspValueSourceRaw;
-        raw.raw.u.value.u.raw.byte_length =
-            static_cast<std::uint32_t>(sd_bytes.size());
-        raw.raw.u.value.u.raw.buffer = arena.StoreBytes(std::move(sd_bytes));
         any = true;
       }
       if (!any) {

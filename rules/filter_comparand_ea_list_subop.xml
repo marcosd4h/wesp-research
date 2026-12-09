@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises EaList composite non-EQUALS sub-predicate (eaValueOp="ne") on
+  FsSetEa (3006).
+-->
+<esptool>
+  <client name="esptool-cmp-ea-subop" altitude="413200"/>
+  <rules>
+    <rule name="setea-value-ne-subop" event="FsSetEa" eventType="3006"
+          lifetime="transient" action="notify">
+      <filter type="0" field="ExtendedAttributes" comparisonType="7"
+              listOp="contains" eaName="WespSubEa" eaValue="1" eaValueOp="ne"/>
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_ea_subop.txt"/>
+    </rule>
+  </rules>
+</esptool>

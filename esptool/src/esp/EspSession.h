@@ -14,6 +14,8 @@
 #include "esp/EspApi.h"
 #include "esp/EspCall.h"
 #include "esp/EspComparandEncode.h"
+#include "esp/EspEventConfigAbi.h"
+#include "esp/EspFilterAttach.h"
 #include "esp/EspIoConfigAbi.h"
 #include "esp/EspPropertyDecode.h"
 #include "esp/EspRefAbi.h"
@@ -98,12 +100,14 @@ class EspSession {
                                                void* context);
 
   [[nodiscard]] bool CreateQueue(
-      std::uint32_t lifetime = kEventQueueLifetimeClientSession);
+      std::uint32_t lifetime = kEventQueueLifetimeClientSession,
+      const Guid* explicit_id = nullptr);
   [[nodiscard]] bool OpenQueue(const Guid& queue_id);
   [[nodiscard]] bool ConnectQueueToIocp(std::uint32_t max_worker_threads,
                                         UniqueHandle& out_iocp);
-  [[nodiscard]] bool ConnectQueueToCallback(QueueNotifyAbi callback,
-                                            EspSession* context);
+  [[nodiscard]] bool ConnectQueueToCallback(
+      QueueNotifyAbi callback, EspSession* context,
+      std::uint32_t max_worker_threads = 0);
   [[nodiscard]] bool SetQueueStateChangeCallback(
       std::uint8_t memory_threshold_pct, std::uint8_t recovery_threshold_pct);
   [[nodiscard]] bool RemoveQueueStateChangeCallback();
@@ -111,6 +115,7 @@ class EspSession {
   [[nodiscard]] bool AllocateAndArmNotification(Notification& out);
   [[nodiscard]] bool ArmNotification();
   [[nodiscard]] bool ArmNotification(Notification target);
+  [[nodiscard]] bool ArmNotifications(std::uint32_t count);
   [[nodiscard]] bool ConnectAndArm();
   [[nodiscard]] bool CompleteNotification();
   [[nodiscard]] bool CompleteNotification(Notification target);
@@ -148,6 +153,16 @@ class EspSession {
   [[nodiscard]] EspResult AttachFilterToDescriptor(RuleDescriptor& descriptor,
                                                    const model::RuleSpec& spec,
                                                    Filter filter);
+  // Parent-chain ancestry predicate routing (VG-19). Allocates `depth`
+  // nested ESP_PROCESS_CONFIG records in session-stable storage, chains
+  // their +384 parent_process_config pointers, writes the chain head into
+  // the child process config's parent pointer slot, sets the chain-mode
+  // Flags word at +0 of each nested config, and attaches `filter` at the
+  // head nested config's Filter slot (+8).
+  [[nodiscard]] EspResult AttachParentChainProcessFilter(
+      RuleDescriptor& descriptor, FoIoConfigBlob* blob,
+      const ResolvedFilterSlot& slot, Filter filter,
+      const model::FilterNode& leaf);
 
   [[nodiscard]] bool QueryAllProperties();
   [[nodiscard]] bool QueryFromNotification();
@@ -197,6 +212,11 @@ class EspSession {
       const ObjectReference& ref);
 
   void CloseReference(ObjectReference& ref);
+  [[nodiscard]] bool CreateCollectionRaw(const EspCollectionDescriptorRaw& desc,
+                                         Collection& out);
+  [[nodiscard]] bool GetCollectionId(Collection collection, Guid& out_id);
+  [[nodiscard]] bool EnumerateCollectionEntries(
+      Collection collection, std::uint32_t collection_type_hint = 0);
   [[nodiscard]] bool OpenNamedCollection(const Guid& id, Collection& out);
   [[nodiscard]] bool UpdateCollection(Collection collection,
                                       std::uint32_t flags,
@@ -251,6 +271,21 @@ class EspSession {
   [[nodiscard]] bool IocpPump() const noexcept { return iocp_pump_; }
   void SetQuietOutput(bool value) noexcept { quiet_output_ = value; }
   [[nodiscard]] bool QuietOutput() const noexcept { return quiet_output_; }
+  void SetQueueMaxWorkerThreads(std::uint32_t count) noexcept {
+    queue_max_worker_threads_ = count;
+  }
+  [[nodiscard]] std::uint32_t QueueMaxWorkerThreads() const noexcept {
+    return queue_max_worker_threads_;
+  }
+  void SetQueueArmCount(std::uint32_t count) noexcept {
+    queue_arm_count_ = count > 0u ? count : 1u;
+  }
+  [[nodiscard]] std::uint32_t QueueArmCount() const noexcept {
+    return queue_arm_count_;
+  }
+  [[nodiscard]] bool QueueDisconnected() const noexcept {
+    return queue_disconnected_;
+  }
 
   struct SupportedProbeResult {
     std::string kind;
@@ -417,7 +452,7 @@ class EspSession {
   [[nodiscard]] bool CreateStringCollection(
       const std::wstring& value, Collection& collection,
       std::uint32_t string_flags = kCollectionStringFlagSupportPatternMatch);
-  [[nodiscard]] bool CreateIntegerCollection(std::uint64_t value,
+  [[nodiscard]] bool CreateIntegerCollection(std::int64_t value,
                                              Collection& collection);
   [[nodiscard]] bool CreateBinaryCollection(
       const std::vector<std::uint8_t>& bytes, Collection& collection);
@@ -495,12 +530,17 @@ class EspSession {
   std::deque<std::vector<EspContextKeyUpdateRaw>> context_updates_;
   std::deque<std::vector<void*>> subrule_arrays_;
   std::deque<FoIoConfigBlob> fo_io_configs_;
+  std::deque<EspProcessConfigRaw> parent_process_configs_;
+  std::deque<std::vector<EspEcpDescriptorConfigRaw>> ecp_descriptor_configs_;
   std::deque<std::vector<std::int32_t>> dynamic_queries_;
   PropertyQueryStore query_store_{};
   bool unregister_on_disconnect_ = true;
   bool iocp_pump_ = false;
   bool quiet_output_ = false;
   bool queue_connected_ = false;
+  bool queue_disconnected_ = false;
+  std::uint32_t queue_max_worker_threads_ = 0;
+  std::uint32_t queue_arm_count_ = 1;
   bool state_callback_installed_ = false;
   bool last_notify_query_ok_ = true;
   unsigned state_changes_received_ = 0;

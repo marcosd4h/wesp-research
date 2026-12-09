@@ -111,9 +111,23 @@ TEST_CASE("Encode and Decode round-trip structured IpcRequestOptions across all 
     req.options.fresh = true;
     req.options.context_key = "1";
     req.options.context_value = "0x57455350";
+    req.options.context_value_type = "binary";
+    req.options.context_op = "modify";
+    req.options.context_transform = "div";
     req.options.context_lifetime = "boot-session";
     req.options.context_remove = true;
     req.options.expect_zero = true;
+    req.options.queue_guid = "{55667788-1122-3344-5566-778899aabbcc}";
+    req.options.collection_add = {"-42", "hello"};
+    req.options.collection_remove = {"old"};
+    req.options.collection_string_flags = 1u;
+    req.options.collection_string_flags_set = true;
+    req.options.no_pattern_match = true;
+    req.options.case_sensitive = true;
+    req.options.max_workers = 4u;
+    req.options.max_workers_set = true;
+    req.options.queue_buffers = 8u;
+    req.options.queue_buffers_set = true;
 
     const std::vector<std::byte> wire = Encode(req);
     Request out;
@@ -134,9 +148,23 @@ TEST_CASE("Encode and Decode round-trip structured IpcRequestOptions across all 
     CHECK(out.options.fresh);
     CHECK(out.options.context_key == "1");
     CHECK(out.options.context_value == "0x57455350");
+    CHECK(out.options.context_value_type == "binary");
+    CHECK(out.options.context_op == "modify");
+    CHECK(out.options.context_transform == "div");
     CHECK(out.options.context_lifetime == "boot-session");
     CHECK(out.options.context_remove);
     CHECK(out.options.expect_zero);
+    CHECK(out.options.queue_guid == req.options.queue_guid);
+    CHECK(out.options.collection_add == req.options.collection_add);
+    CHECK(out.options.collection_remove == req.options.collection_remove);
+    CHECK(out.options.collection_string_flags == 1u);
+    CHECK(out.options.collection_string_flags_set);
+    CHECK(out.options.no_pattern_match);
+    CHECK(out.options.case_sensitive);
+    CHECK(out.options.max_workers == 4u);
+    CHECK(out.options.max_workers_set);
+    CHECK(out.options.queue_buffers == 8u);
+    CHECK(out.options.queue_buffers_set);
   }
 }
 

@@ -544,6 +544,9 @@ function Invoke-MonitorTrigger {
         [string]$Want = '0',
         [switch]$Iocp,
         [string]$StateCallback = '',
+        [string]$QueueGuid = '',
+        [int]$MaxWorkers = 0,
+        [int]$QueueBuffers = 0,
         [switch]$DirectAdminTrigger,
         [string]$ExpectEvent = '',
         [string]$ExpectName = '',
@@ -610,6 +613,9 @@ function Invoke-MonitorTrigger {
     }
     $iocpFlag = $(if ($Iocp) { ' --iocp' } else { '' })
     $stateCbFlag = $(if ($StateCallback) { ' --state-callback ' + $StateCallback } else { '' })
+    $qGuidFlag = $(if ($QueueGuid) { ' --queue-guid ' + $QueueGuid } else { '' })
+    $maxWFlag = $(if ($MaxWorkers -gt 0) { ' --max-workers ' + $MaxWorkers } else { '' })
+    $qBufFlag = $(if ($QueueBuffers -gt 0) { ' --queue-buffers ' + $QueueBuffers } else { '' })
     $effDuration = $DurationMs
     if ($NegativeTriggerLines.Count -gt 0 -and $effDuration -lt 10000) {
         $effDuration = 10000
@@ -618,7 +624,7 @@ function Invoke-MonitorTrigger {
     @(
         '@echo off'
         "cd /d `"$script:Wd`""
-        "`"$Exe`" --worker monitor --duration $effDuration --max $MaxNotifications --rules `"$unique`" --no-provision --dll `"$Dll`" --log `"$monLog`"$iocpFlag$stateCbFlag > `"$monOut`" 2>&1"
+        "`"$Exe`" --worker monitor --duration $effDuration --max $MaxNotifications --rules `"$unique`" --no-provision --dll `"$Dll`" --log `"$monLog`"$iocpFlag$stateCbFlag$qGuidFlag$maxWFlag$qBufFlag > `"$monOut`" 2>&1"
         "echo EXIT=%ERRORLEVEL% >> `"$monOut`""
     ) -join "`r`n" | Set-Content -LiteralPath $monCmd -Encoding ASCII
 
@@ -1199,10 +1205,37 @@ $code = Invoke-SystemEsp 'coll_type2_enum' "--worker collections --type 2 --enum
 Add-Case 'sys_collections_type2_enum_open' '0' $code 'esp' 'string create, enum-ids, open same session'
 $code = Invoke-SystemEsp 'coll_type3' "--worker collections --type 3 --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_collections_type3' '0' $code 'esp' 'binary create'
+$code = Invoke-SystemEsp 'coll_signed_int64' "--worker collections --type 1 --collection-id `{70200081-0000-4000-8000-000000000081`} --collection-lifetime 1 --collection-add -42 --collection-add -1 --collection-add 7 --collection-remove -42 --enum-ids --no-provision --dll `"$Dll`"" 40 -ExpectText 'EspUpdateCollection\s+0x00000000'
+Add-Case 'sys_collections_signed_int64_ops' '0' $code 'esp' 'signed INT64 --collection-add/-remove + custom --collection-id'
+$code = Invoke-SystemEsp 'coll_literal_str' "--worker collections --type 2 --no-pattern-match --case-sensitive --collection-add `"Foo*Bar`" --collection-add `"Baz`" --collection-remove `"Baz`" --replace-all --no-provision --dll `"$Dll`"" 40 -ExpectText 'EspUpdateCollection\s+0x00000000'
+Add-Case 'sys_collections_literal_string_flags' '0' $code 'esp' '--no-pattern-match --case-sensitive --replace-all'
+$code = Invoke-SystemEsp 'coll_str_flags_raw' "--worker collections --type 2 --collection-string-flags 1 --collection-add `"CaseOnly`" --no-provision --dll `"$Dll`"" 40 -ExpectText 'EspUpdateCollection\s+0x00000000'
+Add-Case 'sys_collections_string_flags_raw' '0' $code 'esp' '--collection-string-flags 1 (CASE_SENSITIVE only)'
 $code = Invoke-SystemEsp 'context' "--worker context --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_context' '0' $code 'esp' ''
 $code = Invoke-SystemEsp 'hop_context' "context --no-provision --dll `"$Dll`"" 50
 Add-Case 'sys_hop_context' '0' $code 'esp' ''
+$code = Invoke-SystemEsp 'context_custom_int' "--worker context --context-key 90 --context-value 42 --context-value-type int --context-op create-or-replace --context-lifetime client-session --context-enum --no-provision --dll `"$Dll`"" 40 -ExpectText 'EspSetClientContextKey\s+0x00000000'
+Add-Case 'sys_context_custom_int' '0' $code 'esp' '--context-key/--context-value/--context-value-type int/--context-op/--context-lifetime'
+$code = Invoke-SystemEsp 'context_custom_str' "--worker context --context-key 91 --context-value wesp-cli-str --context-value-type string --context-op create --context-enum --no-provision --dll `"$Dll`"" 40 -ExpectText 'EspSetClientContextKey\s+0x00000000'
+Add-Case 'sys_context_custom_string' '0' $code 'esp' '--context-value-type string'
+$code = Invoke-SystemEsp 'context_custom_bin' "--worker context --context-key 92 --context-value 01020304 --context-value-type binary --context-op create-or-replace --no-provision --dll `"$Dll`"" 40 -ExpectText 'EspSetClientContextKey\s+0x00000000'
+Add-Case 'sys_context_custom_binary' '0' $code 'esp' '--context-value-type binary'
+$ctxCliGuid = '{70200084-0000-4000-8000-000000000084}'
+$ctxCliRules = New-UniqueRules (Join-Path $RulesDir 'persist_process_create_empty_deny.xml') @{
+    '<client ' = ('<client guid="' + $ctxCliGuid + '" ')
+}
+$script:ActiveRuleLeaf = ''
+try {
+    $cSeed = [int]((Invoke-SystemEsp 'ctx_cli_seed' "--worker persist-rules --no-provision --rules `"$ctxCliRules`" --dll `"$Dll`"" 40) | Select-Object -Last 1)
+    $script:ActiveRuleLeaf = ''
+    $cSet = [int]((Invoke-SystemEsp 'ctx_cli_set' "--worker context --guid $ctxCliGuid --context-key 93 --context-value 100 --context-value-type int --context-op create-or-replace --context-lifetime boot-session --no-provision --dll `"$Dll`"" 30 -ExpectText 'EspSetClientContextKey\s+0x00000000') | Select-Object -Last 1)
+    $cMod = [int]((Invoke-SystemEsp 'ctx_cli_mod_div' "--worker context --guid $ctxCliGuid --context-key 93 --context-value 4 --context-op modify --context-transform div --context-lifetime boot-session --context-enum --no-provision --dll `"$Dll`"" 30 -ExpectText 'EspSetClientContextKey\s+0x00000000') | Select-Object -Last 1)
+    $cRem = [int]((Invoke-SystemEsp 'ctx_cli_remove' "--worker context --guid $ctxCliGuid --context-key 93 --context-remove --context-lifetime boot-session --no-provision --dll `"$Dll`"" 30 -ExpectText 'EspSetClientContextKey\s+0x00000000') | Select-Object -Last 1)
+    Add-Case 'sys_context_custom_modify_and_remove' '0' ($(if ($cSeed -eq 0 -and $cSet -eq 0 -and $cMod -eq 0 -and $cRem -eq 0) { 0 } else { 1 })) 'esp' 'create + --context-op modify --context-transform div + --context-remove'
+} finally {
+    [void](Invoke-SystemEsp 'ctx_cli_cleanup' "--worker unregister --guid $ctxCliGuid --no-provision --dll `"$Dll`"" 30)
+}
 $code = Invoke-SystemEsp 'capabilities_all' "--worker capabilities --no-provision --dll `"$Dll`"" 40 -ExpectText 'EspGetEventCapabilities'
 Add-Case 'sys_capabilities_all' '0' $code 'esp' '46 active events'
 $code = Invoke-SystemEsp 'capabilities_single' "--worker capabilities --event 2000 --no-provision --dll `"$Dll`"" 30 -ExpectText '2000'
@@ -1255,6 +1288,9 @@ Add-Case 'sys_rules_equals' '0' $code 'rules' '--rules=value'
 $repRules = New-UniqueRules (Join-Path $RulesDir 'monitor_process_create.xml')
 $code = Invoke-SystemEsp 'rules_replace_all' "--worker rules --replace-all --no-provision --rules `"$repRules`" --dll `"$Dll`"" 40 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
 Add-Case 'sys_rules_replace_all' '0' $code 'rules' '--replace-all (REMOVE_ALL_EXISTING 0x1)'
+$qOptRules = New-UniqueRules (Join-Path $RulesDir 'monitor_process_create.xml')
+$code = Invoke-SystemEsp 'rules_queue_opts' "--worker rules --queue-guid `{70200082-0000-4000-8000-000000000082`} --max-workers 1 --queue-buffers 4 --no-provision --rules `"$qOptRules`" --dll `"$Dll`"" 40 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
+Add-Case 'sys_rules_queue_opts' '0' $code 'rules' '--queue-guid --max-workers 1 --queue-buffers 4'
 
 $spaceDir = Join-Path $OutDir 'space path test'
 New-Item -ItemType Directory -Force -Path $spaceDir | Out-Null
@@ -1411,6 +1447,10 @@ Invoke-MonitorTrigger -Title 'iocp_process' -RulesPath (Join-Path $RulesDir 'mon
 Invoke-MonitorTrigger -Title 'state_callback_process' -RulesPath (Join-Path $RulesDir 'monitor_process_create.xml') -TriggerLines @(
     $script:TrigCmd
 ) -Want '0' -StateCallback '80:50' -BindProcessImage -BindValue $script:Trig.NtFilter -ExpectEvent '1000' -ExpectProps 'Process:6,Process:20'
+
+Invoke-MonitorTrigger -Title 'queue_opts_process' -RulesPath (Join-Path $RulesDir 'monitor_process_create.xml') -TriggerLines @(
+    $script:TrigCmd
+) -Want '0' -QueueGuid '{70200083-0000-4000-8000-000000000083}' -MaxWorkers 1 -QueueBuffers 4 -BindProcessImage -BindValue $script:Trig.NtFilter -ExpectEvent '1000' -ExpectProps 'Process:6,Process:20'
 
 Invoke-MonitorTrigger -Title 'thread_term' -RulesPath (Join-Path $RulesDir 'monitor_thread_terminate.xml') -TriggerLines @(
     $script:TrigCmd
@@ -1888,7 +1928,7 @@ if ($DenyOnly) {
     $coverage = [ordered]@{
         deny_events = [ordered]@{
             '1000' = @('deny_proc_1000_denied', 'enforce_proc_1000_denied')
-            '2000' = @('deny_fo_create_2000_denied', 'enforce_fo_create_2000_denied', 'action_block_with_queue_denied')
+            '2000' = @('deny_fo_create_2000_denied', 'deny_fo_create_virus_2000_denied', 'enforce_fo_create_2000_denied', 'action_block_with_queue_denied')
             '2001' = @('deny_fo_open_2001_denied')
             '2002' = @('deny_fo_read_2002_denied')
             '2003' = @('deny_fo_write_2003_denied')
@@ -2074,10 +2114,25 @@ $coverage = [ordered]@{
         '--context-enum'        = @('sys_refs_duplicate', 'sys_refs_context_set_and_query')
         '--type'                = @('sys_collections_type1', 'sys_collections_type2_enum_open', 'sys_collections_type3', 'cli_missing_type', 'cli_invalid_type')
         '--lifetime'            = @('sys_collections_type2_enum_open', 'cli_missing_lifetime', 'cli_invalid_lifetime')
-        '--collection-lifetime' = @('sys_collections_by_id', 'sys_collections_all_client')
-        '--enum-ids'            = @('sys_collections_type2_enum_open')
-        '--open'                = @('sys_collections_type2_enum_open')
-        '--'                    = @('cli_dashdash')
+        '--collection-lifetime'     = @('sys_collections_by_id', 'sys_collections_all_client', 'sys_collections_signed_int64_ops')
+        '--collection-add'          = @('sys_collections_signed_int64_ops', 'sys_collections_literal_string_flags', 'sys_collections_string_flags_raw')
+        '--collection-remove'       = @('sys_collections_signed_int64_ops', 'sys_collections_literal_string_flags')
+        '--collection-string-flags' = @('sys_collections_string_flags_raw')
+        '--no-pattern-match'        = @('sys_collections_literal_string_flags')
+        '--case-sensitive'          = @('sys_collections_literal_string_flags')
+        '--context-key'             = @('sys_context_custom_int', 'sys_context_custom_string', 'sys_context_custom_binary', 'sys_context_custom_modify_and_remove')
+        '--context-value'           = @('sys_context_custom_int', 'sys_context_custom_string', 'sys_context_custom_binary', 'sys_context_custom_modify_and_remove')
+        '--context-value-type'      = @('sys_context_custom_int', 'sys_context_custom_string', 'sys_context_custom_binary')
+        '--context-op'              = @('sys_context_custom_int', 'sys_context_custom_string', 'sys_context_custom_binary', 'sys_context_custom_modify_and_remove')
+        '--context-transform'       = @('sys_context_custom_modify_and_remove')
+        '--context-lifetime'        = @('sys_context_custom_int', 'sys_context_custom_modify_and_remove')
+        '--context-remove'          = @('sys_context_custom_modify_and_remove')
+        '--queue-guid'              = @('sys_rules_queue_opts', 'monitor_queue_opts_process')
+        '--max-workers'             = @('sys_rules_queue_opts', 'monitor_queue_opts_process')
+        '--queue-buffers'           = @('sys_rules_queue_opts', 'monitor_queue_opts_process')
+        '--enum-ids'                = @('sys_collections_type2_enum_open', 'sys_collections_signed_int64_ops')
+        '--open'                    = @('sys_collections_type2_enum_open')
+        '--'                        = @('cli_dashdash')
     }
     ctors = [ordered]@{
         '0'  = @('monitor_process_type0')

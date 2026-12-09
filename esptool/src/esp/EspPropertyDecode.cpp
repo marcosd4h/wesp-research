@@ -24,6 +24,7 @@ namespace {
 constexpr std::size_t kMaxStringListEntries = 4096;
 constexpr std::size_t kMaxEaEntries = 1024;
 constexpr std::size_t kMaxTokenEntries = 4096;
+constexpr std::size_t kMaxTokenDisplayEntries = 256;
 constexpr std::size_t kMaxBinaryFormatBytes = 256;
 constexpr std::size_t kMaxEaNameChars = 512;
 constexpr std::size_t kMaxClientStringChars = 1024;
@@ -103,16 +104,93 @@ constexpr std::size_t kMaxClientStringChars = 1024;
   if (sd == nullptr || readable == nullptr) {
     return "<null-sd>";
   }
+  constexpr std::size_t kMaxSdBytes = 64u * 1024u;
   const auto* bytes = reinterpret_cast<const std::byte*>(sd);
-  if (!readable(bytes, 20)) {
+  SECURITY_DESCRIPTOR_RELATIVE hdr{};
+  if (!ReadPod(bytes, 0, &hdr, readable)) {
     return "<unreadable-sd>";
   }
-  auto* mutable_sd = const_cast<SECURITY_DESCRIPTOR*>(sd);
+  if (hdr.Revision != SECURITY_DESCRIPTOR_REVISION ||
+      (hdr.Control & SE_SELF_RELATIVE) == 0) {
+    return "<invalid-sd>";
+  }
+
+  std::size_t max_end = sizeof(SECURITY_DESCRIPTOR_RELATIVE);
+  auto check_sid_offset = [&](DWORD off) noexcept -> int {
+    // Returns 0 = ok, 1 = invalid, 2 = unreadable
+    if (off == 0) {
+      return 0;
+    }
+    const std::size_t offset = static_cast<std::size_t>(off);
+    if (offset < sizeof(SECURITY_DESCRIPTOR_RELATIVE) ||
+        offset > kMaxSdBytes - 8u) {
+      return 1;
+    }
+    if (!readable(bytes, offset + 8u)) {
+      return 2;
+    }
+    const std::uint8_t sub_count = static_cast<std::uint8_t>(bytes[offset + 1]);
+    if (sub_count > 15u) {
+      return 1;
+    }
+    const std::size_t sid_len =
+        8u + static_cast<std::size_t>(sub_count) * sizeof(std::uint32_t);
+    if (sid_len > kMaxSdBytes - offset) {
+      return 1;
+    }
+    if (!readable(bytes, offset + sid_len)) {
+      return 2;
+    }
+    max_end = std::max(max_end, offset + sid_len);
+    return 0;
+  };
+  auto check_acl_offset = [&](DWORD off) noexcept -> int {
+    if (off == 0) {
+      return 0;
+    }
+    const std::size_t offset = static_cast<std::size_t>(off);
+    if (offset < sizeof(SECURITY_DESCRIPTOR_RELATIVE) ||
+        offset > kMaxSdBytes - sizeof(ACL)) {
+      return 1;
+    }
+    if (!readable(bytes, offset + sizeof(ACL))) {
+      return 2;
+    }
+    ACL acl_hdr{};
+    std::memcpy(&acl_hdr, bytes + offset, sizeof(ACL));
+    if (acl_hdr.AclSize < sizeof(ACL) ||
+        acl_hdr.AclSize > kMaxSdBytes - offset) {
+      return 1;
+    }
+    if (!readable(bytes, offset + acl_hdr.AclSize)) {
+      return 2;
+    }
+    max_end = std::max(max_end, offset + acl_hdr.AclSize);
+    return 0;
+  };
+
+  for (const int st :
+       {check_sid_offset(hdr.Owner), check_sid_offset(hdr.Group),
+        check_acl_offset(hdr.Sacl), check_acl_offset(hdr.Dacl)}) {
+    if (st == 1) {
+      return "<invalid-sd>";
+    }
+    if (st == 2) {
+      return "<unreadable-sd>";
+    }
+  }
+  if (!readable(bytes, max_end)) {
+    return "<unreadable-sd>";
+  }
+
+  std::vector<std::byte> local_sd(max_end);
+  std::memcpy(local_sd.data(), bytes, max_end);
+  auto* mutable_sd = reinterpret_cast<SECURITY_DESCRIPTOR*>(local_sd.data());
   if (!IsValidSecurityDescriptor(mutable_sd)) {
     return "<invalid-sd>";
   }
   const DWORD sd_len = GetSecurityDescriptorLength(mutable_sd);
-  if (sd_len == 0 || !readable(bytes, sd_len)) {
+  if (sd_len == 0 || sd_len > max_end) {
     return "<unreadable-sd>";
   }
   LPWSTR sddl = nullptr;
@@ -698,16 +776,13 @@ DecodedEspProperty DecodeEspProperty(const EspPropertyRaw& raw,
       }
       out.ok = true;
       out.u64_value = mbi.base_address;
-      out.formatted_value = std::format(
-          "base=0x{:X} alloc=0x{:X} size=0x{:X} state=0x{:X} protect=0x{:X} "
-          "type=0x{:X}",
-          mbi.base_address, mbi.allocation_base, mbi.region_size, mbi.state,
-          mbi.protect, mbi.type);
+      out.formatted_value = FormatMemoryAddressBasicText(mbi);
       out.json_value = std::format(
-          "{{\"base\":{},\"alloc\":{},\"size\":{},\"state\":{},\"protect\":{},"
+          "{{\"base\":{},\"alloc\":{},\"allocation_protect\":{},"
+          "\"partition_id\":{},\"size\":{},\"state\":{},\"protect\":{},"
           "\"type\":{}}}",
-          mbi.base_address, mbi.allocation_base, mbi.region_size, mbi.state,
-          mbi.protect, mbi.type);
+          mbi.base_address, mbi.allocation_base, mbi.allocation_protect,
+          mbi.partition_id, mbi.region_size, mbi.state, mbi.protect, mbi.type);
       return out;
     }
     case EspVariantType::FileId128: {
@@ -932,20 +1007,25 @@ DecodedEspProperty DecodeEspProperty(const EspPropertyRaw& raw,
       const auto* bytes = reinterpret_cast<const std::byte*>(tp);
       DWORD count = 0;
       std::memcpy(&count, bytes, sizeof(count));
-      const std::size_t bounded =
-          std::min<std::size_t>(count, kMaxTokenEntries);
+      const std::size_t show =
+          std::min<std::size_t>(count, kMaxTokenDisplayEntries);
       const std::size_t needed =
           offsetof(TOKEN_PRIVILEGES, Privileges) +
-          bounded * sizeof(LUID_AND_ATTRIBUTES);
+          show * sizeof(LUID_AND_ATTRIBUTES);
       if (!readable(bytes, needed)) {
         out.status = kPointerNull;
         break;
       }
       out.ok = true;
       out.u64_value = count;
+      const bool truncated = count > show;
       std::string summary = std::format("count={}", count);
-      std::string json = "[";
-      const std::size_t show = std::min<std::size_t>(bounded, 16u);
+      if (truncated) {
+        summary += std::format(" shown={} truncated=true", show);
+      }
+      std::string json = std::format(
+          "{{\"total_count\":{},\"shown\":{},\"truncated\":{},\"entries\":[",
+          count, show, truncated ? "true" : "false");
       for (std::size_t i = 0; i < show; ++i) {
         LUID_AND_ATTRIBUTES la{};
         std::memcpy(&la,
@@ -965,7 +1045,7 @@ DecodedEspProperty DecodeEspProperty(const EspPropertyRaw& raw,
         json += std::format("{{\"luid\":{},\"attr\":{}}}", luid64,
                             la.Attributes);
       }
-      json += "]";
+      json += "]}";
       out.formatted_value = std::move(summary);
       out.json_value = std::move(json);
       return out;
@@ -979,19 +1059,24 @@ DecodedEspProperty DecodeEspProperty(const EspPropertyRaw& raw,
       const auto* bytes = reinterpret_cast<const std::byte*>(tg);
       DWORD count = 0;
       std::memcpy(&count, bytes, sizeof(count));
-      const std::size_t bounded =
-          std::min<std::size_t>(count, kMaxTokenEntries);
+      const std::size_t show =
+          std::min<std::size_t>(count, kMaxTokenDisplayEntries);
       const std::size_t needed =
-          offsetof(TOKEN_GROUPS, Groups) + bounded * sizeof(SID_AND_ATTRIBUTES);
+          offsetof(TOKEN_GROUPS, Groups) + show * sizeof(SID_AND_ATTRIBUTES);
       if (!readable(bytes, needed)) {
         out.status = kPointerNull;
         break;
       }
       out.ok = true;
       out.u64_value = count;
+      const bool truncated = count > show;
       std::string summary = std::format("count={}", count);
-      std::string json = "[";
-      const std::size_t show = std::min<std::size_t>(bounded, 16u);
+      if (truncated) {
+        summary += std::format(" shown={} truncated=true", show);
+      }
+      std::string json = std::format(
+          "{{\"total_count\":{},\"shown\":{},\"truncated\":{},\"entries\":[",
+          count, show, truncated ? "true" : "false");
       for (std::size_t i = 0; i < show; ++i) {
         SID_AND_ATTRIBUTES sa{};
         std::memcpy(&sa,
@@ -1005,7 +1090,7 @@ DecodedEspProperty DecodeEspProperty(const EspPropertyRaw& raw,
         json += std::format("{{\"sid\":\"{}\",\"attr\":{}}}",
                             EscapeJsonString(sid_str), sa.Attributes);
       }
-      json += "]";
+      json += "]}";
       out.formatted_value = std::move(summary);
       out.json_value = std::move(json);
       return out;
@@ -1068,7 +1153,8 @@ DecodedEspProperty DecodeEspProperty(const EspPropertyRaw& raw,
       }
       out.ok = true;
       out.u64_value = val;
-      out.formatted_value = std::format("{} (0x{:X})", val, val);
+      out.formatted_value =
+          std::format("{} (0x{:X}, {})", val, val, StorageBusTypeName(val));
       out.json_value = std::format("{}", val);
       return out;
     }
@@ -1080,7 +1166,8 @@ DecodedEspProperty DecodeEspProperty(const EspPropertyRaw& raw,
       }
       out.ok = true;
       out.u64_value = val;
-      out.formatted_value = std::format("{} (0x{:X})", val, val);
+      out.formatted_value =
+          std::format("{} (0x{:X}, {})", val, val, DeviceTypeName(val));
       out.json_value = std::format("{}", val);
       return out;
     }
@@ -1164,10 +1251,12 @@ std::vector<DecodedCollectionEntry> DecodeCollectionEntries(
     DecodedCollectionEntry entry{};
     entry.collection_type = collection_type;
     if (collection_type == kCollectionTypeInteger) {
+      const auto signed_val = static_cast<std::int64_t>(raw.integer);
       entry.integer_value = raw.integer;
+      entry.signed_integer_value = signed_val;
       entry.formatted_value =
-          std::format("{} (0x{:X})", raw.integer, raw.integer);
-      entry.json_value = std::format("{}", raw.integer);
+          std::format("{} (0x{:X})", signed_val, raw.integer);
+      entry.json_value = std::format("{}", signed_val);
     } else if (collection_type == 2) {  // ESP_COLLECTION_TYPE_STRING
       (void)DecodeCountedUnicodeString(raw.string, entry.string_value, readable);
       entry.formatted_value = entry.string_value;
@@ -1220,6 +1309,348 @@ bool DecodeClientDescriptorRaw(const ClientRegisterDescriptor* raw_desc,
       EscapeJsonString(out.client_id_text), EscapeJsonString(out.client_name),
       EscapeJsonString(out.altitude));
   return true;
+}
+
+std::string_view StorageBusTypeName(std::uint32_t val) noexcept {
+  switch (val) {
+    case 0:
+      return "BusTypeUnknown";
+    case 1:
+      return "BusTypeScsi";
+    case 2:
+      return "BusTypeAtapi";
+    case 3:
+      return "BusTypeAta";
+    case 4:
+      return "BusType1394";
+    case 5:
+      return "BusTypeSsa";
+    case 6:
+      return "BusTypeFibre";
+    case 7:
+      return "BusTypeUsb";
+    case 8:
+      return "BusTypeRAID";
+    case 9:
+      return "BusTypeiScsi";
+    case 10:
+      return "BusTypeSas";
+    case 11:
+      return "BusTypeSata";
+    case 12:
+      return "BusTypeSd";
+    case 13:
+      return "BusTypeMmc";
+    case 14:
+      return "BusTypeVirtual";
+    case 15:
+      return "BusTypeFileBackedVirtual";
+    case 16:
+      return "BusTypeSpaces";
+    case 17:
+      return "BusTypeNvme";
+    case 18:
+      return "BusTypeSCM";
+    case 19:
+      return "BusTypeUfs";
+    case 20:
+      return "BusTypeNvmeof";
+    default:
+      return "BusTypeUnknown";
+  }
+}
+
+std::string_view DeviceTypeName(std::uint32_t val) noexcept {
+  switch (val) {
+    case 0x00000001u:
+      return "FILE_DEVICE_BEEP";
+    case 0x00000002u:
+      return "FILE_DEVICE_CD_ROM";
+    case 0x00000003u:
+      return "FILE_DEVICE_CD_ROM_FILE_SYSTEM";
+    case 0x00000004u:
+      return "FILE_DEVICE_CONTROLLER";
+    case 0x00000005u:
+      return "FILE_DEVICE_DATALINK";
+    case 0x00000006u:
+      return "FILE_DEVICE_DFS";
+    case 0x00000007u:
+      return "FILE_DEVICE_DISK";
+    case 0x00000008u:
+      return "FILE_DEVICE_DISK_FILE_SYSTEM";
+    case 0x00000009u:
+      return "FILE_DEVICE_FILE_SYSTEM";
+    case 0x0000000Au:
+      return "FILE_DEVICE_INPORT_PORT";
+    case 0x0000000Bu:
+      return "FILE_DEVICE_KEYBOARD";
+    case 0x0000000Cu:
+      return "FILE_DEVICE_MAILSLOT";
+    case 0x0000000Du:
+      return "FILE_DEVICE_MIDI_IN";
+    case 0x0000000Eu:
+      return "FILE_DEVICE_MIDI_OUT";
+    case 0x0000000Fu:
+      return "FILE_DEVICE_MOUSE";
+    case 0x00000010u:
+      return "FILE_DEVICE_MULTI_UNC_PROVIDER";
+    case 0x00000011u:
+      return "FILE_DEVICE_NAMED_PIPE";
+    case 0x00000012u:
+      return "FILE_DEVICE_NETWORK";
+    case 0x00000013u:
+      return "FILE_DEVICE_NETWORK_BROWSER";
+    case 0x00000014u:
+      return "FILE_DEVICE_NETWORK_FILE_SYSTEM";
+    case 0x00000015u:
+      return "FILE_DEVICE_NULL";
+    case 0x00000016u:
+      return "FILE_DEVICE_PARALLEL_PORT";
+    case 0x00000017u:
+      return "FILE_DEVICE_PHYSICAL_NETCARD";
+    case 0x00000018u:
+      return "FILE_DEVICE_PRINTER";
+    case 0x00000019u:
+      return "FILE_DEVICE_SCANNER";
+    case 0x0000001Au:
+      return "FILE_DEVICE_SERIAL_MOUSE_PORT";
+    case 0x0000001Bu:
+      return "FILE_DEVICE_SERIAL_PORT";
+    case 0x0000001Cu:
+      return "FILE_DEVICE_SCREEN";
+    case 0x0000001Du:
+      return "FILE_DEVICE_SOUND";
+    case 0x0000001Eu:
+      return "FILE_DEVICE_STREAMS";
+    case 0x0000001Fu:
+      return "FILE_DEVICE_TAPE";
+    case 0x00000020u:
+      return "FILE_DEVICE_TAPE_FILE_SYSTEM";
+    case 0x00000021u:
+      return "FILE_DEVICE_TRANSPORT";
+    case 0x00000022u:
+      return "FILE_DEVICE_UNKNOWN";
+    case 0x00000023u:
+      return "FILE_DEVICE_VIDEO";
+    case 0x00000024u:
+      return "FILE_DEVICE_VIRTUAL_DISK";
+    case 0x00000025u:
+      return "FILE_DEVICE_WAVE_IN";
+    case 0x00000026u:
+      return "FILE_DEVICE_WAVE_OUT";
+    case 0x00000027u:
+      return "FILE_DEVICE_8042_PORT";
+    case 0x00000028u:
+      return "FILE_DEVICE_NETWORK_REDIRECTOR";
+    case 0x00000029u:
+      return "FILE_DEVICE_BATTERY";
+    case 0x0000002Au:
+      return "FILE_DEVICE_BUS_EXTENDER";
+    case 0x0000002Bu:
+      return "FILE_DEVICE_MODEM";
+    case 0x0000002Cu:
+      return "FILE_DEVICE_VDM";
+    case 0x0000002Du:
+      return "FILE_DEVICE_MASS_STORAGE";
+    case 0x0000002Eu:
+      return "FILE_DEVICE_SMB";
+    case 0x0000002Fu:
+      return "FILE_DEVICE_KS";
+    case 0x00000030u:
+      return "FILE_DEVICE_CHANGER";
+    case 0x00000031u:
+      return "FILE_DEVICE_SMARTCARD";
+    case 0x00000032u:
+      return "FILE_DEVICE_ACPI";
+    case 0x00000033u:
+      return "FILE_DEVICE_DVD";
+    case 0x00000034u:
+      return "FILE_DEVICE_FULLSCREEN_VIDEO";
+    case 0x00000035u:
+      return "FILE_DEVICE_DFS_FILE_SYSTEM";
+    case 0x00000036u:
+      return "FILE_DEVICE_DFS_VOLUME";
+    case 0x00000037u:
+      return "FILE_DEVICE_SERENUM";
+    case 0x00000038u:
+      return "FILE_DEVICE_TERMSRV";
+    case 0x00000039u:
+      return "FILE_DEVICE_KSEC";
+    case 0x0000003Au:
+      return "FILE_DEVICE_FIPS";
+    case 0x0000003Bu:
+      return "FILE_DEVICE_INFINIBAND";
+    case 0x0000003Eu:
+      return "FILE_DEVICE_VMBUS";
+    case 0x0000003Fu:
+      return "FILE_DEVICE_CRYPT_PROVIDER";
+    case 0x00000040u:
+      return "FILE_DEVICE_WPD";
+    case 0x00000041u:
+      return "FILE_DEVICE_BLUETOOTH";
+    case 0x00000042u:
+      return "FILE_DEVICE_MT_COMPOSITE";
+    case 0x00000043u:
+      return "FILE_DEVICE_MT_TRANSPORT";
+    case 0x00000044u:
+      return "FILE_DEVICE_BIOMETRIC";
+    case 0x00000045u:
+      return "FILE_DEVICE_PMI";
+    case 0x00000046u:
+      return "FILE_DEVICE_EHSTOR";
+    case 0x00000047u:
+      return "FILE_DEVICE_DEVAPI";
+    case 0x00000048u:
+      return "FILE_DEVICE_GPIO";
+    case 0x00000049u:
+      return "FILE_DEVICE_USBEX";
+    case 0x00000050u:
+      return "FILE_DEVICE_CONSOLE";
+    case 0x00000051u:
+      return "FILE_DEVICE_NFP";
+    case 0x00000052u:
+      return "FILE_DEVICE_SYSENV";
+    case 0x00000053u:
+      return "FILE_DEVICE_VIRTUAL_BLOCK";
+    case 0x00000054u:
+      return "FILE_DEVICE_POINT_OF_SERVICE";
+    case 0x00000055u:
+      return "FILE_DEVICE_STORAGE_REPLICATION";
+    case 0x00000056u:
+      return "FILE_DEVICE_TRUST_ENV";
+    case 0x00000057u:
+      return "FILE_DEVICE_UCM";
+    case 0x00000058u:
+      return "FILE_DEVICE_UCMTCPCI";
+    case 0x00000059u:
+      return "FILE_DEVICE_PERSISTENT_MEMORY";
+    case 0x0000005Au:
+      return "FILE_DEVICE_NVDIMM";
+    case 0x0000005Bu:
+      return "FILE_DEVICE_HOLOGRAPHIC";
+    case 0x0000005Cu:
+      return "FILE_DEVICE_SDFXHCI";
+    case 0x0000005Du:
+      return "FILE_DEVICE_UCMUCSI";
+    case 0x0000005Eu:
+      return "FILE_DEVICE_PRM";
+    case 0x0000005Fu:
+      return "FILE_DEVICE_EVENT_COLLECTOR";
+    case 0x00000060u:
+      return "FILE_DEVICE_USB4";
+    case 0x00000061u:
+      return "FILE_DEVICE_SOUNDWIRE";
+    default:
+      return "FILE_DEVICE_UNKNOWN";
+  }
+}
+
+std::string FormatMemoryAddressBasicText(const EspMemoryAddressBasicRaw& mbi) {
+  return std::format(
+      "base=0x{:X} alloc=0x{:X} alloc_protect=0x{:X} partition={} "
+      "size=0x{:X} state=0x{:X} protect=0x{:X} type=0x{:X}",
+      mbi.base_address, mbi.allocation_base, mbi.allocation_protect,
+      mbi.partition_id, mbi.region_size, mbi.state, mbi.protect, mbi.type);
+}
+
+std::string FormatSecurityDescriptorParam(const void* sd_ptr,
+                                          NotifyReadableFn readable) {
+  return FormatSecurityDescriptorSafe(
+      static_cast<const SECURITY_DESCRIPTOR*>(sd_ptr), readable);
+}
+
+std::string FormatSidParam(const void* sid_ptr, NotifyReadableFn readable) {
+  return FormatSidSafe(sid_ptr, readable);
+}
+
+std::string FormatBoundedBufferParam(const void* data, std::uint32_t size,
+                                     NotifyReadableFn readable) {
+  if (size == 0) {
+    return "size=0 hex=-";
+  }
+  if (data == nullptr || readable == nullptr) {
+    return std::format("size={} hex=<null>", size);
+  }
+  const std::size_t preview_len =
+      std::min<std::size_t>(size, kMaxBinaryFormatBytes);
+  const auto* bytes = static_cast<const std::byte*>(data);
+  if (!readable(bytes, preview_len)) {
+    return std::format("size={} hex=<unreadable>", size);
+  }
+  std::array<std::uint8_t, kMaxBinaryFormatBytes> local{};
+  std::memcpy(local.data(), bytes, preview_len);
+  std::string hex = FormatHexBytes(local.data(), preview_len);
+  if (size > preview_len) {
+    hex += std::format("...({}B)", size);
+  }
+  return std::format("size={} hex={}", size, hex);
+}
+
+std::string FormatRemoteIpAddressParam(const EspRemoteIpAddressRaw& ip) {
+  if (ip.address_family == 2u) {  // AF_INET
+    return std::format("{}.{}.{}.{}", ip.address[0], ip.address[1],
+                       ip.address[2], ip.address[3]);
+  }
+  if (ip.address_family == 23u) {  // AF_INET6
+    std::array<std::uint16_t, 8> groups{};
+    for (std::size_t i = 0; i < 8; ++i) {
+      groups[i] = static_cast<std::uint16_t>(
+          (static_cast<std::uint16_t>(ip.address[i * 2]) << 8u) |
+          static_cast<std::uint16_t>(ip.address[i * 2 + 1]));
+    }
+    // RFC 5952 longest zero-run compression (>= 2 consecutive zero groups).
+    std::size_t best_start = 8;
+    std::size_t best_len = 0;
+    for (std::size_t i = 0; i < 8;) {
+      if (groups[i] != 0) {
+        ++i;
+        continue;
+      }
+      std::size_t j = i;
+      while (j < 8 && groups[j] == 0) {
+        ++j;
+      }
+      const std::size_t len = j - i;
+      if (len >= 2 && len > best_len) {
+        best_start = i;
+        best_len = len;
+      }
+      i = j;
+    }
+    std::string out;
+    for (std::size_t i = 0; i < 8;) {
+      if (best_len >= 2 && i == best_start) {
+        out += "::";
+        i += best_len;
+        continue;
+      }
+      if (!out.empty() && out.back() != ':') {
+        out.push_back(':');
+      }
+      out += std::format("{:x}", groups[i]);
+      ++i;
+    }
+    return out;
+  }
+  return std::format("family={} hex={}", ip.address_family,
+                     FormatHexBytes(ip.address, sizeof(ip.address)));
+}
+
+std::string FormatEaDescriptorParam(const EspEaDescriptorRaw& desc,
+                                    NotifyReadableFn readable) {
+  const std::string ea_name = ReadBoundedCString(desc.ea_name, readable);
+  const std::string val =
+      FormatBoundedBufferParam(desc.ea_value, desc.ea_value_size, readable);
+  return std::format("name=\"{}\" flags=0x{:02X} {}", ea_name, desc.flags, val);
+}
+
+std::string FormatEcpDescriptorParam(const EspEcpDescriptorRaw& desc,
+                                     NotifyReadableFn readable) {
+  const std::string guid_str = FormatGuidValue(desc.ecp);
+  const std::string ctx = FormatBoundedBufferParam(
+      desc.ecp_context, desc.ecp_context_size, readable);
+  return std::format("ecp={} user_mode={} {}", guid_str,
+                     desc.is_from_user_mode != 0 ? "true" : "false", ctx);
 }
 
 }  // namespace esptool::esp

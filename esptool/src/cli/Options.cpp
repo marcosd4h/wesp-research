@@ -88,7 +88,11 @@ constexpr std::array kStringFlags = std::to_array<StringFlag>({
     {"--disable-rule", &Options::disable_rule},
     {"--context-key", &Options::context_key},
     {"--context-value", &Options::context_value},
+    {"--context-value-type", &Options::context_value_type},
+    {"--context-op", &Options::context_op},
+    {"--context-transform", &Options::context_transform},
     {"--context-lifetime", &Options::context_lifetime},
+    {"--queue-guid", &Options::queue_guid},
 });
 
 struct BoolFlag {
@@ -132,6 +136,8 @@ constexpr std::array kBoolFlags = std::to_array<BoolFlag>({
     {"--allow-zero", &Options::allow_zero},
     {"--enum-ids", &Options::enum_ids},
     {"--open", &Options::open_collection},
+    {"--no-pattern-match", &Options::no_pattern_match},
+    {"--case-sensitive", &Options::case_sensitive},
 });
 
 struct CountFlag {
@@ -145,6 +151,9 @@ constexpr std::array kCountFlags = std::to_array<CountFlag>({
     {"--type", &Options::collection_type},
     {"--lifetime", &Options::collection_lifetime},
     {"--collection-lifetime", &Options::collection_lifetime},
+    {"--collection-string-flags", &Options::collection_string_flags},
+    {"--max-workers", &Options::max_workers},
+    {"--queue-buffers", &Options::queue_buffers},
 });
 
 template <typename Flag, std::size_t N>
@@ -255,6 +264,25 @@ bool ParseOptions(int argc, wchar_t** argv, Options& out, std::string& error) {
       continue;
     }
 
+    if (IsFlag(token, "--collection-add")) {
+      std::string entry_val;
+      if (!TakeValue(argc, argv, index, token, "--collection-add", entry_val,
+                     error)) {
+        return false;
+      }
+      out.collection_add.push_back(std::move(entry_val));
+      continue;
+    }
+    if (IsFlag(token, "--collection-remove")) {
+      std::string entry_val;
+      if (!TakeValue(argc, argv, index, token, "--collection-remove", entry_val,
+                     error)) {
+        return false;
+      }
+      out.collection_remove.push_back(std::move(entry_val));
+      continue;
+    }
+
     std::string value;
     if (const StringFlag* entry = FindFlag(kStringFlags, token)) {
       if (!TakeValue(argc, argv, index, token, entry->flag, value, error)) {
@@ -309,6 +337,12 @@ bool ParseOptions(int argc, wchar_t** argv, Options& out, std::string& error) {
       } else if (std::string_view(entry->flag) == "--collection-lifetime") {
         out.collection_lifetime_set = true;
         out.lifetime_set = true;
+      } else if (std::string_view(entry->flag) == "--collection-string-flags") {
+        out.collection_string_flags_set = true;
+      } else if (std::string_view(entry->flag) == "--max-workers") {
+        out.max_workers_set = true;
+      } else if (std::string_view(entry->flag) == "--queue-buffers") {
+        out.queue_buffers_set = true;
       }
       continue;
     }
@@ -348,13 +382,118 @@ bool ParseOptions(int argc, wchar_t** argv, Options& out, std::string& error) {
       return false;
     }
   }
-  if (!out.context_value.empty()) {
-    std::uint64_t parsed_val = 0;
-    if (!text::ParseUnsigned(text::Trim(out.context_value), parsed_val)) {
-      error =
-          std::format("invalid value for --context-value: {}", out.context_value);
+  if (!out.context_value_type.empty()) {
+    const std::string_view vt = text::Trim(out.context_value_type);
+    const bool valid =
+        vt == "1" || vt == "2" || vt == "3" ||
+        text::EqualsIgnoreCase(vt, "int") ||
+        text::EqualsIgnoreCase(vt, "integer") ||
+        text::EqualsIgnoreCase(vt, "uint64") ||
+        text::EqualsIgnoreCase(vt, "string") ||
+        text::EqualsIgnoreCase(vt, "str") ||
+        text::EqualsIgnoreCase(vt, "unicode") ||
+        text::EqualsIgnoreCase(vt, "binary") ||
+        text::EqualsIgnoreCase(vt, "bin") ||
+        text::EqualsIgnoreCase(vt, "hex");
+    if (!valid) {
+      error = std::format("invalid value for --context-value-type: {}",
+                          out.context_value_type);
       return false;
     }
+  }
+  if (!out.context_op.empty()) {
+    const std::string_view op = text::Trim(out.context_op);
+    const bool valid =
+        op == "1" || op == "2" || op == "3" || op == "4" || op == "5" ||
+        text::EqualsIgnoreCase(op, "create") ||
+        text::EqualsIgnoreCase(op, "create-or-replace") ||
+        text::EqualsIgnoreCase(op, "create-if-not-found") ||
+        text::EqualsIgnoreCase(op, "remove") ||
+        text::EqualsIgnoreCase(op, "delete") ||
+        text::EqualsIgnoreCase(op, "modify");
+    if (!valid) {
+      error = std::format("invalid value for --context-op: {}", out.context_op);
+      return false;
+    }
+  }
+  if (!out.context_transform.empty()) {
+    const std::string_view tf = text::Trim(out.context_transform);
+    const bool valid =
+        (tf.size() == 1 && tf[0] >= '1' && tf[0] <= '9') ||
+        text::EqualsIgnoreCase(tf, "add") ||
+        text::EqualsIgnoreCase(tf, "sub") ||
+        text::EqualsIgnoreCase(tf, "subtract") ||
+        text::EqualsIgnoreCase(tf, "mul") ||
+        text::EqualsIgnoreCase(tf, "multiply") ||
+        text::EqualsIgnoreCase(tf, "div") ||
+        text::EqualsIgnoreCase(tf, "divide") ||
+        text::EqualsIgnoreCase(tf, "mod") ||
+        text::EqualsIgnoreCase(tf, "modulo") ||
+        text::EqualsIgnoreCase(tf, "bitand") ||
+        text::EqualsIgnoreCase(tf, "and") ||
+        text::EqualsIgnoreCase(tf, "bitor") ||
+        text::EqualsIgnoreCase(tf, "or") ||
+        text::EqualsIgnoreCase(tf, "bitxor") ||
+        text::EqualsIgnoreCase(tf, "xor") ||
+        text::EqualsIgnoreCase(tf, "bitnot") ||
+        text::EqualsIgnoreCase(tf, "not");
+    if (!valid) {
+      error = std::format("invalid value for --context-transform: {}",
+                          out.context_transform);
+      return false;
+    }
+  }
+  if (!out.context_value.empty()) {
+    const std::string_view vt = text::Trim(out.context_value_type);
+    const bool is_string_type =
+        vt == "2" || text::EqualsIgnoreCase(vt, "string") ||
+        text::EqualsIgnoreCase(vt, "str") ||
+        text::EqualsIgnoreCase(vt, "unicode");
+    const bool is_binary_type =
+        vt == "3" || text::EqualsIgnoreCase(vt, "binary") ||
+        text::EqualsIgnoreCase(vt, "bin") || text::EqualsIgnoreCase(vt, "hex");
+    if (is_binary_type) {
+      std::string hex;
+      for (const char ch : out.context_value) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '-') {
+          continue;
+        }
+        hex.push_back(ch);
+      }
+      bool ok_hex = (hex.size() % 2u) == 0u;
+      for (std::size_t i = 0; ok_hex && i < hex.size(); i += 2u) {
+        std::string tok = "0x";
+        tok.push_back(hex[i]);
+        tok.push_back(hex[i + 1]);
+        std::uint64_t b = 0;
+        if (!text::ParseUnsigned(tok, b) || b > 255u) {
+          ok_hex = false;
+        }
+      }
+      if (!ok_hex) {
+        error = std::format("invalid value for --context-value: {}",
+                            out.context_value);
+        return false;
+      }
+    } else if (!is_string_type) {
+      std::uint64_t parsed_val = 0;
+      if (!text::ParseUnsigned(text::Trim(out.context_value), parsed_val)) {
+        error = std::format("invalid value for --context-value: {}",
+                            out.context_value);
+        return false;
+      }
+    }
+  }
+  if (out.collection_string_flags_set && out.collection_string_flags > 3u) {
+    error = std::format("invalid value for --collection-string-flags: {}",
+                        out.collection_string_flags);
+    return false;
+  }
+  if (out.queue_buffers_set &&
+      (out.queue_buffers == 0u || out.queue_buffers > 1024u)) {
+    error = std::format("invalid value for --queue-buffers: {}",
+                        out.queue_buffers);
+    return false;
   }
   if (!out.context_lifetime.empty()) {
     const std::string_view life = text::Trim(out.context_lifetime);
@@ -430,10 +569,12 @@ std::string Usage() {
       "  service install|uninstall|run|foreground\n"
       "                             manage or run the ProtectedService IPC host\n"
       "  ipc <subcmd> [path]        execute ping|status|exports|connect|rules|\n"
-      "                             persist-rules|enum-rules|remove-rules|monitor|\n"
-      "                             clients|queues|open-queue|unregister|refs|query|\n"
-      "                             collections|context|capabilities|trust|exercise|\n"
-      "                             call-one|match-pattern over the named pipe\n"
+      "                             persist-rules|enum-rules|remove-rules|\n"
+      "                             enable-rule|disable-rule|delete-rule|\n"
+      "                             monitor|clients|queues|open-queue|\n"
+      "                             unregister|refs|query|collections|context|\n"
+      "                             capabilities|trust|exercise|call-one|\n"
+      "                             match-pattern over the named pipe\n"
       "\n"
       "options:\n"
       "  --dll <path>               espclient.dll path (default: search order)\n"
@@ -466,6 +607,9 @@ std::string Usage() {
       "  --enable-rule <guid>       enable rule ID via UpdateType=4 (ENABLE)\n"
       "  --disable-rule <guid>      disable rule ID via UpdateType=5 (DISABLE)\n"
       "  --state-callback <m[:r]>   queue state-change memory/recovery %% thresholds\n"
+      "  --queue-guid <guid>        explicit event queue GUID for creation/open\n"
+      "  --max-workers <n>          MaxWorkerThreadCount for queue callback/IOCP\n"
+      "  --queue-buffers <n>        concurrent armed notification buffers (1..1024)\n"
       "  --clear-queue              clear queued events via EspClearEventQueue\n"
       "  --client-name <name>       override client name (1..256 chars)\n"
       "  --altitude <altitude>      override client decimal altitude\n"
@@ -489,14 +633,22 @@ std::string Usage() {
       "  --from-notify              execute query/refs from live notification\n"
       "  --duplicate                duplicate created object reference\n"
       "  --context-set/--context-enum exercise/enumerate context keys\n"
-      "  --context-remove           delete --context-key on refs target\n"
-      "  --context-key <id>         context key ID (0..0x7FFFFFFF) for refs\n"
-      "  --context-value <u64>      UINT64 context key value for --context-set\n"
+      "  --context-remove           delete --context-key on refs/context target\n"
+      "  --context-key <id>         context key ID (0..0x7FFFFFFF)\n"
+      "  --context-value <val>      context key value (int, string, or hex binary)\n"
+      "  --context-value-type <t>   context value type: int|string|binary\n"
+      "  --context-op <op>          create|create-or-replace|create-if-not-found|remove|modify\n"
+      "  --context-transform <tf>   add|sub|mul|div|mod|bitand|bitor|bitxor|bitnot\n"
       "  --context-lifetime <1|2>   context key lifetime (client-session|boot-session)\n"
       "  --expect-zero              require 0 notifications in monitor\n"
       "  --allow-zero               succeed on 0 or more notifications in monitor\n"
       "  --type <1|2|3>             collection value type (1=int, 2=string, 3=binary)\n"
       "  --collection-lifetime <1..3> collection lifetime (1=client, 2=boot, 3=persisted)\n"
+      "  --collection-string-flags <0..3> string collection flags (1=case, 2=pattern)\n"
+      "  --no-pattern-match         clear SUPPORT_PATTERN_MATCH (0x2) on string collection\n"
+      "  --case-sensitive           set CASE_SENSITIVE (0x1) on string collection\n"
+      "  --collection-add <val>     add entry to collection (repeatable; signed INT64/str/hex)\n"
+      "  --collection-remove <val>  remove entry from collection (repeatable)\n"
       "  --lifetime <1..4>          rule/queue/collection lifetime selector\n"
       "  --enum-ids                 enumerate collection IDs\n"
       "  --open                     open collection in session\n"

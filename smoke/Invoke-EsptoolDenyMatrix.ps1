@@ -132,6 +132,17 @@ function Invoke-DenyCoverageSuite {
         -ExpectedDeniedHresult '0x80070005'
     Add-Case 'deny_file_create_file_absent' '0' ([int](Test-Path -LiteralPath $fcDenied)) 'deny' 'blocked target file not created'
 
+    $virusDenied = Join-Path $denyDir 'deny_virus_2000.txt'
+    $virusCtrl = Join-Path $denyDir 'ctrl_virus_2000.txt'
+    Remove-Item -LiteralPath $virusDenied, $virusCtrl -Force -ErrorAction SilentlyContinue
+    Invoke-HeldDeny -Title 'deny_fo_create_virus_2000' `
+        -RulesPath (Join-Path $RulesDir 'deny_file_create_virus.xml') `
+        -Replace @{ '$nt:C:\tools\esptool-deny\virus_target.txt' = ('$nt:' + $virusDenied) } `
+        -DeniedCmdLines @("powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-CreateNew.ps1`" -Path `"$virusDenied`"") `
+        -ControlCmdLines @("powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-CreateNew.ps1`" -Path `"$virusCtrl`"") `
+        -ExpectedDeniedHresult '0x800700E1'
+    Add-Case 'deny_file_create_virus_file_absent' '0' ([int](Test-Path -LiteralPath $virusDenied)) 'deny' 'virus-blocked target file not created (ERROR_VIRUS_INFECTED)'
+
     $fcDenied2 = Join-Path $denyDir 'enforce_fo_2000.txt'
     $fcCtrl2 = Join-Path $denyDir 'ctrl_fo2_2000.txt'
     Remove-Item -LiteralPath $fcDenied2, $fcCtrl2 -Force -ErrorAction SilentlyContinue

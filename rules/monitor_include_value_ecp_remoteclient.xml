@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises <include-value> for EcpList (ecpGuid + includeEcpContext) and
+  standalone RemoteClient notification inclusion on FoCreate (2000).
+-->
+<esptool>
+  <client name="esptool-inc-ecp-rc" altitude="413090"/>
+  <rules>
+    <rule name="focreate-include-ecp-and-remoteclient" event="FoCreate"
+          eventType="2000" lifetime="transient" action="notify">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_inc_ecp_rc.txt"/>
+      <include-value field="EcpList"
+                     ecpGuid="{b5a34d36-a780-4673-a10d-d1f7c4f21276}"
+                     includeEcpContext="true"/>
+      <include-value field="RemoteClient" include="true"/>
+    </rule>
+  </rules>
+</esptool>

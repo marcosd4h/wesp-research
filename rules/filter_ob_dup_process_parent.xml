@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises ObDuplicateHandle (8001) Process union tag (+0 = 2) with
+  scope="parent" on the target process handle.
+-->
+<esptool>
+  <client name="esptool-ob-dup-parent" altitude="413060"/>
+  <rules>
+    <rule name="ob-dup-process-parent" event="ObDuplicateHandle"
+          eventType="8001" lifetime="transient" action="notify">
+      <filter type="10" scope="parent" property="20"
+              op="match" value="*cmd.exe"/>
+    </rule>
+  </rules>
+</esptool>

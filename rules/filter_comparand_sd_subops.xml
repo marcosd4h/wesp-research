@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises SecurityDescriptor composite non-EQUALS sub-predicate
+  (sdOwnerOp="ne") on FoOpen (2001).
+-->
+<esptool>
+  <client name="esptool-cmp-sd-subop" altitude="413240"/>
+  <rules>
+    <rule name="foopen-sd-owner-ne-subop" event="FoOpen" eventType="2001"
+          lifetime="transient" action="notify">
+      <filter type="5" comparisonType="18" property="12"
+              sdOwner="S-1-5-18" sdOwnerOp="ne"/>
+      <filter type="6" property="1" op="contains" value="esptool_sdsub"/>
+    </rule>
+  </rules>
+</esptool>

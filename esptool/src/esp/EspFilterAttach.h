@@ -157,12 +157,196 @@ struct ResolvedFilterSlot {
   std::size_t parent_include_offset = kNoSlotOffset;
   EspComparisonType expected_value_cmp = EspComparisonType::None;
   bool completion_only = false;
+  // Parent-chain process predicate (VG-19 / G-01): attaches to a nested
+  // ESP_PROCESS_CONFIG (or its nested Token/ImageFile sub-object at
+  // `parent_subobject_rel_offset`) reached through the child process config's
+  // +384 parent_process_config pointer. Supports BOTH EventBlob and
+  // RuleDescriptor (CurrentProcessConfig +680 / CurrentThread.OwningProcess +288)
+  // targets and preserves union_tag_offset/union_tag_value (e.g. 8000/8001).
+  bool parent_chain_scope = false;
+  bool parent_chain_ancestors = false;
+  std::size_t process_config_base = kNoSlotOffset;
+  std::size_t parent_subobject_rel_offset = 0;
+};
+
+struct ParentChainScopeSpec {
+  std::string_view base_process_scope;  // "" = event-first then Descriptor +680
+  bool force_descriptor_actor = false;
+  bool force_descriptor_actor_thread = false;
+  bool ancestors = false;
 };
 
 [[nodiscard]] constexpr bool IsActorScope(std::string_view scope) noexcept {
   return EqualsIdentifierNormalized(scope, "actor") ||
          EqualsIdentifierNormalized(scope, "current") ||
          EqualsIdentifierNormalized(scope, "acting");
+}
+
+// Parses parent-chain ancestry scopes (VG-19 / G-01), both unqualified
+// ("parent", "parent-chain", "ancestors") and qualified ("actor-parent",
+// "actor-ancestors", "actor-thread-parent", "requestor-parent",
+// "source-parent", "target-process-parent", "lock-owner-parent",
+// "creator-parent", "target-parent", "target-thread-parent", etc.).
+[[nodiscard]] constexpr std::optional<ParentChainScopeSpec>
+ParseParentChainScope(std::string_view scope) noexcept {
+  if (EqualsIdentifierNormalized(scope, "parent") ||
+      EqualsIdentifierNormalized(scope, "parentchain")) {
+    return ParentChainScopeSpec{{}, false, false, false};
+  }
+  if (EqualsIdentifierNormalized(scope, "ancestors")) {
+    return ParentChainScopeSpec{{}, false, false, true};
+  }
+  if (EqualsIdentifierNormalized(scope, "actorparent") ||
+      EqualsIdentifierNormalized(scope, "currentparent")) {
+    return ParentChainScopeSpec{"actor", true, false, false};
+  }
+  if (EqualsIdentifierNormalized(scope, "actorancestors") ||
+      EqualsIdentifierNormalized(scope, "currentancestors")) {
+    return ParentChainScopeSpec{"actor", true, false, true};
+  }
+  if (EqualsIdentifierNormalized(scope, "actorthreadparent") ||
+      EqualsIdentifierNormalized(scope, "currentthreadparent")) {
+    return ParentChainScopeSpec{"actor-thread-process", false, true, false};
+  }
+  if (EqualsIdentifierNormalized(scope, "actorthreadancestors") ||
+      EqualsIdentifierNormalized(scope, "currentthreadancestors")) {
+    return ParentChainScopeSpec{"actor-thread-process", false, true, true};
+  }
+  if (EqualsIdentifierNormalized(scope, "requestorparent")) {
+    return ParentChainScopeSpec{"requestor", false, false, false};
+  }
+  if (EqualsIdentifierNormalized(scope, "requestorancestors")) {
+    return ParentChainScopeSpec{"requestor", false, false, true};
+  }
+  if (EqualsIdentifierNormalized(scope, "requestorthreadparent")) {
+    return ParentChainScopeSpec{"requestor-thread-process", false, false,
+                                false};
+  }
+  if (EqualsIdentifierNormalized(scope, "requestorthreadancestors")) {
+    return ParentChainScopeSpec{"requestor-thread-process", false, false, true};
+  }
+  if (EqualsIdentifierNormalized(scope, "sourceparent")) {
+    return ParentChainScopeSpec{"source", false, false, false};
+  }
+  if (EqualsIdentifierNormalized(scope, "sourceancestors")) {
+    return ParentChainScopeSpec{"source", false, false, true};
+  }
+  if (EqualsIdentifierNormalized(scope, "targetprocessparent")) {
+    return ParentChainScopeSpec{"target-process", false, false, false};
+  }
+  if (EqualsIdentifierNormalized(scope, "targetprocessancestors")) {
+    return ParentChainScopeSpec{"target-process", false, false, true};
+  }
+  if (EqualsIdentifierNormalized(scope, "lockownerparent")) {
+    return ParentChainScopeSpec{"lock-owner", false, false, false};
+  }
+  if (EqualsIdentifierNormalized(scope, "lockownerancestors")) {
+    return ParentChainScopeSpec{"lock-owner", false, false, true};
+  }
+  if (EqualsIdentifierNormalized(scope, "creatorparent")) {
+    return ParentChainScopeSpec{"creator", false, false, false};
+  }
+  if (EqualsIdentifierNormalized(scope, "creatorancestors")) {
+    return ParentChainScopeSpec{"creator", false, false, true};
+  }
+  if (EqualsIdentifierNormalized(scope, "targetparent")) {
+    return ParentChainScopeSpec{"target", false, false, false};
+  }
+  if (EqualsIdentifierNormalized(scope, "targetancestors")) {
+    return ParentChainScopeSpec{"target", false, false, true};
+  }
+  if (EqualsIdentifierNormalized(scope, "targetthreadparent")) {
+    return ParentChainScopeSpec{"target-thread-process", false, false, false};
+  }
+  if (EqualsIdentifierNormalized(scope, "targetthreadancestors")) {
+    return ParentChainScopeSpec{"target-thread-process", false, false, true};
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] constexpr bool IsParentChainScope(
+    std::string_view scope) noexcept {
+  return ParseParentChainScope(scope).has_value();
+}
+
+// Relative offset of a nested domain object inside EspProcessConfigRaw (392B).
+// Returns kNoSlotOffset for object kinds that cannot live inside ProcessConfig.
+[[nodiscard]] constexpr std::size_t ProcessNestedSubObjectRelOffset(
+    std::int32_t ctor) noexcept {
+  switch (ctor) {
+    case kFilterCtorProcess:
+      return 0;
+    case kFilterCtorToken:
+      return 64;
+    case kFilterCtorFileStream:
+      return 128;
+    case kFilterCtorFile:
+      return 192;
+    case kFilterCtorVolume:
+      return 256;
+    case kFilterCtorDisk:
+      return 320;
+    default:
+      return kNoSlotOffset;
+  }
+}
+
+[[nodiscard]] constexpr std::optional<ResolvedFilterSlot>
+ResolveParentChainSlotForCtor(const EventSchemaEntry& schema, std::int32_t ctor,
+                              const ParentChainScopeSpec& pspec,
+                              bool allow_completion_only) noexcept {
+  const std::size_t sub_rel = ProcessNestedSubObjectRelOffset(ctor);
+  if (sub_rel == kNoSlotOffset) {
+    return std::nullopt;
+  }
+
+  auto make_resolved = [&](const ObjectSlotSpec& base_proc) noexcept {
+    return ResolvedFilterSlot{
+        base_proc.target,
+        ctor,
+        base_proc.mode_flags_offset,
+        base_proc.filter_offset,
+        base_proc.union_tag_offset,
+        base_proc.union_tag_value,
+        kNoSlotOffset,
+        EspComparisonType::None,
+        base_proc.completion_only,
+        /*parent_chain_scope=*/true,
+        /*parent_chain_ancestors=*/pspec.ancestors,
+        /*process_config_base=*/base_proc.mode_flags_offset,
+        /*parent_subobject_rel_offset=*/sub_rel,
+    };
+  };
+
+  if (pspec.force_descriptor_actor) {
+    return make_resolved(kRuleDescriptorFallbackSlots[4]);
+  }
+  if (pspec.force_descriptor_actor_thread) {
+    return make_resolved(kRuleDescriptorFallbackSlots[10]);
+  }
+
+  for (const ObjectSlotSpec& slot : schema.object_slots) {
+    if (slot.ctor != kFilterCtorProcess ||
+        slot.mode_flags_offset == kNoSlotOffset) {
+      continue;
+    }
+    if (slot.completion_only && !allow_completion_only) {
+      continue;
+    }
+    if (!pspec.base_process_scope.empty() &&
+        !EqualsIdentifierNormalized(pspec.base_process_scope, slot.scope)) {
+      continue;
+    }
+    return make_resolved(slot);
+  }
+
+  // Unqualified parent/ancestors on events with no event-blob process slot
+  // (e.g. Registry 7000..7014, KTM 3010..3011, VolumeDismount 4001,
+  // BootLoadDriver 9000) routes to RuleDescriptor::CurrentProcessConfig (+680).
+  if (pspec.base_process_scope.empty()) {
+    return make_resolved(kRuleDescriptorFallbackSlots[4]);
+  }
+  return std::nullopt;
 }
 
 [[nodiscard]] constexpr bool IsActorThreadScope(
@@ -211,6 +395,16 @@ struct ResolvedFilterSlot {
     return std::nullopt;
   }
 
+  // Parent-chain ancestry routing (VG-19 / G-01) for Process leaves: attaches
+  // to the nested parent_process_config chain hanging off either the matched
+  // EventBlob ESP_PROCESS_CONFIG or RuleDescriptor CurrentProcessConfig (+680)
+  // / CurrentThread.OwningProcessConfig (+288).
+  const auto parent_spec = ParseParentChainScope(scope);
+  if (ctor == kFilterCtorProcess && parent_spec.has_value()) {
+    return ResolveParentChainSlotForCtor(*schema, ctor, *parent_spec,
+                                         allow_completion_only);
+  }
+
   // Explicit actor-thread token routing.
   if (ctor == kFilterCtorToken && IsActorThreadScope(scope)) {
     const ObjectSlotSpec& slot = kRuleDescriptorFallbackSlots[3];
@@ -218,8 +412,25 @@ struct ResolvedFilterSlot {
                               slot.filter_offset};
   }
 
+  // Explicit RuleDescriptor nested actor slots (actor-image, actor-thread-process,
+  // actor-thread-image).
+  if (!scope.empty() && !IsActorScope(scope) &&
+      !EqualsIdentifierNormalized(scope, "target")) {
+    for (std::size_t i = 6; i < kRuleDescriptorFallbackSlots.size(); ++i) {
+      const ObjectSlotSpec& slot = kRuleDescriptorFallbackSlots[i];
+      if (slot.ctor == ctor && EqualsIdentifierNormalized(scope, slot.scope)) {
+        return ResolvedFilterSlot{slot.target, slot.ctor,
+                                  slot.mode_flags_offset, slot.filter_offset};
+      }
+    }
+  }
+
   // Event-specific slots first unless caller explicitly requested scope="actor".
   if (!IsActorScope(scope)) {
+    const bool wants_requestor_thread_token =
+        ctor == kFilterCtorToken &&
+        (EqualsIdentifierNormalized(scope, "requestorthreadtoken") ||
+         EqualsIdentifierNormalized(scope, "requestorthread"));
     for (const ObjectSlotSpec& slot : schema->object_slots) {
       if (slot.ctor != ctor) {
         continue;
@@ -228,9 +439,20 @@ struct ResolvedFilterSlot {
           !EqualsIdentifierNormalized(scope, "result")) {
         continue;
       }
-      if (!scope.empty() && !EqualsIdentifierNormalized(scope, "target") &&
-          !EqualsIdentifierNormalized(scope, slot.scope)) {
-        continue;
+      if (wants_requestor_thread_token) {
+        if (slot.kind != "thread-token" ||
+            !EqualsIdentifierNormalized(slot.scope, "requestor")) {
+          continue;
+        }
+      } else {
+        if (slot.kind == "thread-token" &&
+            !EqualsIdentifierNormalized(scope, "targetthread")) {
+          continue;
+        }
+        if (!scope.empty() && !EqualsIdentifierNormalized(scope, "target") &&
+            !EqualsIdentifierNormalized(scope, slot.scope)) {
+          continue;
+        }
       }
       return ResolvedFilterSlot{
           slot.target,          slot.ctor,         slot.mode_flags_offset,
@@ -239,20 +461,38 @@ struct ResolvedFilterSlot {
           slot.completion_only,
       };
     }
-    // If an explicit event-specific scope ("parent", "source", "creator", etc.)
-    // was requested and did not match, fail closed rather than silently binding
-    // to an actor fallback slot.
+    // Nested objects inside a parent-chain process node (e.g. parent's Token
+    // or ImageFile FileStream/File/Volume/Disk) when no event slot matched
+    // (preserves FsSetFileInformation 3002 ParentOfTarget scope="parent").
+    if (parent_spec.has_value()) {
+      return ResolveParentChainSlotForCtor(*schema, ctor, *parent_spec,
+                                           allow_completion_only);
+    }
+    // If an explicit event-specific scope ("source", "creator", etc.) was
+    // requested and did not match, fail closed rather than silently binding to
+    // an actor fallback slot.
     if (!scope.empty() && !EqualsIdentifierNormalized(scope, "target")) {
       return std::nullopt;
     }
   }
 
-  // Fallback to top-level RuleDescriptor slots (Event, Client, CurrentThread,
-  // CurrentProcess, CurrentProcess.Token).
-  for (const ObjectSlotSpec& slot : kRuleDescriptorFallbackSlots) {
+  // Fallback to top-level RuleDescriptor actor slots (Event, Client,
+  // CurrentThread, CurrentProcess, CurrentProcess.Token, and CurrentProcess.ImageFile
+  // when scope="actor" is explicitly requested).
+  for (std::size_t i = 0; i < 6; ++i) {
+    const ObjectSlotSpec& slot = kRuleDescriptorFallbackSlots[i];
     if (slot.ctor == ctor && slot.kind != "thread-token") {
       return ResolvedFilterSlot{slot.target, slot.ctor, slot.mode_flags_offset,
                                 slot.filter_offset};
+    }
+  }
+  if (IsActorScope(scope)) {
+    for (std::size_t i = 6; i < 10; ++i) {
+      const ObjectSlotSpec& slot = kRuleDescriptorFallbackSlots[i];
+      if (slot.ctor == ctor) {
+        return ResolvedFilterSlot{slot.target, slot.ctor,
+                                  slot.mode_flags_offset, slot.filter_offset};
+      }
     }
   }
   return std::nullopt;
@@ -322,6 +562,27 @@ struct ResolvedFilterSlot {
   return {};
 }
 
+[[nodiscard]] constexpr std::int32_t CtorForNormalizedKind(
+    std::string_view kind) noexcept {
+  if (kind == "event") return kFilterCtorEvent;
+  if (kind == "client") return kFilterCtorClient;
+  if (kind == "thread") return kFilterCtorThread;
+  if (kind == "process") return kFilterCtorProcess;
+  if (kind == "token" || kind == "thread-token") return kFilterCtorToken;
+  if (kind == "file") return kFilterCtorFile;
+  if (kind == "filestream") return kFilterCtorFileStream;
+  if (kind == "fileobject") return kFilterCtorFileObject;
+  if (kind == "volume") return kFilterCtorVolume;
+  if (kind == "disk") return kFilterCtorDisk;
+  if (kind == "registry") return kFilterCtorRegistryKey;
+  if (kind == "desktop") return kFilterCtorDesktop;
+  if (kind == "ktm") return kFilterCtorKtm;
+  if (kind == "pipe") return kFilterCtorPipe;
+  if (kind == "mailslot") return kFilterCtorMailslot;
+  if (kind == "registry-key-object") return kFilterCtorRegistryKeyObject;
+  return -1;
+}
+
 // Resolves <query kind="..." .../>, <bind-property target="..."/>, and
 // <context-write target="..."/> to the exact ObjectSlotSpec on EventSchema or
 // RuleDescriptor. Fails closed (nullptr) when unroutable.
@@ -337,8 +598,22 @@ struct ResolvedFilterSlot {
     return nullptr;
   }
 
-  if (kind == "thread-token" && IsActorScope(scope)) {
+  if (kind == "thread-token" &&
+      (IsActorScope(scope) || IsActorThreadScope(scope))) {
     return &kRuleDescriptorFallbackSlots[3];
+  }
+  if (kind == "token" && IsActorThreadScope(scope)) {
+    return &kRuleDescriptorFallbackSlots[3];
+  }
+
+  if (!scope.empty() && !IsActorScope(scope) &&
+      !EqualsIdentifierNormalized(scope, "target")) {
+    for (std::size_t i = 6; i < kRuleDescriptorFallbackSlots.size(); ++i) {
+      const ObjectSlotSpec& slot = kRuleDescriptorFallbackSlots[i];
+      if (slot.kind == kind && EqualsIdentifierNormalized(scope, slot.scope)) {
+        return &slot;
+      }
+    }
   }
 
   if (!IsActorScope(scope)) {
@@ -361,12 +636,67 @@ struct ResolvedFilterSlot {
     }
   }
 
-  for (const ObjectSlotSpec& slot : kRuleDescriptorFallbackSlots) {
+  for (std::size_t i = 0; i < 6; ++i) {
+    const ObjectSlotSpec& slot = kRuleDescriptorFallbackSlots[i];
     if (slot.kind == kind) {
       return &slot;
     }
   }
+  if (IsActorScope(scope)) {
+    for (std::size_t i = 6; i < 10; ++i) {
+      const ObjectSlotSpec& slot = kRuleDescriptorFallbackSlots[i];
+      if (slot.kind == kind) {
+        return &slot;
+      }
+    }
+  }
   return nullptr;
+}
+
+// Resolves parent-chain <query>/<bind-property>/<context-write> targeting a
+// nested parent ESP_PROCESS_CONFIG (or its nested Token/ImageFile sub-object).
+[[nodiscard]] constexpr std::optional<ResolvedFilterSlot>
+ResolveParentChainObjectTarget(std::uint32_t event_type,
+                               std::string_view raw_kind,
+                               std::string_view scope,
+                               bool allow_completion_only = false) noexcept {
+  const auto pspec = ParseParentChainScope(scope);
+  if (!pspec.has_value()) {
+    return std::nullopt;
+  }
+  const std::string_view kind = NormalizeSlotKindName(raw_kind);
+  const std::int32_t ctor = CtorForNormalizedKind(kind);
+  if (ctor < 0) {
+    return std::nullopt;
+  }
+  const EventSchemaEntry* schema = FindEventSchema(event_type);
+  if (schema == nullptr || event_type == kEventNone) {
+    return std::nullopt;
+  }
+  return ResolveParentChainSlotForCtor(*schema, ctor, *pspec,
+                                       allow_completion_only);
+}
+
+// Extracts effective parent-chain attributes (parentFlags, parentDepth) and
+// objectFlags from a filter tree, descending into combinator children when the
+// combinator root itself does not carry them (G-01 / #7 Defect 4).
+inline void CollectTreeConfigAttrs(
+    const model::FilterNode& node, std::optional<std::uint32_t>& out_obj_flags,
+    std::optional<std::uint32_t>& out_parent_flags,
+    std::optional<std::uint32_t>& out_parent_depth) noexcept {
+  if (!out_obj_flags.has_value() && node.objectFlags.has_value()) {
+    out_obj_flags = node.objectFlags;
+  }
+  if (!out_parent_flags.has_value() && node.parentFlags.has_value()) {
+    out_parent_flags = node.parentFlags;
+  }
+  if (!out_parent_depth.has_value() && node.parentDepth.has_value()) {
+    out_parent_depth = node.parentDepth;
+  }
+  for (const model::FilterNode& child : node.children) {
+    CollectTreeConfigAttrs(child, out_obj_flags, out_parent_flags,
+                           out_parent_depth);
+  }
 }
 
 }  // namespace esptool::esp

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises MemoryAddressBasic composite non-EQUALS sub-predicates
+  (regionSizeOp="ge", protectOp="ne", memTypeOp="ne", baseAddressOp="gt")
+  on ProcessLoadImage (1002).
+-->
+<esptool>
+  <client name="esptool-cmp-mbi-subop" altitude="413230"/>
+  <rules>
+    <rule name="loadimage-mbi-subops" event="ProcessLoadImage" eventType="1002"
+          lifetime="transient" action="notify">
+      <filter type="0" field="ImageBaseBasic" comparisonType="17"
+              baseAddress="0" baseAddressOp="gt"
+              regionSize="4096" regionSizeOp="ge"
+              state="eq:4096"
+              protect="0" protectOp="ne"
+              memType="0" memTypeOp="ne"/>
+      <filter type="0" field="ImagePath" comparisonType="14" format="nt"
+              op="contains" value="kernel32.dll"/>
+      <filter type="10" comparand="1" property="20"
+              value="$nt:C:\Windows\System32\cmd.exe"/>
+    </rule>
+  </rules>
+</esptool>

@@ -868,3 +868,71 @@ TEST_CASE("Mock EspSession closes pre-existing queue in OpenQueue, handles 3-arg
 
   g_mock = nullptr;
 }
+
+TEST_CASE("G-02 DISCONNECTED sentinel stops pump cleanly without Complete/Rearm and G-18 queue options") {
+  MockRuntime mock;
+  g_mock = &mock;
+  EspApi api;
+  BindMockApi(api);
+  EspSession session(api);
+  REQUIRE(session.Connect(ClientSpec{}));
+
+  // G-18: CreateQueue with explicit GUID + SetQueueMaxWorkerThreads + ArmNotifications(3).
+  Guid custom_qid{};
+  custom_qid.data1 = 0x12345678u;
+  REQUIRE(session.CreateQueue(kEventQueueLifetimeClientSession, &custom_qid));
+  session.SetQueueMaxWorkerThreads(4);
+  session.SetQueueArmCount(3);
+  CHECK(session.QueueMaxWorkerThreads() == 4u);
+  CHECK(session.QueueArmCount() == 3u);
+
+  UniqueHandle iocp;
+  REQUIRE(session.ConnectQueueToIocp(session.QueueMaxWorkerThreads(), iocp));
+  CHECK(mock.last_iocp_threads == 4);
+  mock.armed_notifications.clear();
+  REQUIRE(session.ArmNotifications(session.QueueArmCount()));
+  CHECK(mock.armed_notifications.size() == 3);
+
+  // G-02a: A real buffered event (EventType != 0) carrying
+  // ESP_EVENT_NOTIFICATION_FLAGS_DISCONNECTED (0x1) MUST be delivered,
+  // completed, and re-armed normally (e.g. events buffered before queue connect
+  // or during early boot).
+  EspNotificationDataV1Raw buffered_data{};
+  buffered_data.notification_flags = kNotificationFlagDisconnected;
+  buffered_data.event_type = kEventProcessCreate;
+  EspEventNotificationRaw buffered_notif{};
+  buffered_notif.version = kEventNotificationVersion1;
+  buffered_notif.notification_data = &buffered_data;
+
+  // G-02b: A V1 notification with EventType == 0 (ESP_EVENT_TYPE_NONE) and
+  // ESP_EVENT_NOTIFICATION_FLAGS_DISCONNECTED (0x1) stops PumpConnectedIocp
+  // immediately without incrementing NotificationsReceived, without calling
+  // EspCompleteEventNotification, and without re-arming.
+  EspNotificationDataV1Raw disc_data{};
+  disc_data.notification_flags = kNotificationFlagDisconnected;
+  disc_data.event_type = kEventNone;
+  EspEventNotificationRaw disc_notif{};
+  disc_notif.version = kEventNotificationVersion1;
+  disc_notif.notification_data = &disc_data;
+
+  mock.completed_notifications.clear();
+  mock.armed_notifications.clear();
+  REQUIRE(PostQueuedCompletionStatus(
+      iocp.get(), 0, kIocpCompletionKeyNotification,
+      reinterpret_cast<LPOVERLAPPED>(&buffered_notif)));
+  REQUIRE(PostQueuedCompletionStatus(
+      iocp.get(), 0, kIocpCompletionKeyNotification,
+      reinterpret_cast<LPOVERLAPPED>(&disc_notif)));
+
+  session.PumpConnectedIocp(iocp.get(), 5000, 10);
+  CHECK(session.QueueDisconnected());
+  CHECK(session.NotificationsReceived() == 1u);
+  REQUIRE(mock.completed_notifications.size() == 1u);
+  CHECK(mock.completed_notifications[0] == &buffered_notif);
+  REQUIRE(mock.armed_notifications.size() == 1u);
+  CHECK(mock.armed_notifications[0] == &buffered_notif);
+
+  session.Disconnect();
+  CHECK_FALSE(session.QueueDisconnected());
+  g_mock = nullptr;
+}

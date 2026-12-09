@@ -1,10 +1,20 @@
 #include <doctest.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <string>
 #include <string_view>
+#include <vector>
 
+#include "esp/EspApi.h"
+#include "esp/EspFilterAbi.h"
 #include "esp/EspRefAbi.h"
+#include "esp/EspSession.h"
+#include "model/RuleDocument.h"
 
 TEST_CASE("FileIdDescriptorRaw enforces 24B layout and kind == 2") {
   using esptool::esp::FileIdDescriptorRaw;
@@ -253,4 +263,277 @@ TEST_CASE("SupportExportForKind maps aliases and null kinds") {
 
   CHECK(SupportExportForKind("unknown") == nullptr);
   CHECK(SupportExportForKind("") == nullptr);
+}
+
+namespace {
+
+struct RefColMockState {
+  int next_handle = 0x5000;
+  esptool::esp::Guid last_volume_guid{};
+  std::wstring last_desktop_name;
+  esptool::esp::EspCollectionDescriptorRaw last_col_desc{};
+  std::uint32_t last_update_flags = 0;
+  std::uint32_t last_update_count = 0;
+  std::vector<esptool::esp::CollectionIntegerUpdateEntry> int_updates;
+  std::vector<esptool::esp::CollectionUpdateEntry> str_updates;
+  std::vector<std::wstring> str_update_texts;
+  int current_col_type = 2;
+  int enum_calls = 0;
+};
+
+RefColMockState* g_ref_mock = nullptr;
+
+void* NextRefMockHandle() noexcept {
+  return reinterpret_cast<void*>(
+      static_cast<std::uintptr_t>(++g_ref_mock->next_handle));
+}
+
+void __fastcall RefMockFreeMemory(void* p) { std::free(p); }
+esptool::esp::EspResult __fastcall RefMockRegClient(
+    esptool::esp::ClientRegisterDescriptor*) {
+  return esptool::esp::kOk;
+}
+esptool::esp::EspResult __fastcall RefMockConnectClient(esptool::esp::Guid*,
+                                                        void** out) {
+  *out = NextRefMockHandle();
+  return esptool::esp::kOk;
+}
+esptool::esp::EspResult __fastcall RefMockClose(void**) {
+  return esptool::esp::kOk;
+}
+esptool::esp::EspResult __fastcall RefMockUnreg(esptool::esp::Guid*) {
+  return esptool::esp::kOk;
+}
+esptool::esp::EspResult __fastcall RefMockCreateVolume(
+    void**, const esptool::esp::Guid* vol, void** out) {
+  if (vol == nullptr || out == nullptr) {
+    return esptool::esp::kInvalidArg;
+  }
+  g_ref_mock->last_volume_guid = *vol;
+  *out = NextRefMockHandle();
+  return esptool::esp::kOk;
+}
+esptool::esp::EspResult __fastcall RefMockCreateDesktop(
+    void**, const wchar_t* name, void** out) {
+  if (name == nullptr || out == nullptr) {
+    return esptool::esp::kInvalidArg;
+  }
+  g_ref_mock->last_desktop_name = name;
+  *out = NextRefMockHandle();
+  return esptool::esp::kOk;
+}
+esptool::esp::EspResult __fastcall RefMockUnwrap(void**, void** out) {
+  *out = NextRefMockHandle();
+  return esptool::esp::kOk;
+}
+esptool::esp::EspResult __fastcall RefMockCreateCol(
+    void**, const esptool::esp::EspCollectionDescriptorRaw* desc, void** out) {
+  g_ref_mock->last_col_desc = *desc;
+  g_ref_mock->current_col_type = static_cast<int>(desc->collection_type);
+  *out = NextRefMockHandle();
+  return esptool::esp::kOk;
+}
+esptool::esp::EspResult __fastcall RefMockOpenCol(void**,
+                                                  const esptool::esp::Guid*,
+                                                  void** out) {
+  *out = NextRefMockHandle();
+  return esptool::esp::kOk;
+}
+esptool::esp::EspResult __fastcall RefMockGetColType(void**, int* type) {
+  *type = g_ref_mock->current_col_type;
+  return esptool::esp::kOk;
+}
+esptool::esp::EspResult __fastcall RefMockGetColId(void**,
+                                                   esptool::esp::Guid* out) {
+  out->data1 = 0xCAFEBABEu;
+  return esptool::esp::kOk;
+}
+esptool::esp::EspResult __fastcall RefMockUpdateCol(void**, std::uint32_t flags,
+                                                    std::uint32_t count,
+                                                    const void* raw) {
+  g_ref_mock->last_update_flags = flags;
+  g_ref_mock->last_update_count = count;
+  if (g_ref_mock->current_col_type == 1) {
+    const auto* arr =
+        static_cast<const esptool::esp::CollectionIntegerUpdateEntry*>(raw);
+    g_ref_mock->int_updates.assign(arr, arr + count);
+  } else if (g_ref_mock->current_col_type == 2) {
+    const auto* arr =
+        static_cast<const esptool::esp::CollectionUpdateEntry*>(raw);
+    g_ref_mock->str_updates.assign(arr, arr + count);
+    g_ref_mock->str_update_texts.clear();
+    for (std::uint32_t i = 0; i < count; ++i) {
+      if (arr[i].text != nullptr && arr[i].utf16_bytes > 0) {
+        g_ref_mock->str_update_texts.emplace_back(
+            arr[i].text, arr[i].utf16_bytes / sizeof(wchar_t));
+      }
+    }
+  }
+  return esptool::esp::kOk;
+}
+esptool::esp::EspResult __fastcall RefMockEnumColEntries(void**, int* count,
+                                                         void** out) {
+  if ((g_ref_mock->enum_calls++ % 2) == 0 && g_ref_mock->current_col_type == 1) {
+    *count = 1;
+    auto* e = static_cast<esptool::esp::EspCollectionEntryRaw*>(
+        std::calloc(1, sizeof(esptool::esp::EspCollectionEntryRaw)));
+    e->integer = static_cast<std::uint64_t>(-42LL);
+    *out = e;
+  } else {
+    *count = 0;
+    *out = nullptr;
+  }
+  return esptool::esp::kOk;
+}
+
+}  // namespace
+
+TEST_CASE("EspSession Volume/Desktop references and G-05/G-11/G-17 collection operations") {
+  using namespace esptool::esp;
+  using namespace esptool::model;
+
+  RefColMockState mock{};
+  g_ref_mock = &mock;
+
+  EspApi api;
+  (void)api.BindExport("EspFreeMemory",
+                       reinterpret_cast<FARPROC>(&RefMockFreeMemory));
+  (void)api.BindExport("EspRegisterClient",
+                       reinterpret_cast<FARPROC>(&RefMockRegClient));
+  (void)api.BindExport("EspConnectClient",
+                       reinterpret_cast<FARPROC>(&RefMockConnectClient));
+  (void)api.BindExport("EspDisconnectClient",
+                       reinterpret_cast<FARPROC>(&RefMockClose));
+  (void)api.BindExport("EspUnregisterClient",
+                       reinterpret_cast<FARPROC>(&RefMockUnreg));
+  (void)api.BindExport("EspCreateVolumeReference",
+                       reinterpret_cast<FARPROC>(&RefMockCreateVolume));
+  (void)api.BindExport("EspCreateDesktopReference",
+                       reinterpret_cast<FARPROC>(&RefMockCreateDesktop));
+  (void)api.BindExport("EspGetEventObjectFromReference",
+                       reinterpret_cast<FARPROC>(&RefMockUnwrap));
+  (void)api.BindExport("EspCloseEventObjectReference",
+                       reinterpret_cast<FARPROC>(&RefMockClose));
+  (void)api.BindExport("EspCreateCollection",
+                       reinterpret_cast<FARPROC>(&RefMockCreateCol));
+  (void)api.BindExport("EspOpenCollection",
+                       reinterpret_cast<FARPROC>(&RefMockOpenCol));
+  (void)api.BindExport("EspCloseCollection",
+                       reinterpret_cast<FARPROC>(&RefMockClose));
+  (void)api.BindExport("EspUpdateCollection",
+                       reinterpret_cast<FARPROC>(&RefMockUpdateCol));
+  (void)api.BindExport("EspGetCollectionType",
+                       reinterpret_cast<FARPROC>(&RefMockGetColType));
+  (void)api.BindExport("EspGetCollectionId",
+                       reinterpret_cast<FARPROC>(&RefMockGetColId));
+  (void)api.BindExport("EspEnumerateCollectionEntries",
+                       reinterpret_cast<FARPROC>(&RefMockEnumColEntries));
+
+  EspSession session(api);
+  session.SetQuietOutput(true);
+  ClientSpec client{};
+  REQUIRE(session.Connect(client));
+
+  // Volume reference: fails closed on null GUID, passes exact GUID otherwise
+  ObjectReference vol_ref;
+  CHECK_FALSE(session.CreateVolumeReference(Guid{}, vol_ref));
+  Guid vol_guid{0x12345678u, 0xABCDu, 0xEF01u, {1, 2, 3, 4, 5, 6, 7, 8}};
+  REQUIRE(session.CreateVolumeReference(vol_guid, vol_ref));
+  CHECK(mock.last_volume_guid == vol_guid);
+  EventObject vol_view;
+  REQUIRE(session.UnwrapReference(vol_ref, vol_view));
+  session.CloseReference(vol_ref);
+
+  // Desktop reference: fails closed on empty name, passes wide string otherwise
+  ObjectReference desk_ref;
+  CHECK_FALSE(session.CreateDesktopReference(L"", desk_ref));
+  REQUIRE(session.CreateDesktopReference(L"WinSta0\\Default", desk_ref));
+  CHECK(mock.last_desktop_name == L"WinSta0\\Default");
+  session.CloseReference(desk_ref);
+
+  // G-05 & G-11: Signed INT64 collection entries + removeAllExisting + REMOVE op
+  {
+    RuleDocument doc;
+    CollectionSpec int_spec{};
+    int_spec.name = "signed_ints";
+    int_spec.type = kCollectionTypeInteger;
+    int_spec.lifetime = kCollectionLifetimeBootSession;
+    int_spec.removeAllExisting = true;
+    int_spec.entryUpdates = {
+        {"-42", kCollectionUpdateAdd},
+        {"-9223372036854775808", kCollectionUpdateAdd},
+        {"100", kCollectionUpdateRemove},
+    };
+    doc.collections.push_back(int_spec);
+    REQUIRE(session.InstallDocumentCollections(doc));
+    CHECK(mock.last_col_desc.collection_type == kCollectionTypeInteger);
+    CHECK(mock.last_col_desc.lifetime == kCollectionLifetimeBootSession);
+    CHECK(mock.last_update_flags == kCollectionUpdateFlagRemoveAllExisting);
+    REQUIRE(mock.int_updates.size() == 3);
+    CHECK(mock.int_updates[0].operation == kCollectionUpdateAdd);
+    CHECK(mock.int_updates[0].value == -42LL);
+    CHECK(mock.int_updates[1].operation == kCollectionUpdateAdd);
+    CHECK(mock.int_updates[1].value == std::numeric_limits<std::int64_t>::min());
+    CHECK(mock.int_updates[2].operation == kCollectionUpdateRemove);
+    CHECK(mock.int_updates[2].value == 100LL);
+
+    const Collection c = session.FindNamedCollection("signed_ints");
+    REQUIRE(c);
+    Guid cid{};
+    REQUIRE(session.GetCollectionId(c, cid));
+    CHECK(cid.data1 == 0xCAFEBABEu);
+    REQUIRE(session.EnumerateCollectionEntries(c, kCollectionTypeInteger));
+    REQUIRE(session.CollectionEntries().size() == 1);
+    CHECK(session.CollectionEntries()[0].signed_integer_value == -42LL);
+  }
+
+  // G-11: supportPatternMatch=false clears 0x2, and open=true applies entryUpdates
+  {
+    RuleDocument doc;
+    CollectionSpec str_lit{};
+    str_lit.name = "lit";
+    str_lit.type = kCollectionTypeString;
+    str_lit.supportPatternMatch = false;
+    str_lit.stringFlags = kCollectionStringFlagCaseSensitive;
+    str_lit.hasStringFlags = false;
+    str_lit.entryUpdates = {{"exact.exe", kCollectionUpdateAdd}};
+    doc.collections.push_back(str_lit);
+    REQUIRE(session.InstallDocumentCollections(doc));
+    CHECK(mock.last_col_desc.string_flags == kCollectionStringFlagCaseSensitive);
+
+    RuleDocument open_doc;
+    CollectionSpec open_col{};
+    open_col.name = "opened";
+    open_col.type = kCollectionTypeString;
+    open_col.open = true;
+    open_col.hasGuid = true;
+    open_col.guid.data1 = 0x99887766u;
+    open_col.removeAllExisting = true;
+    open_col.entryUpdates = {
+        {"stale.exe", kCollectionUpdateRemove},
+        {"fresh.exe", kCollectionUpdateAdd},
+    };
+    open_doc.collections.push_back(open_col);
+    mock.current_col_type = kCollectionTypeString;
+    REQUIRE(session.InstallDocumentCollections(open_doc));
+    CHECK(mock.last_update_flags == kCollectionUpdateFlagRemoveAllExisting);
+    REQUIRE(mock.str_updates.size() == 2);
+    CHECK(mock.str_updates[0].operation == kCollectionUpdateRemove);
+    CHECK(mock.str_updates[1].operation == kCollectionUpdateAdd);
+    REQUIRE(mock.str_update_texts.size() == 2);
+    CHECK(mock.str_update_texts[0] == L"stale.exe");
+    CHECK(mock.str_update_texts[1] == L"fresh.exe");
+  }
+
+  // G-17: ExerciseCollectionsExtended honors requested lifetime on creation
+  {
+    mock.enum_calls = 1;  // return 0 entries on clear check
+    REQUIRE(session.ExerciseCollectionsExtended(
+        kCollectionLifetimeBootSession, false, false, nullptr,
+        kCollectionTypeString));
+    CHECK(mock.last_col_desc.lifetime == kCollectionLifetimeBootSession);
+  }
+
+  session.Disconnect();
+  g_ref_mock = nullptr;
 }

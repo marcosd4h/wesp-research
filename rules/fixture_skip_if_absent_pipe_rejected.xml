@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Negative fixture: Pipe (ctor 14) requires Flags == 0 in espclient.dll.
+  Setting skipIfAbsent="true" (Flags=0x01) must fail closed at rule install.
+-->
+<esptool>
+  <client name="esptool-neg-skip-pipe" altitude="413120"/>
+  <rules>
+    <rule name="pipe-skip-if-absent-rejected" event="PipeCreate"
+          eventType="5000" lifetime="transient" action="notify">
+      <filter type="14" skipIfAbsent="true" property="1" op="contains"
+              value="esptool_neg_skip_pipe"/>
+    </rule>
+  </rules>
+</esptool>

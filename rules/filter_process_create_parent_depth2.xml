@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises combinator-carried scope="parent" with parentDepth="2" and
+  parentFlags="0x01" (SKIP_IF_OBJECT_ABSENT) on ProcessCreate (1000),
+  matching only when the grandparent (exact depth 2) is powershell.exe.
+-->
+<esptool>
+  <client name="esptool-parent-depth2" altitude="413030"/>
+  <rules>
+    <rule name="proc-create-parent-depth2" event="ProcessCreate"
+          eventType="1000" lifetime="transient" action="notify">
+      <filter type="10" property="20" op="eq"
+              value="$nt:C:\Windows\System32\cmd.exe"/>
+      <and scope="parent" parentDepth="2" parentFlags="0x01">
+        <filter type="10" property="20" op="match" value="*powershell.exe"/>
+        <filter type="10" property="6" op="gt" value="4"/>
+      </and>
+    </rule>
+  </rules>
+</esptool>

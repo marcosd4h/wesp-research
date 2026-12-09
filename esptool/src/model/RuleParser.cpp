@@ -369,6 +369,7 @@ class DocumentParser {
     CollectionSpec* current_collection = nullptr;
     bool in_entry = false;
     std::string entry_text;
+    std::uint32_t entry_op = esp::kCollectionUpdateAdd;
     bool saw_root = false;
     bool root_closed = false;
 
@@ -445,11 +446,31 @@ class DocumentParser {
                 MakeError("<entry> must appear inside <collection>", line);
             return outcome;
           }
+          entry_op = esp::kCollectionUpdateAdd;
+          if (const std::string* op_attr = attributes.Find("op");
+              op_attr != nullptr) {
+            if (*op_attr == "1" || text::EqualsIgnoreCase(*op_attr, "add")) {
+              entry_op = esp::kCollectionUpdateAdd;
+            } else if (*op_attr == "2" ||
+                       text::EqualsIgnoreCase(*op_attr, "remove") ||
+                       text::EqualsIgnoreCase(*op_attr, "delete")) {
+              entry_op = esp::kCollectionUpdateRemove;
+            } else {
+              outcome.error =
+                  MakeError("<entry> op must be add (1) or remove (2)", line);
+              return outcome;
+            }
+          }
           in_entry = true;
-          entry_text.clear();
+          entry_text = attributes.Get("value");
           if (reader->IsEmptyElement()) {
-            current_collection->entries.emplace_back();
+            current_collection->entryUpdates.push_back(
+                CollectionEntrySpec{entry_text, entry_op});
+            if (entry_op == esp::kCollectionUpdateAdd) {
+              current_collection->entries.push_back(entry_text);
+            }
             in_entry = false;
+            entry_text.clear();
           }
         } else if (name == "query") {
           if (current_rule == nullptr) {
@@ -549,6 +570,11 @@ class DocumentParser {
           node.kind = *kind;
           node.scope = attributes.Get("scope");
           node.field = attributes.Get("field");
+          if (!ParseObjectAndParentFlagAttrs(attributes, node.objectFlags,
+                                             node.parentFlags, node.parentDepth,
+                                             outcome.error, line)) {
+            return outcome;
+          }
           stack.push_back(std::move(node));
           if (reader->IsEmptyElement()) {
             FilterNode empty = std::move(stack.back());
@@ -581,10 +607,15 @@ class DocumentParser {
           }
         } else if (name == "entry") {
           if (current_collection != nullptr && in_entry) {
-            current_collection->entries.push_back(std::move(entry_text));
+            current_collection->entryUpdates.push_back(
+                CollectionEntrySpec{entry_text, entry_op});
+            if (entry_op == esp::kCollectionUpdateAdd) {
+              current_collection->entries.push_back(std::move(entry_text));
+            }
           }
           in_entry = false;
           entry_text.clear();
+          entry_op = esp::kCollectionUpdateAdd;
         } else if (name == "collection") {
           current_collection = nullptr;
         } else if (name == kDocumentRoot) {
@@ -796,7 +827,10 @@ class DocumentParser {
       rule.modify_kind_override = kind;
     }
 
-    const std::string* disp_attr = attributes.Find("disposition");
+    const std::string* disp_attr = attributes.Find("blockreason");
+    if (disp_attr == nullptr) {
+      disp_attr = attributes.Find("disposition");
+    }
     if (disp_attr == nullptr) {
       disp_attr = attributes.Find("reason");
     }
@@ -805,25 +839,25 @@ class DocumentParser {
           text::EqualsIgnoreCase(*disp_attr, "access-denied") ||
           text::EqualsIgnoreCase(*disp_attr, "denied") ||
           text::EqualsIgnoreCase(*disp_attr, "accessdenied")) {
-        rule.modify_kind_override = esp::kBlockReasonAccessDenied;
+        rule.block_reason_override = esp::kBlockReasonAccessDenied;
       } else if (text::EqualsIgnoreCase(*disp_attr, "not_found") ||
                  text::EqualsIgnoreCase(*disp_attr, "not-found") ||
                  text::EqualsIgnoreCase(*disp_attr, "notfound")) {
-        rule.modify_kind_override = esp::kBlockReasonNotFound;
+        rule.block_reason_override = esp::kBlockReasonNotFound;
       } else if (text::EqualsIgnoreCase(*disp_attr, "virus") ||
                  text::EqualsIgnoreCase(*disp_attr, "virus_infected") ||
                  text::EqualsIgnoreCase(*disp_attr, "virus-infected")) {
-        rule.modify_kind_override = esp::kBlockReasonVirusInfected;
+        rule.block_reason_override = esp::kBlockReasonVirusInfected;
       } else if (text::EqualsIgnoreCase(*disp_attr, "bad_image") ||
                  text::EqualsIgnoreCase(*disp_attr, "bad-image") ||
                  text::EqualsIgnoreCase(*disp_attr, "badimage")) {
-        rule.modify_kind_override = esp::kBlockReasonBadImage;
+        rule.block_reason_override = esp::kBlockReasonBadImage;
       } else if (text::EqualsIgnoreCase(*disp_attr,
                                         "bad_image_boot_critical") ||
                  text::EqualsIgnoreCase(*disp_attr,
                                         "bad-image-boot-critical") ||
                  text::EqualsIgnoreCase(*disp_attr, "badimagebootcritical")) {
-        rule.modify_kind_override = esp::kBlockReasonBadImageBootCritical;
+        rule.block_reason_override = esp::kBlockReasonBadImageBootCritical;
       } else {
         std::uint32_t disp = 0;
         if (!ParseUnsigned32(*disp_attr, disp) || disp < 1 || disp > 5) {
@@ -833,10 +867,269 @@ class DocumentParser {
               line);
           return false;
         }
-        rule.modify_kind_override = disp;
+        rule.block_reason_override = disp;
       }
     }
     return true;
+  }
+
+  static bool ParseFlagMaskText(std::string_view raw, std::uint32_t& out) {
+    out = 0;
+    const std::string_view trimmed = text::Trim(raw);
+    if (trimmed.empty()) {
+      return false;
+    }
+    if (ParseUnsigned32(trimmed, out)) {
+      return true;
+    }
+    std::string normalized(trimmed);
+    for (char& ch : normalized) {
+      if (ch == '|') {
+        ch = ',';
+      }
+    }
+    bool any = false;
+    for (const std::string& part : text::Split(normalized, ',')) {
+      const std::string_view tok = text::Trim(part);
+      if (tok.empty()) {
+        continue;
+      }
+      any = true;
+      std::uint32_t num = 0;
+      if (ParseUnsigned32(tok, num)) {
+        out |= num;
+      } else if (esp::EqualsIdentifierNormalized(tok, "none")) {
+        // 0
+      } else if (esp::EqualsIdentifierNormalized(tok, "skipifabsent") ||
+                 esp::EqualsIdentifierNormalized(tok, "skipifobjectabsent")) {
+        out |= esp::kObjFlagSkipIfObjectAbsent;
+      } else if (esp::EqualsIdentifierNormalized(tok, "includeparentchain") ||
+                 esp::EqualsIdentifierNormalized(
+                     tok, "includeeventobjectparentchain")) {
+        out |= esp::kProcessFlagIncludeParentChain;
+      } else if (esp::EqualsIdentifierNormalized(tok,
+                                                 "querypropertiesparentchain")) {
+        out |= esp::kProcessFlagQueryPropertiesParentChain;
+      } else if (esp::EqualsIdentifierNormalized(tok, "any") ||
+                 esp::EqualsIdentifierNormalized(tok, "matchanyparent") ||
+                 esp::EqualsIdentifierNormalized(tok, "filtermatchanyparent")) {
+        out |= esp::kProcessFlagFilterMatchAnyParent;
+      } else if (esp::EqualsIdentifierNormalized(tok, "all") ||
+                 esp::EqualsIdentifierNormalized(tok, "matchallparents") ||
+                 esp::EqualsIdentifierNormalized(tok,
+                                                 "filtermatchallparents")) {
+        out |= esp::kProcessFlagFilterMatchAllParents;
+      } else {
+        return false;
+      }
+    }
+    return any;
+  }
+
+  static bool ParseObjectAndParentFlagAttrs(
+      const AttributeReader& attributes,
+      std::optional<std::uint32_t>& object_flags,
+      std::optional<std::uint32_t>& parent_flags,
+      std::optional<std::uint32_t>& parent_depth, std::string& error,
+      std::uint32_t line) {
+    if (const std::string* v = attributes.Find("objectflags"); v != nullptr) {
+      std::uint32_t flags = 0;
+      if (!ParseFlagMaskText(*v, flags)) {
+        error = MakeError("objectFlags is not a valid flag mask", line);
+        return false;
+      }
+      object_flags = flags;
+    }
+    if (const std::string* v = attributes.Find("processflags"); v != nullptr) {
+      std::uint32_t flags = 0;
+      if (!ParseFlagMaskText(*v, flags)) {
+        error = MakeError("processFlags is not a valid flag mask", line);
+        return false;
+      }
+      object_flags = object_flags.value_or(0u) | flags;
+    }
+    if (const std::string* v = attributes.Find("skipifabsent"); v != nullptr) {
+      bool b = false;
+      if (!ParseBoolAttr(*v, b)) {
+        error = MakeError("skipIfAbsent must be true or false", line);
+        return false;
+      }
+      const std::uint32_t cur = object_flags.value_or(0u);
+      object_flags = b ? (cur | esp::kObjFlagSkipIfObjectAbsent)
+                       : (cur & ~esp::kObjFlagSkipIfObjectAbsent);
+    }
+    if (const std::string* v = attributes.Find("parentflags"); v != nullptr) {
+      std::uint32_t flags = 0;
+      if (!ParseFlagMaskText(*v, flags)) {
+        error = MakeError("filter parentFlags is not a number", line);
+        return false;
+      }
+      if (!esp::IsValidDomainObjectFlags(esp::kFilterCtorProcess, flags)) {
+        error = MakeError(
+            "filter parentFlags must be < 0x20 and cannot set both 0x08 and "
+            "0x10",
+            line);
+        return false;
+      }
+      parent_flags = flags;
+    }
+    if (const std::string* v = attributes.Find("parentdepth"); v != nullptr) {
+      std::uint32_t depth = 0;
+      if (!ParseUnsigned32(*v, depth) || depth < 1 || depth > 8) {
+        error = MakeError("filter parentDepth must be 1..8", line);
+        return false;
+      }
+      parent_depth = depth;
+    }
+    return true;
+  }
+
+  static bool ParseSubPredicateAttrs(const AttributeReader& attributes,
+                                     std::string_view prefix,
+                                     SubPredicateOpts& opts,
+                                     std::string& error, std::uint32_t line) {
+    const std::string p(prefix);
+    if (const std::string* v = attributes.Find(p + "op"); v != nullptr) {
+      opts.opName = *v;
+    }
+    if (const std::string* v = attributes.Find(p + "collection");
+        v != nullptr) {
+      opts.collectionName = *v;
+    }
+    if (const std::string* v = attributes.Find(p + "casesensitive");
+        v != nullptr) {
+      bool b = false;
+      if (!ParseBoolAttr(*v, b)) {
+        error = MakeError(p + "CaseSensitive must be true or false", line);
+        return false;
+      }
+      opts.caseSensitive = b;
+    }
+    if (const std::string* v = attributes.Find(p + "caseinsensitive");
+        v != nullptr) {
+      bool b = false;
+      if (!ParseBoolAttr(*v, b)) {
+        error = MakeError(p + "CaseInsensitive must be true or false", line);
+        return false;
+      }
+      opts.caseSensitive = !b;
+    }
+    if (const std::string* v = attributes.Find(p + "bindingkey");
+        v != nullptr) {
+      if (!ParseUnsigned64(*v, opts.bindingKey)) {
+        error = MakeError(p + "BindingKey is not a number", line);
+        return false;
+      }
+      opts.hasBindingKey = true;
+    }
+    const std::string* ltf = attributes.Find(p + "lhstransforms");
+    if (ltf == nullptr) {
+      ltf = attributes.Find(p + "lhstransform");
+    }
+    if (ltf != nullptr &&
+        !esp::ParseNumericalTransformSpecs(*ltf, opts.lhsTransforms)) {
+      error = MakeError(p + "LhsTransforms is invalid", line);
+      return false;
+    }
+    const std::string* rtf = attributes.Find(p + "rhstransforms");
+    if (rtf == nullptr) {
+      rtf = attributes.Find(p + "rhstransform");
+    }
+    if (rtf != nullptr &&
+        !esp::ParseNumericalTransformSpecs(*rtf, opts.rhsTransforms)) {
+      error = MakeError(p + "RhsTransforms is invalid", line);
+      return false;
+    }
+    if (const std::string* v = attributes.Find(p + "lhsoffset");
+        v != nullptr && !ParseUnsigned32(*v, opts.lhsOffset)) {
+      error = MakeError(p + "LhsOffset is not a number", line);
+      return false;
+    }
+    if (const std::string* v = attributes.Find(p + "lhslength");
+        v != nullptr && !ParseUnsigned32(*v, opts.lhsLength)) {
+      error = MakeError(p + "LhsLength is not a number", line);
+      return false;
+    }
+    if (const std::string* v = attributes.Find(p + "rhsoffset");
+        v != nullptr && !ParseUnsigned32(*v, opts.rhsOffset)) {
+      error = MakeError(p + "RhsOffset is not a number", line);
+      return false;
+    }
+    if (const std::string* v = attributes.Find(p + "rhslength");
+        v != nullptr && !ParseUnsigned32(*v, opts.rhsLength)) {
+      error = MakeError(p + "RhsLength is not a number", line);
+      return false;
+    }
+    return true;
+  }
+
+  static bool ParseNumericalTransformOpOnly(std::string_view raw,
+                                            std::uint32_t& out_op) noexcept {
+    const std::string_view tok = text::Trim(raw);
+    if (tok.empty()) {
+      return false;
+    }
+    std::uint32_t num = 0;
+    if (ParseUnsigned32(tok, num)) {
+      if (num >= esp::kEspTransformAdd && num <= esp::kEspTransformBitwiseNot) {
+        out_op = num;
+        return true;
+      }
+      return false;
+    }
+    if (text::EqualsIgnoreCase(tok, "add")) {
+      out_op = esp::kEspTransformAdd;
+      return true;
+    }
+    if (text::EqualsIgnoreCase(tok, "sub") ||
+        text::EqualsIgnoreCase(tok, "subtract")) {
+      out_op = esp::kEspTransformSubtract;
+      return true;
+    }
+    if (text::EqualsIgnoreCase(tok, "mul") ||
+        text::EqualsIgnoreCase(tok, "multiply")) {
+      out_op = esp::kEspTransformMultiply;
+      return true;
+    }
+    if (text::EqualsIgnoreCase(tok, "div") ||
+        text::EqualsIgnoreCase(tok, "divide")) {
+      out_op = esp::kEspTransformDivide;
+      return true;
+    }
+    if (text::EqualsIgnoreCase(tok, "mod") ||
+        text::EqualsIgnoreCase(tok, "modulo")) {
+      out_op = esp::kEspTransformModulo;
+      return true;
+    }
+    if (text::EqualsIgnoreCase(tok, "and") ||
+        text::EqualsIgnoreCase(tok, "bitand") ||
+        text::EqualsIgnoreCase(tok, "bitwise_and") ||
+        text::EqualsIgnoreCase(tok, "bitwise-and")) {
+      out_op = esp::kEspTransformBitwiseAnd;
+      return true;
+    }
+    if (text::EqualsIgnoreCase(tok, "or") ||
+        text::EqualsIgnoreCase(tok, "bitor") ||
+        text::EqualsIgnoreCase(tok, "bitwise_or") ||
+        text::EqualsIgnoreCase(tok, "bitwise-or")) {
+      out_op = esp::kEspTransformBitwiseOr;
+      return true;
+    }
+    if (text::EqualsIgnoreCase(tok, "xor") ||
+        text::EqualsIgnoreCase(tok, "bitxor") ||
+        text::EqualsIgnoreCase(tok, "bitwise_xor") ||
+        text::EqualsIgnoreCase(tok, "bitwise-xor")) {
+      out_op = esp::kEspTransformBitwiseXor;
+      return true;
+    }
+    if (text::EqualsIgnoreCase(tok, "not") ||
+        text::EqualsIgnoreCase(tok, "bitnot") ||
+        text::EqualsIgnoreCase(tok, "bitwise_not") ||
+        text::EqualsIgnoreCase(tok, "bitwise-not")) {
+      out_op = esp::kEspTransformBitwiseNot;
+      return true;
+    }
+    return false;
   }
 
   static bool ParseLeafAttributes(const AttributeReader& attributes,
@@ -992,6 +1285,12 @@ class DocumentParser {
     if (const std::string* v = attributes.Find("rhslength");
         v != nullptr && !ParseUnsigned32(*v, leaf.rhsLength)) {
       error = MakeError("filter rhsLength is not a number", line);
+      return false;
+    }
+
+    if (!ParseObjectAndParentFlagAttrs(attributes, leaf.objectFlags,
+                                       leaf.parentFlags, leaf.parentDepth,
+                                       error, line)) {
       return false;
     }
 
@@ -1159,6 +1458,54 @@ class DocumentParser {
       leaf.mbiFields[*slot] = leaf.opName.empty()
                                   ? leaf.value
                                   : (leaf.opName + ":" + leaf.value);
+      if (!leaf.collectionName.empty()) {
+        leaf.mbiFieldOpts[*slot].collectionName = leaf.collectionName;
+      }
+      if (leaf.hasBindingKey) {
+        leaf.mbiFieldOpts[*slot].hasBindingKey = true;
+        leaf.mbiFieldOpts[*slot].bindingKey = leaf.bindingKey;
+      }
+      if (!leaf.lhsTransforms.empty()) {
+        leaf.mbiFieldOpts[*slot].lhsTransforms = leaf.lhsTransforms;
+      }
+      if (!leaf.rhsTransforms.empty()) {
+        leaf.mbiFieldOpts[*slot].rhsTransforms = leaf.rhsTransforms;
+      }
+    }
+
+    // Optional composite sub-predicate overrides (G-10).
+    if (!ParseSubPredicateAttrs(attributes, "eaname", leaf.eaNameOpts, error,
+                                line) ||
+        !ParseSubPredicateAttrs(attributes, "eavalue", leaf.eaValueOpts, error,
+                                line) ||
+        !ParseSubPredicateAttrs(attributes, "ecpguid", leaf.ecpGuidOpts, error,
+                                line) ||
+        !ParseSubPredicateAttrs(attributes, "ecpisfromusermode",
+                                leaf.ecpUserModeOpts, error, line) ||
+        !ParseSubPredicateAttrs(attributes, "ecpcontents", leaf.ecpContentsOpts,
+                                error, line) ||
+        !ParseSubPredicateAttrs(attributes, "tokensid", leaf.tokenSidOrLuidOpts,
+                                error, line) ||
+        !ParseSubPredicateAttrs(attributes, "tokenluid",
+                                leaf.tokenSidOrLuidOpts, error, line) ||
+        !ParseSubPredicateAttrs(attributes, "tokenattributes",
+                                leaf.tokenAttrOpts, error, line) ||
+        !ParseSubPredicateAttrs(attributes, "sdowner", leaf.sdOwnerOpts, error,
+                                line) ||
+        !ParseSubPredicateAttrs(attributes, "sdgroup", leaf.sdGroupOpts, error,
+                                line) ||
+        !ParseSubPredicateAttrs(attributes, "sdraw", leaf.sdRawOpts, error,
+                                line)) {
+      return false;
+    }
+    for (std::size_t i = 0; i < kMbiAttrNames.size(); ++i) {
+      if (!ParseSubPredicateAttrs(attributes, kMbiAttrNames[i],
+                                  leaf.mbiFieldOpts[i], error, line) ||
+          !ParseSubPredicateAttrs(attributes,
+                                  "mbi" + std::string(kMbiAttrNames[i]),
+                                  leaf.mbiFieldOpts[i], error, line)) {
+        return false;
+      }
     }
 
     return true;
@@ -1209,6 +1556,11 @@ class DocumentParser {
         error = MakeError("query context must be set, enum, or both", line);
         return false;
       }
+    }
+    if (!ParseObjectAndParentFlagAttrs(attributes, recipe.objectFlags,
+                                       recipe.parentFlags, recipe.parentDepth,
+                                       error, line)) {
+      return false;
     }
     return true;
   }
@@ -1262,13 +1614,26 @@ class DocumentParser {
     if (key_attr == nullptr) {
       key_attr = attributes.Find("bindingkey");
     }
-    if (key_attr == nullptr || !ParseUnsigned64(*key_attr, bind.bindingKey)) {
+    if (key_attr != nullptr && !ParseUnsigned64(*key_attr, bind.bindingKey)) {
       error = MakeError("bind-property requires a numeric key", line);
       return false;
     }
     if (const std::string* lk = attributes.Find("lengthkey");
         lk != nullptr && !ParseUnsigned64(*lk, bind.lengthBindingKey)) {
       error = MakeError("bind-property lengthKey is not a number", line);
+      return false;
+    }
+    if (bind.bindingKey == 0 && bind.lengthBindingKey == 0) {
+      error = MakeError("bind-property requires a numeric key", line);
+      return false;
+    }
+    if (bind.bindingKey == 0 && bind.field.empty()) {
+      error = MakeError("bind-property requires a numeric key", line);
+      return false;
+    }
+    if (!ParseObjectAndParentFlagAttrs(attributes, bind.objectFlags,
+                                       bind.parentFlags, bind.parentDepth,
+                                       error, line)) {
       return false;
     }
     if (const std::string* dt = attributes.Find("datatype"); dt != nullptr) {
@@ -1347,14 +1712,10 @@ class DocumentParser {
       }
     }
     if (const std::string* tf = attributes.Find("transform"); tf != nullptr) {
-      std::vector<NumericTransformSpec> parsed;
-      const std::string expr = (*tf == "bitnot" || *tf == "9") ? *tf : (*tf + ":0");
-      if (!esp::ParseNumericalTransformSpecs(expr, parsed) ||
-          parsed.size() != 1) {
+      if (!ParseNumericalTransformOpOnly(*tf, cw.transform)) {
         error = MakeError("context-write transform is invalid", line);
         return false;
       }
-      cw.transform = parsed[0].op;
     }
     if (const std::string* vt = attributes.Find("valuetype"); vt != nullptr) {
       if (*vt == "1" || text::EqualsIgnoreCase(*vt, "integer")) {
@@ -1372,6 +1733,11 @@ class DocumentParser {
       }
     }
     cw.value = attributes.Get("value");
+    if (!ParseObjectAndParentFlagAttrs(attributes, cw.objectFlags,
+                                       cw.parentFlags, cw.parentDepth, error,
+                                       line)) {
+      return false;
+    }
     return true;
   }
 
@@ -1403,6 +1769,13 @@ class DocumentParser {
     if (const std::string* eb = attributes.Find("includeeabuffers");
         eb != nullptr && !ParseBoolAttr(*eb, vi.includeEaBuffers)) {
       error = MakeError("include-value includeEaBuffers must be true or false",
+                        line);
+      return false;
+    }
+    vi.ecpGuid = attributes.Get("ecpguid", attributes.Get("ecp"));
+    if (const std::string* ec = attributes.Find("includeecpcontext");
+        ec != nullptr && !ParseBoolAttr(*ec, vi.includeEcpContext)) {
+      error = MakeError("include-value includeEcpContext must be true or false",
                         line);
       return false;
     }
@@ -1468,6 +1841,41 @@ class DocumentParser {
         spec.stringFlags &= ~esp::kCollectionStringFlagCaseSensitive;
       }
       spec.hasStringFlags = true;
+    }
+    if (const std::string* pm = attributes.Find("supportpatternmatch");
+        pm != nullptr) {
+      bool b = true;
+      if (!ParseBoolAttr(*pm, b)) {
+        error = MakeError(
+            "collection supportPatternMatch must be true or false", line);
+        return false;
+      }
+      spec.supportPatternMatch = b;
+      if (b) {
+        spec.stringFlags |= esp::kCollectionStringFlagSupportPatternMatch;
+      } else {
+        spec.stringFlags &= ~esp::kCollectionStringFlagSupportPatternMatch;
+      }
+      spec.hasStringFlags = true;
+    }
+    if (const std::string* sf = attributes.Find("stringflags"); sf != nullptr) {
+      std::uint32_t raw_flags = 0;
+      if (!ParseUnsigned32(*sf, raw_flags) || raw_flags > 3u) {
+        error = MakeError("collection stringFlags must be 0..3", line);
+        return false;
+      }
+      spec.stringFlags = raw_flags;
+      spec.supportPatternMatch =
+          (raw_flags & esp::kCollectionStringFlagSupportPatternMatch) != 0u;
+      spec.hasStringFlags = true;
+    }
+    if (const std::string* ra = attributes.Find("removeallexisting");
+        ra != nullptr) {
+      if (!ParseBoolAttr(*ra, spec.removeAllExisting)) {
+        error = MakeError("collection removeAllExisting must be true or false",
+                          line);
+        return false;
+      }
     }
     const std::string open = text::ToLowerAscii(attributes.Get("open"));
     spec.open = open == "true" || open == "1";

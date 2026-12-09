@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises TokenGroups and TokenPrivileges composite non-EQUALS sub-predicates
+  (tokenAttributesOp="all_bits_set", tokenAttributesOp="any_bit_set") and
+  list outer operator op="does_not_contain" on ProcessCreate (1000).
+-->
+<esptool>
+  <client name="esptool-cmp-tok-subop" altitude="413220"/>
+  <rules>
+    <rule name="token-groups-privs-subops" event="ProcessCreate"
+          eventType="1000" lifetime="transient" action="notify">
+      <filter type="12" comparisonType="12" property="4" listOp="contains"
+              value="S-1-5-32-544" tokenAttributes="0x4"
+              tokenAttributesOp="all_bits_set"/>
+      <filter type="12" comparisonType="12" property="4"
+              op="does_not_contain" value="S-1-5-32-546"/>
+      <filter type="12" comparisonType="13" property="7" listOp="contains"
+              value="SeChangeNotifyPrivilege" tokenAttributes="0x2"
+              tokenAttributesOp="any_bit_set"/>
+      <filter type="10" comparand="3" property="1" op="contains"
+              value="esptool-tsub-pos"/>
+    </rule>
+  </rules>
+</esptool>

@@ -562,14 +562,35 @@ void WriteStepsJson(JsonWriter& jw, const esp::EspSession& session) {
   return kExitOk;
 }
 
+void ApplyQueueSessionOptions(esp::EspSession& session,
+                              const Options& options) noexcept {
+  if (options.max_workers_set) {
+    session.SetQueueMaxWorkerThreads(options.max_workers);
+  }
+  if (options.queue_buffers_set) {
+    session.SetQueueArmCount(options.queue_buffers);
+  }
+}
+
 [[nodiscard]] int RunConnect(const esp::EspApi& api, const Options& options) {
+  esp::Guid explicit_qid{};
+  const esp::Guid* qid_ptr = nullptr;
+  if (!options.queue_guid.empty()) {
+    if (!ParseGuidText(options.queue_guid, explicit_qid)) {
+      return FailUsage("--queue-guid is not a valid GUID");
+    }
+    qid_ptr = &explicit_qid;
+  }
   const TrustSnapshot snap = CaptureTrustSnapshot();
   esp::EspSession session(api);
   session.SetQuietOutput(options.json);
+  ApplyQueueSessionOptions(session, options);
   const model::ClientSpec client =
       BuildSessionClientSpec("esptool-conn", options);
   const bool connected = session.Connect(client);
-  const bool queue_ok = connected && session.CreateQueue();
+  const bool queue_ok =
+      connected &&
+      session.CreateQueue(esp::kEventQueueLifetimeClientSession, qid_ptr);
   const bool armed = queue_ok && session.ConnectAndArm();
   const bool ok = connected && queue_ok && armed;
   const esp::EspResult hr =
@@ -777,8 +798,19 @@ unsigned CleanOrphanClients(const esp::EspApi& api, bool release_persistent,
     session.SetUnregisterOnDisconnect(false);
   }
 
+  ApplyQueueSessionOptions(session, options);
   if (esp::DocumentNeedsQueue(document)) {
-    if (!session.CreateQueue(esp::DocumentRequiredQueueLifetime(document))) {
+    esp::Guid explicit_qid{};
+    const esp::Guid* qid_ptr = nullptr;
+    if (!options.queue_guid.empty()) {
+      if (!ParseGuidText(options.queue_guid, explicit_qid)) {
+        Log::Error("rules: --queue-guid is not a valid GUID");
+        return RulesPrep::FailedQueue;
+      }
+      qid_ptr = &explicit_qid;
+    }
+    if (!session.CreateQueue(esp::DocumentRequiredQueueLifetime(document),
+                             qid_ptr)) {
       return RulesPrep::FailedQueue;
     }
     if (!options.state_callback.empty()) {
@@ -1254,8 +1286,18 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
     return FailUsage(reattach_err);
   }
 
+  esp::Guid explicit_qid{};
+  const esp::Guid* qid_ptr = nullptr;
+  if (!options.queue_guid.empty()) {
+    if (!ParseGuidText(options.queue_guid, explicit_qid)) {
+      return FailUsage("queues --queue-guid is not a valid GUID");
+    }
+    qid_ptr = &explicit_qid;
+  }
+
   esp::EspSession session(api);
   session.SetQuietOutput(options.json);
+  ApplyQueueSessionOptions(session, options);
   bool connected = false;
   if (has_reattach) {
     session.SetUnregisterOnDisconnect(false);
@@ -1263,8 +1305,11 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
   } else {
     connected =
         session.Connect(BuildSessionClientSpec("esptool-queues", options));
-    if (connected && options.clear_queue) {
-      if (session.CreateQueue()) {
+    if (connected && (options.clear_queue || qid_ptr != nullptr)) {
+      const std::uint32_t create_life =
+          options.lifetime_set ? options.collection_lifetime
+                               : esp::kEventQueueLifetimeClientSession;
+      if (session.CreateQueue(create_life, qid_ptr) && options.clear_queue) {
         (void)session.ClearQueue();
       }
     }
@@ -1823,11 +1868,17 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
 [[nodiscard]] int RunOpenQueue(const esp::EspApi& api, const Options& options) {
   esp::Guid explicit_qid{};
   bool has_explicit_qid = false;
+  bool has_queue_guid_flag = false;
   if (!options.positional.empty()) {
     if (!ParseGuidText(options.positional[0], explicit_qid)) {
       return FailUsage("open-queue <queue-guid> is not a valid GUID");
     }
     has_explicit_qid = true;
+  } else if (!options.queue_guid.empty()) {
+    if (!ParseGuidText(options.queue_guid, explicit_qid)) {
+      return FailUsage("open-queue --queue-guid is not a valid GUID");
+    }
+    has_queue_guid_flag = true;
   }
 
   esp::Guid reattach_id{};
@@ -1841,17 +1892,19 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
   if (has_reattach || has_explicit_qid) {
     esp::EspSession session(api);
     session.SetQuietOutput(options.json);
+    ApplyQueueSessionOptions(session, options);
     if (has_reattach) {
       session.SetUnregisterOnDisconnect(false);
     }
     bool opened = false;
     esp::Guid opened_qid = explicit_qid;
+    const bool open_direct = has_explicit_qid || has_queue_guid_flag;
     const bool connected =
         has_reattach
             ? session.ConnectExisting(reattach_id)
             : session.Connect(BuildSessionClientSpec("esptool-oq", options));
     if (connected) {
-      if (has_explicit_qid) {
+      if (open_direct) {
         opened = session.OpenQueueById(opened_qid);
         if (opened && options.clear_queue) {
           (void)session.ClearQueue();
@@ -1898,8 +1951,13 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
 
   esp::EspSession owner(api);
   owner.SetQuietOutput(options.json);
+  ApplyQueueSessionOptions(owner, options);
+  const esp::Guid* create_qid = has_queue_guid_flag ? &explicit_qid : nullptr;
+  const std::uint32_t create_life =
+      options.lifetime_set ? options.collection_lifetime
+                           : esp::kEventQueueLifetimeClientSession;
   if (!owner.Connect(BuildSessionClientSpec("esptool-oq1", options)) ||
-      !owner.CreateQueue()) {
+      !owner.CreateQueue(create_life, create_qid)) {
     const esp::EspResult hr = LastSessionError(owner);
     if (options.json) {
       LogSteps(owner);
@@ -2395,32 +2453,219 @@ void FindProcessEqualsLeaf(const model::FilterNode& node, bool under_not,
   return ok;
 }
 
-[[nodiscard]] esp::EspContextKeyUpdateRaw BuildRefContextUpdate(
-    const Options& options, bool is_remove) {
+struct CliContextUpdateStorage {
+  std::wstring str_buf;
+  std::vector<std::uint8_t> bin_buf;
+  esp::EspContextKeyUpdateRaw update{};
+};
+
+[[nodiscard]] bool ParseCliHexBytes(std::string_view raw,
+                                    std::vector<std::uint8_t>& out) {
+  out.clear();
+  std::string hex;
+  for (const char ch : raw) {
+    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '-') {
+      continue;
+    }
+    hex.push_back(ch);
+  }
+  if ((hex.size() % 2u) != 0u) {
+    return false;
+  }
+  out.reserve(hex.size() / 2u);
+  for (std::size_t i = 0; i < hex.size(); i += 2u) {
+    std::string tok = "0x";
+    tok.push_back(hex[i]);
+    tok.push_back(hex[i + 1]);
+    std::uint64_t b = 0;
+    if (!text::ParseUnsigned(tok, b) || b > 255u) {
+      return false;
+    }
+    out.push_back(static_cast<std::uint8_t>(b));
+  }
+  return true;
+}
+
+[[nodiscard]] std::optional<std::uint32_t> ParseContextOpValue(
+    std::string_view raw) noexcept {
+  const std::string_view s = text::Trim(raw);
+  if (s == "1" || text::EqualsIgnoreCase(s, "create")) {
+    return esp::kContextKeyOpCreate;
+  }
+  if (s == "2" || text::EqualsIgnoreCase(s, "create-or-replace")) {
+    return esp::kContextKeyOpCreateOrReplace;
+  }
+  if (s == "3" || text::EqualsIgnoreCase(s, "create-if-not-found")) {
+    return esp::kContextKeyOpCreateIfNotFound;
+  }
+  if (s == "4" || text::EqualsIgnoreCase(s, "remove") ||
+      text::EqualsIgnoreCase(s, "delete")) {
+    return esp::kContextKeyOpDelete;
+  }
+  if (s == "5" || text::EqualsIgnoreCase(s, "modify")) {
+    return esp::kContextKeyOpModify;
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] std::optional<std::uint32_t> ParseContextTransformValue(
+    std::string_view raw) noexcept {
+  const std::string_view s = text::Trim(raw);
+  if (s == "1" || text::EqualsIgnoreCase(s, "add")) {
+    return esp::kContextKeyModifyAdd;
+  }
+  if (s == "2" || text::EqualsIgnoreCase(s, "sub") ||
+      text::EqualsIgnoreCase(s, "subtract")) {
+    return esp::kContextKeyModifySub;
+  }
+  if (s == "3" || text::EqualsIgnoreCase(s, "mul") ||
+      text::EqualsIgnoreCase(s, "multiply")) {
+    return esp::kContextKeyModifyMul;
+  }
+  if (s == "4" || text::EqualsIgnoreCase(s, "div") ||
+      text::EqualsIgnoreCase(s, "divide")) {
+    return esp::kContextKeyModifyDiv;
+  }
+  if (s == "5" || text::EqualsIgnoreCase(s, "mod") ||
+      text::EqualsIgnoreCase(s, "modulo")) {
+    return esp::kContextKeyModifyMod;
+  }
+  if (s == "6" || text::EqualsIgnoreCase(s, "bitand") ||
+      text::EqualsIgnoreCase(s, "and")) {
+    return esp::kContextKeyModifyBitAnd;
+  }
+  if (s == "7" || text::EqualsIgnoreCase(s, "bitor") ||
+      text::EqualsIgnoreCase(s, "or")) {
+    return esp::kContextKeyModifyBitOr;
+  }
+  if (s == "8" || text::EqualsIgnoreCase(s, "bitxor") ||
+      text::EqualsIgnoreCase(s, "xor")) {
+    return esp::kContextKeyModifyBitXor;
+  }
+  if (s == "9" || text::EqualsIgnoreCase(s, "bitnot") ||
+      text::EqualsIgnoreCase(s, "not")) {
+    return esp::kContextKeyModifyBitNot;
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] bool BuildCliContextUpdate(const Options& options,
+                                         bool force_remove,
+                                         CliContextUpdateStorage& out,
+                                         std::string& error) {
+  out = CliContextUpdateStorage{};
+  error.clear();
+
   std::int32_t key_id = esp::kContextKeyId;
   if (!options.context_key.empty()) {
     std::uint64_t parsed_key = 0;
-    if (text::ParseUnsigned(text::Trim(options.context_key), parsed_key) &&
-        parsed_key <= 0x7FFFFFFFu) {
-      key_id = static_cast<std::int32_t>(parsed_key);
+    if (!text::ParseUnsigned(text::Trim(options.context_key), parsed_key) ||
+        parsed_key > 0x7FFFFFFFu) {
+      error = std::format("invalid --context-key: {}", options.context_key);
+      return false;
     }
+    key_id = static_cast<std::int32_t>(parsed_key);
   }
+
   std::uint32_t lifetime = esp::kContextKeyLifetimeClientSession;
   if (!options.context_lifetime.empty()) {
     const std::string_view life = text::Trim(options.context_lifetime);
     if (life == "2" || text::EqualsIgnoreCase(life, "boot-session")) {
       lifetime = esp::kContextKeyLifetimeBootSession;
+    } else if (life != "1" && !text::EqualsIgnoreCase(life, "client-session")) {
+      error = std::format("invalid --context-lifetime: {}",
+                          options.context_lifetime);
+      return false;
     }
   }
-  if (is_remove) {
-    return esp::EspContextKeyUpdateRaw::MakeDelete(key_id, lifetime);
+
+  std::uint32_t op = esp::kContextKeyOpCreateOrReplace;
+  if (force_remove) {
+    op = esp::kContextKeyOpDelete;
+  } else if (!options.context_op.empty()) {
+    const auto parsed_op = ParseContextOpValue(options.context_op);
+    if (!parsed_op) {
+      error = std::format("invalid --context-op: {}", options.context_op);
+      return false;
+    }
+    op = *parsed_op;
+  } else if (!options.context_transform.empty()) {
+    op = esp::kContextKeyOpModify;
   }
-  std::uint64_t val = esp::kDefaultContextKeyValue;
-  if (!options.context_value.empty()) {
-    (void)text::ParseUnsigned(text::Trim(options.context_value), val);
+
+  if (op == esp::kContextKeyOpDelete) {
+    out.update = esp::EspContextKeyUpdateRaw::MakeDelete(key_id, lifetime);
+    return esp::ValidateContextKeyUpdate(out.update, false);
   }
-  return esp::EspContextKeyUpdateRaw::MakeUint64(
-      key_id, val, lifetime, esp::kContextKeyOpCreateOrReplace);
+
+  if (op == esp::kContextKeyOpModify) {
+    const auto tf = ParseContextTransformValue(options.context_transform);
+    if (!tf) {
+      error =
+          "--context-op modify requires --context-transform "
+          "<add|sub|mul|div|mod|bitand|bitor|bitxor|bitnot>";
+      return false;
+    }
+    std::uint64_t rhs = (*tf == esp::kContextKeyModifyBitNot) ? 0ULL : 1ULL;
+    if (!options.context_value.empty()) {
+      if (!text::ParseUnsigned(text::Trim(options.context_value), rhs)) {
+        error = std::format("invalid integer --context-value for modify: {}",
+                            options.context_value);
+        return false;
+      }
+    }
+    out.update = esp::EspContextKeyUpdateRaw::MakeModify(key_id, *tf, rhs,
+                                                         lifetime);
+    if (!esp::ValidateContextKeyUpdate(out.update, false)) {
+      error = "invalid modify context key update (check divisor != 0)";
+      return false;
+    }
+    return true;
+  }
+
+  const std::string_view vt = text::Trim(options.context_value_type);
+  if (vt == "2" || text::EqualsIgnoreCase(vt, "string") ||
+      text::EqualsIgnoreCase(vt, "str") ||
+      text::EqualsIgnoreCase(vt, "unicode")) {
+    out.str_buf = text::ToUtf16(options.context_value);
+    out.update = esp::EspContextKeyUpdateRaw::MakeString(key_id, out.str_buf,
+                                                         lifetime, op);
+  } else if (vt == "3" || text::EqualsIgnoreCase(vt, "binary") ||
+             text::EqualsIgnoreCase(vt, "bin") ||
+             text::EqualsIgnoreCase(vt, "hex")) {
+    if (!ParseCliHexBytes(options.context_value, out.bin_buf)) {
+      error = std::format("invalid hex --context-value for binary type: {}",
+                          options.context_value);
+      return false;
+    }
+    out.update = esp::EspContextKeyUpdateRaw::MakeBinary(
+        key_id, out.bin_buf.data(),
+        static_cast<std::uint32_t>(out.bin_buf.size()), lifetime, op);
+  } else {
+    std::uint64_t val = esp::kDefaultContextKeyValue;
+    if (!options.context_value.empty() &&
+        !text::ParseUnsigned(text::Trim(options.context_value), val)) {
+      error = std::format("invalid integer --context-value: {}",
+                          options.context_value);
+      return false;
+    }
+    out.update =
+        esp::EspContextKeyUpdateRaw::MakeUint64(key_id, val, lifetime, op);
+  }
+
+  if (!esp::ValidateContextKeyUpdate(out.update, false)) {
+    error = "invalid context key update parameters";
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] bool HasCustomContextCliOptions(const Options& options) noexcept {
+  return options.context_set || options.context_remove ||
+         !options.context_key.empty() || !options.context_value.empty() ||
+         !options.context_value_type.empty() || !options.context_op.empty() ||
+         !options.context_transform.empty() ||
+         !options.context_lifetime.empty();
 }
 
 [[nodiscard]] bool ApplyOptionalRefOps(esp::EspSession& session,
@@ -2460,17 +2705,17 @@ void FindProcessEqualsLeaf(const model::FilterNode& node, bool under_not,
       }
     }
   }
-  if (options.context_set) {
-    alignas(8) const esp::EspContextKeyUpdateRaw upd =
-        BuildRefContextUpdate(options, false);
-    if (!session.SetEventObjectContextKey(view, upd)) {
+  const bool want_ctx_mutation = options.context_set || options.context_remove ||
+                                 !options.context_op.empty() ||
+                                 !options.context_transform.empty();
+  if (want_ctx_mutation) {
+    CliContextUpdateStorage storage;
+    std::string ctx_err;
+    if (!BuildCliContextUpdate(options, options.context_remove, storage,
+                               ctx_err)) {
+      std::fprintf(stderr, "%s\n", ctx_err.c_str());
       ok = false;
-    }
-  }
-  if (options.context_remove) {
-    alignas(8) const esp::EspContextKeyUpdateRaw upd =
-        BuildRefContextUpdate(options, true);
-    if (!session.SetEventObjectContextKey(view, upd)) {
+    } else if (!session.SetEventObjectContextKey(view, storage.update)) {
       ok = false;
     }
   }
@@ -3048,6 +3293,70 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
   return ok ? kExitOk : kExitRuntimeError;
 }
 
+[[nodiscard]] std::uint32_t ResolveCliCollectionStringFlags(
+    const Options& options) noexcept {
+  std::uint32_t flags = options.collection_string_flags_set
+                            ? options.collection_string_flags
+                            : esp::kCollectionStringFlagSupportPatternMatch;
+  if (options.case_sensitive) {
+    flags |= esp::kCollectionStringFlagCaseSensitive;
+  }
+  if (options.no_pattern_match) {
+    flags &= ~esp::kCollectionStringFlagSupportPatternMatch;
+  }
+  return flags;
+}
+
+[[nodiscard]] bool HasCustomCollectionCliOptions(
+    const Options& options) noexcept {
+  return options.collection_string_flags_set || options.no_pattern_match ||
+         options.case_sensitive || !options.collection_add.empty() ||
+         !options.collection_remove.empty() || options.replace_all;
+}
+
+[[nodiscard]] bool RunCustomCollectionSpec(
+    esp::EspSession& session, const Options& options, bool open_existing,
+    const esp::Guid* explicit_col_id, esp::Guid& out_col_id) {
+  out_col_id = esp::Guid{};
+  model::RuleDocument doc;
+  model::CollectionSpec spec{};
+  spec.name = "cli";
+  spec.type = options.collection_type;
+  spec.lifetime = options.collection_lifetime;
+  spec.stringFlags = ResolveCliCollectionStringFlags(options);
+  spec.hasStringFlags = true;
+  spec.supportPatternMatch =
+      (spec.stringFlags & esp::kCollectionStringFlagSupportPatternMatch) != 0u;
+  spec.removeAllExisting = options.replace_all;
+  spec.open = open_existing;
+  if (explicit_col_id != nullptr && !esp::IsNull(*explicit_col_id)) {
+    spec.guid = *explicit_col_id;
+    spec.hasGuid = true;
+  }
+  for (const std::string& v : options.collection_add) {
+    spec.entryUpdates.push_back(
+        model::CollectionEntrySpec{v, esp::kCollectionUpdateAdd});
+    spec.entries.push_back(v);
+  }
+  for (const std::string& v : options.collection_remove) {
+    spec.entryUpdates.push_back(
+        model::CollectionEntrySpec{v, esp::kCollectionUpdateRemove});
+  }
+  doc.collections.push_back(std::move(spec));
+
+  bool ok = session.InstallDocumentCollections(doc);
+  const esp::Collection col = session.FindNamedCollection("cli");
+  if (!col) {
+    return false;
+  }
+  (void)session.GetCollectionId(col, out_col_id);
+  if (!session.EnumerateCollectionEntries(
+          col, open_existing ? 0u : options.collection_type)) {
+    ok = false;
+  }
+  return ok;
+}
+
 [[nodiscard]] int RunCollections(const esp::EspApi& api,
                                  const Options& options) {
   if (options.collection_lifetime_set &&
@@ -3076,6 +3385,7 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
     open_ptr = &explicit_col_id;
   }
 
+  const bool custom_ops = HasCustomCollectionCliOptions(options);
   esp::EspSession session(api);
   session.SetQuietOutput(options.json);
 
@@ -3096,20 +3406,57 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
     bool ok = true;
     int count = 0;
     std::vector<esp::Guid> ids;
-    if (options.collection_lifetime_set && !options.all_client) {
-      ok = session.EnumerateCollectionIds(
-          static_cast<int>(options.collection_lifetime), count, &ids);
-    } else {
-      ok = session.EnumerateAllCollectionsForClient(count, &ids);
-    }
-    if (ok && (options.open_collection || open_ptr != nullptr)) {
-      const esp::Guid target = open_ptr != nullptr
-                                   ? *open_ptr
-                                   : (!ids.empty() ? ids.front() : esp::Guid{});
-      if (!esp::IsNull(target)) {
-        esp::Collection opened{};
-        if (!session.OpenNamedCollection(target, opened)) {
+    if (custom_ops) {
+      esp::Guid target_col{};
+      if (options.open_collection) {
+        if (open_ptr != nullptr) {
+          target_col = *open_ptr;
+        } else {
+          if (options.collection_lifetime_set && !options.all_client) {
+            (void)session.EnumerateCollectionIds(
+                static_cast<int>(options.collection_lifetime), count, &ids);
+          } else {
+            (void)session.EnumerateAllCollectionsForClient(count, &ids);
+          }
+          if (!ids.empty()) {
+            target_col = ids.front();
+          }
+        }
+        esp::Guid resolved_id{};
+        ok = !esp::IsNull(target_col) &&
+             RunCustomCollectionSpec(session, options, true, &target_col,
+                                     resolved_id);
+      } else {
+        esp::Guid created_id{};
+        ok = RunCustomCollectionSpec(session, options, false, open_ptr,
+                                     created_id);
+      }
+      if (options.enum_ids) {
+        if (options.collection_lifetime_set && !options.all_client) {
+          if (!session.EnumerateCollectionIds(
+                  static_cast<int>(options.collection_lifetime), count, &ids)) {
+            ok = false;
+          }
+        } else if (!session.EnumerateAllCollectionsForClient(count, &ids)) {
           ok = false;
+        }
+      }
+    } else {
+      if (options.collection_lifetime_set && !options.all_client) {
+        ok = session.EnumerateCollectionIds(
+            static_cast<int>(options.collection_lifetime), count, &ids);
+      } else {
+        ok = session.EnumerateAllCollectionsForClient(count, &ids);
+      }
+      if (ok && (options.open_collection || open_ptr != nullptr)) {
+        const esp::Guid target =
+            open_ptr != nullptr ? *open_ptr
+                                : (!ids.empty() ? ids.front() : esp::Guid{});
+        if (!esp::IsNull(target)) {
+          esp::Collection opened{};
+          if (!session.OpenNamedCollection(target, opened)) {
+            ok = false;
+          }
         }
       }
     }
@@ -3118,9 +3465,11 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
       LogSteps(session);
       PrintCollectionsJson(session, ok, hr, true);
     } else {
-      std::printf("collections %d\n", count);
-      for (const esp::Guid& cid : ids) {
-        std::printf("collection %s\n", FormatGuidValue(cid).c_str());
+      if (!custom_ops || options.enum_ids) {
+        std::printf("collections %d\n", count);
+        for (const esp::Guid& cid : ids) {
+          std::printf("collection %s\n", FormatGuidValue(cid).c_str());
+        }
       }
       ReportSession(session, false);
     }
@@ -3128,6 +3477,8 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
     return ok ? kExitOk : kExitRuntimeError;
   }
 
+  const bool create_with_custom_guid =
+      (open_ptr != nullptr && !options.open_collection);
   const bool extended = options.enum_ids || options.open_collection ||
                         options.collection_type_set ||
                         options.collection_lifetime_set || open_ptr != nullptr;
@@ -3142,13 +3493,27 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
     session.Disconnect();
     return kExitRuntimeError;
   }
-  const bool ok =
-      extended ? session.ExerciseCollectionsExtended(
-                     static_cast<int>(options.collection_lifetime),
-                     options.enum_ids || options.collection_lifetime_set,
-                     options.open_collection || open_ptr != nullptr, open_ptr,
-                     options.collection_type)
-               : session.ExerciseCollections();
+  bool ok = false;
+  if (custom_ops || create_with_custom_guid) {
+    esp::Guid created_id{};
+    ok = RunCustomCollectionSpec(session, options, options.open_collection,
+                                 open_ptr, created_id);
+    if (ok && options.enum_ids) {
+      int id_count = 0;
+      std::vector<esp::Guid> ids;
+      if (!session.EnumerateCollectionIds(
+              static_cast<int>(options.collection_lifetime), id_count, &ids)) {
+        ok = false;
+      }
+    }
+  } else {
+    ok = extended ? session.ExerciseCollectionsExtended(
+                        static_cast<int>(options.collection_lifetime),
+                        options.enum_ids || options.collection_lifetime_set,
+                        options.open_collection || open_ptr != nullptr,
+                        open_ptr, options.collection_type)
+                  : session.ExerciseCollections();
+  }
   const esp::EspResult hr = ok ? esp::kOk : LastSessionError(session);
   if (options.json) {
     LogSteps(session);
@@ -3167,6 +3532,16 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
   if (!ResolveReattachClientGuid(options, reattach_id, has_reattach,
                                  reattach_err)) {
     return FailUsage(reattach_err);
+  }
+
+  const bool custom_ctx = HasCustomContextCliOptions(options);
+  CliContextUpdateStorage custom_storage;
+  if (custom_ctx) {
+    std::string ctx_err;
+    if (!BuildCliContextUpdate(options, options.context_remove, custom_storage,
+                               ctx_err)) {
+      return FailUsage(ctx_err);
+    }
   }
 
   esp::EspSession session(api);
@@ -3191,7 +3566,16 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
   }
 
   bool ok = false;
-  if (has_reattach && options.context_enum && !options.context_set) {
+  if (custom_ctx) {
+    ok = session.SetClientContextKey(custom_storage.update);
+    if (ok && (options.context_enum ||
+               custom_storage.update.operation != esp::kContextKeyOpDelete)) {
+      int count = 0;
+      if (!session.EnumerateClientContextKeys(count)) {
+        ok = false;
+      }
+    }
+  } else if (has_reattach && options.context_enum && !options.context_set) {
     int count = 0;
     ok = session.EnumerateClientContextKeys(count);
   } else {
@@ -3597,16 +3981,30 @@ void PopulateIpcRequestOptions(const Options& src,
   dst.state_callback = src.state_callback;
   dst.context_key = src.context_key;
   dst.context_value = src.context_value;
+  dst.context_value_type = src.context_value_type;
+  dst.context_op = src.context_op;
+  dst.context_transform = src.context_transform;
   dst.context_lifetime = src.context_lifetime;
+  dst.queue_guid = src.queue_guid;
+  dst.collection_add = src.collection_add;
+  dst.collection_remove = src.collection_remove;
   dst.duration_ms = src.duration_ms;
   dst.max_notifications = src.max_notifications;
   dst.collection_type = src.collection_type;
   dst.collection_lifetime = src.collection_lifetime;
+  dst.collection_string_flags = src.collection_string_flags;
+  dst.max_workers = src.max_workers;
+  dst.queue_buffers = src.queue_buffers;
   dst.duration_set = src.duration_set;
   dst.max_notifications_set = src.max_notifications_set;
   dst.collection_type_set = src.collection_type_set;
   dst.lifetime_set = src.lifetime_set;
   dst.collection_lifetime_set = src.collection_lifetime_set;
+  dst.collection_string_flags_set = src.collection_string_flags_set;
+  dst.no_pattern_match = src.no_pattern_match;
+  dst.case_sensitive = src.case_sensitive;
+  dst.max_workers_set = src.max_workers_set;
+  dst.queue_buffers_set = src.queue_buffers_set;
   dst.client_name_set = src.client_name_set;
   dst.pattern_set = src.pattern_set;
   dst.input_set = src.input_set;
@@ -3708,9 +4106,10 @@ void PopulateIpcRequestOptions(const Options& src,
   if (options.positional.empty()) {
     return FailUsage(
         "ipc requires a subcommand: ping|status|exports|connect|rules|"
-        "persist-rules|enum-rules|remove-rules|monitor|clients|queues|"
-        "open-queue|unregister|refs|query|collections|context|capabilities|"
-        "trust|exercise|call-one|match-pattern");
+        "persist-rules|enum-rules|remove-rules|enable-rule|disable-rule|"
+        "delete-rule|monitor|clients|queues|open-queue|unregister|refs|query|"
+        "collections|context|capabilities|trust|exercise|call-one|"
+        "match-pattern");
   }
   const std::string& sub = options.positional[0];
   const auto mapped = MapIpcSubcommand(sub);
@@ -3858,6 +4257,12 @@ void PopulateIpcRequestOptions(const Options& src,
       return FailUsage("--collection-id is not a valid GUID");
     }
   }
+  if (!options.queue_guid.empty()) {
+    esp::Guid parsed_queue{};
+    if (!ParseGuidText(options.queue_guid, parsed_queue)) {
+      return FailUsage("--queue-guid is not a valid GUID");
+    }
+  }
 
   if (!options.state_callback.empty()) {
     std::uint8_t mem = 0;
@@ -3961,6 +4366,14 @@ void PopulateIpcRequestOptions(const Options& src,
     }
   }
   if (cmd == "context" || cmd == "open-queue") {
+    if (cmd == "context" && HasCustomContextCliOptions(options)) {
+      CliContextUpdateStorage tmp_storage;
+      std::string ctx_err;
+      if (!BuildCliContextUpdate(options, options.context_remove, tmp_storage,
+                                 ctx_err)) {
+        return FailUsage(ctx_err);
+      }
+    }
     if (cmd == "open-queue" && !options.positional.empty()) {
       esp::Guid qid{};
       if (!ParseGuidText(options.positional[0], qid)) {

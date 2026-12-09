@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<esptool>
+  <client name="esptool-deny-virus" altitude="820350"/>
+  <rules>
+    <rule name="deny-file-create-virus" event="FoCreate" eventType="2000"
+          lifetime="transient" action="deny" disposition="virus">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool-deny\virus_target.txt"/>
+    </rule>
+  </rules>
+</esptool>

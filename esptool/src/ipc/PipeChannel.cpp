@@ -3,6 +3,7 @@
 #include <Windows.h>
 #include <sddl.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -24,7 +25,9 @@ constexpr std::size_t kStandbyInstanceCount = 12;
 constexpr DWORD kBusyWaitMs = 1000;
 constexpr int kConnectAttempts = 5;
 constexpr wchar_t kLocalPipePrefix[] = L"\\\\.\\pipe\\";
-constexpr std::uint32_t kStructuredWireVersion = 1u;
+constexpr std::uint32_t kStructuredWireVersionV1 = 1u;
+constexpr std::uint32_t kStructuredWireVersion = 2u;
+constexpr std::uint32_t kMaxStringVectorItems = 4096u;
 
 inline void FreeLocalBuffer(HLOCAL mem) noexcept { LocalFree(mem); }
 using ScopedLocalBuffer = UniqueCloser<HLOCAL, FreeLocalBuffer>;
@@ -142,6 +145,59 @@ void UnpackOptionFlags(std::uint32_t f, IpcRequestOptions& o) noexcept {
   o.allow_zero = bit(30);
 }
 
+void AppendStringVector(std::vector<std::byte>& out,
+                        const std::vector<std::string>& items) {
+  const std::uint32_t count = static_cast<std::uint32_t>(
+      std::min<std::size_t>(items.size(), kMaxStringVectorItems));
+  AppendUint32(out, count);
+  for (std::uint32_t i = 0; i < count; ++i) {
+    AppendString(out, items[i]);
+  }
+}
+
+[[nodiscard]] bool ReadStringVector(std::span<const std::byte>& remaining,
+                                    std::vector<std::string>& out) {
+  out.clear();
+  const auto count = ReadUint32(remaining);
+  if (!count || *count > kMaxStringVectorItems) {
+    return false;
+  }
+  out.reserve(*count);
+  for (std::uint32_t i = 0; i < *count; ++i) {
+    std::string item;
+    if (!ReadString(remaining, item)) {
+      return false;
+    }
+    out.push_back(std::move(item));
+  }
+  return true;
+}
+
+[[nodiscard]] std::uint32_t PackOptionFlags2(
+    const IpcRequestOptions& o) noexcept {
+  std::uint32_t f = 0;
+  auto set_bit = [&](unsigned bit, bool v) {
+    if (v) {
+      f |= (1u << bit);
+    }
+  };
+  set_bit(0, o.collection_string_flags_set);
+  set_bit(1, o.no_pattern_match);
+  set_bit(2, o.case_sensitive);
+  set_bit(3, o.max_workers_set);
+  set_bit(4, o.queue_buffers_set);
+  return f;
+}
+
+void UnpackOptionFlags2(std::uint32_t f, IpcRequestOptions& o) noexcept {
+  auto bit = [&](unsigned b) noexcept -> bool { return (f & (1u << b)) != 0u; };
+  o.collection_string_flags_set = bit(0);
+  o.no_pattern_match = bit(1);
+  o.case_sensitive = bit(2);
+  o.max_workers_set = bit(3);
+  o.queue_buffers_set = bit(4);
+}
+
 void EncodeStructuredBody(const Request& req, std::vector<std::byte>& body) {
   const IpcRequestOptions& o = req.options;
   AppendUint32(body, kStructuredWireVersion);
@@ -179,6 +235,17 @@ void EncodeStructuredBody(const Request& req, std::vector<std::byte>& body) {
   AppendString(body, o.context_key);
   AppendString(body, o.context_value);
   AppendString(body, o.context_lifetime);
+  // Wire v2 extensions (G-16/G-17/G-18):
+  AppendUint32(body, PackOptionFlags2(o));
+  AppendUint32(body, o.collection_string_flags);
+  AppendUint32(body, o.max_workers);
+  AppendUint32(body, o.queue_buffers);
+  AppendString(body, o.context_value_type);
+  AppendString(body, o.context_op);
+  AppendString(body, o.context_transform);
+  AppendString(body, o.queue_guid);
+  AppendStringVector(body, o.collection_add);
+  AppendStringVector(body, o.collection_remove);
 }
 
 [[nodiscard]] bool DecodeStructuredBody(std::span<const std::byte> raw,
@@ -190,8 +257,9 @@ void EncodeStructuredBody(const Request& req, std::vector<std::byte>& body) {
   const auto max_n = ReadUint32(rem);
   const auto ctype = ReadUint32(rem);
   const auto clife = ReadUint32(rem);
-  if (!ver || *ver != kStructuredWireVersion || !flags || !dur || !max_n ||
-      !ctype || !clife) {
+  if (!ver ||
+      (*ver != kStructuredWireVersionV1 && *ver != kStructuredWireVersion) ||
+      !flags || !dur || !max_n || !ctype || !clife) {
     return false;
   }
   out.has_options = true;
@@ -203,23 +271,44 @@ void EncodeStructuredBody(const Request& req, std::vector<std::byte>& body) {
   o.collection_type = *ctype;
   o.collection_lifetime = *clife;
 
-  return ReadString(rem, out.payload) && ReadString(rem, o.guid) &&
-         ReadString(rem, o.collection_id) && ReadString(rem, o.mvi_guid) &&
-         ReadString(rem, o.client_name) && ReadString(rem, o.altitude) &&
-         ReadString(rem, o.kind) && ReadString(rem, o.pid) &&
-         ReadString(rem, o.tid) && ReadString(rem, o.path) &&
-         ReadString(rem, o.file_id) && ReadString(rem, o.volume) &&
-         ReadString(rem, o.stream) && ReadString(rem, o.object_name) &&
-         ReadString(rem, o.event_id) && ReadString(rem, o.properties) &&
-         ReadString(rem, o.supported) && ReadString(rem, o.event_filter) &&
-         ReadString(rem, o.pattern) && ReadString(rem, o.pattern_input) &&
-         ReadString(rem, o.rule_id) && ReadString(rem, o.remove_rule) &&
-         ReadString(rem, o.enable_rule) && ReadString(rem, o.disable_rule) &&
-         ReadString(rem, o.state_callback) &&
-         ReadString(rem, o.call_one_target) &&
-         ReadString(rem, o.context_key) &&
-         ReadString(rem, o.context_value) &&
-         ReadString(rem, o.context_lifetime) && rem.empty();
+  if (!(ReadString(rem, out.payload) && ReadString(rem, o.guid) &&
+        ReadString(rem, o.collection_id) && ReadString(rem, o.mvi_guid) &&
+        ReadString(rem, o.client_name) && ReadString(rem, o.altitude) &&
+        ReadString(rem, o.kind) && ReadString(rem, o.pid) &&
+        ReadString(rem, o.tid) && ReadString(rem, o.path) &&
+        ReadString(rem, o.file_id) && ReadString(rem, o.volume) &&
+        ReadString(rem, o.stream) && ReadString(rem, o.object_name) &&
+        ReadString(rem, o.event_id) && ReadString(rem, o.properties) &&
+        ReadString(rem, o.supported) && ReadString(rem, o.event_filter) &&
+        ReadString(rem, o.pattern) && ReadString(rem, o.pattern_input) &&
+        ReadString(rem, o.rule_id) && ReadString(rem, o.remove_rule) &&
+        ReadString(rem, o.enable_rule) && ReadString(rem, o.disable_rule) &&
+        ReadString(rem, o.state_callback) &&
+        ReadString(rem, o.call_one_target) && ReadString(rem, o.context_key) &&
+        ReadString(rem, o.context_value) &&
+        ReadString(rem, o.context_lifetime))) {
+    return false;
+  }
+  if (*ver == kStructuredWireVersionV1) {
+    return rem.empty();
+  }
+  const auto flags2 = ReadUint32(rem);
+  const auto sflags = ReadUint32(rem);
+  const auto max_w = ReadUint32(rem);
+  const auto qbufs = ReadUint32(rem);
+  if (!flags2 || !sflags || !max_w || !qbufs) {
+    return false;
+  }
+  UnpackOptionFlags2(*flags2, o);
+  o.collection_string_flags = *sflags;
+  o.max_workers = *max_w;
+  o.queue_buffers = *qbufs;
+  return ReadString(rem, o.context_value_type) &&
+         ReadString(rem, o.context_op) &&
+         ReadString(rem, o.context_transform) &&
+         ReadString(rem, o.queue_guid) &&
+         ReadStringVector(rem, o.collection_add) &&
+         ReadStringVector(rem, o.collection_remove) && rem.empty();
 }
 
 using text::Win32Message;

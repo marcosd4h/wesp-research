@@ -108,6 +108,40 @@ namespace {
   }
 }
 
+[[nodiscard]] bool ParseSignedInt64(std::string_view raw,
+                                    std::int64_t& out) noexcept {
+  std::string_view s = text::Trim(raw);
+  if (s.empty()) {
+    return false;
+  }
+  if (s.front() == '-') {
+    s.remove_prefix(1);
+    std::uint64_t mag = 0;
+    if (!text::ParseUnsigned(s, mag)) {
+      return false;
+    }
+    constexpr std::uint64_t kAbsMin = 0x8000000000000000ULL;
+    if (mag > kAbsMin) {
+      return false;
+    }
+    if (mag == kAbsMin) {
+      out = std::numeric_limits<std::int64_t>::min();
+    } else {
+      out = -static_cast<std::int64_t>(mag);
+    }
+    return true;
+  }
+  if (s.front() == '+') {
+    s.remove_prefix(1);
+  }
+  std::uint64_t parsed = 0;
+  if (!text::ParseUnsigned(s, parsed)) {
+    return false;
+  }
+  out = static_cast<std::int64_t>(parsed);
+  return true;
+}
+
 [[nodiscard]] bool ParseHexBytes(std::string_view text,
                                  std::vector<std::uint8_t>& out) {
   out.clear();
@@ -596,6 +630,87 @@ bool EspSession::QueryKind(std::string_view kind, EventObject view,
   return Succeeded(result);
 }
 
+bool EspSession::CreateCollectionRaw(const EspCollectionDescriptorRaw& desc,
+                                     Collection& out) {
+  const auto create_fn =
+      RequireTyped<CreateCollectionFn>("EspCreateCollection");
+  if (create_fn == nullptr || !client_handle_) {
+    return false;
+  }
+  EspCollectionDescriptorRaw copy = desc;
+  if (!Adopt("EspCreateCollection", out, [&](void** slot) {
+        return create_fn(AsSharedWrapper(client_handle_), &copy, slot);
+      })) {
+    return false;
+  }
+  collections_.push_back(out);
+  return true;
+}
+
+bool EspSession::GetCollectionId(Collection collection, Guid& out_id) {
+  out_id = Guid{};
+  const auto fn = RequireTyped<GetCollectionIdFn>("EspGetCollectionId");
+  if (fn == nullptr || !collection) {
+    return false;
+  }
+  const EspResult result = fn(AsSharedWrapper(collection), &out_id);
+  Record("EspGetCollectionId", result);
+  if (Succeeded(result) && !quiet_output_) {
+    const auto bytes = std::bit_cast<std::array<std::uint8_t, 16>>(out_id);
+    std::printf("collection-id %s\n", text::FormatGuid(bytes).c_str());
+  }
+  return Succeeded(result);
+}
+
+bool EspSession::EnumerateCollectionEntries(
+    Collection collection, std::uint32_t collection_type_hint) {
+  decoded_collection_entries_.clear();
+  const auto fn = RequireTyped<EnumerateCollectionEntriesFn>(
+      "EspEnumerateCollectionEntries");
+  if (fn == nullptr || !collection) {
+    return false;
+  }
+  std::uint32_t eff_type = collection_type_hint;
+  if (eff_type < kCollectionTypeInteger || eff_type > kCollectionTypeBinary) {
+    if (const auto type_fn =
+            RequireTyped<GetCollectionTypeFn>("EspGetCollectionType")) {
+      int queried_type = 0;
+      const EspResult type_res =
+          type_fn(AsSharedWrapper(collection), &queried_type);
+      Record("EspGetCollectionType", type_res);
+      if (Succeeded(type_res) &&
+          queried_type >= static_cast<int>(kCollectionTypeInteger) &&
+          queried_type <= static_cast<int>(kCollectionTypeBinary)) {
+        eff_type = static_cast<std::uint32_t>(queried_type);
+      }
+    }
+  }
+  if (eff_type < kCollectionTypeInteger || eff_type > kCollectionTypeBinary) {
+    eff_type = kCollectionTypeString;
+  }
+  int count = 0;
+  void* raw_entries = nullptr;
+  const EspResult enum_res =
+      fn(AsSharedWrapper(collection), &count, &raw_entries);
+  UniqueEspBuffer entries = AdoptEspBuffer(raw_entries);
+  Record("EspEnumerateCollectionEntries", enum_res);
+  if (!quiet_output_) {
+    std::printf("collection-entries %d\n", count);
+  }
+  if (Succeeded(enum_res) && entries != nullptr && count > 0) {
+    decoded_collection_entries_ = DecodeCollectionEntries(
+        entries.get(), static_cast<std::uint32_t>(count), eff_type);
+    if (!quiet_output_) {
+      for (std::size_t idx = 0; idx < decoded_collection_entries_.size();
+           ++idx) {
+        std::printf("collection-entry[%zu] %s\n", idx,
+                    decoded_collection_entries_[idx].formatted_value.c_str());
+      }
+    }
+  }
+  return Succeeded(enum_res);
+}
+
 bool EspSession::OpenNamedCollection(const Guid& id, Collection& out) {
   const auto fn = RequireTyped<OpenCollectionFn>("EspOpenCollection");
   if (fn == nullptr || !client_handle_ || IsNull(id)) {
@@ -798,6 +913,7 @@ bool EspSession::InstallDocumentCollections(
   bool all_ok = true;
   for (const model::CollectionSpec& spec : document.collections) {
     Collection collection;
+    std::uint32_t effective_type = spec.type;
     if (spec.open) {
       if (!spec.hasGuid || IsNull(spec.guid)) {
         Warn("open collection requires a guid");
@@ -808,9 +924,27 @@ bool EspSession::InstallDocumentCollections(
         all_ok = false;
         continue;
       }
+      if (const auto type_fn =
+              RequireTyped<GetCollectionTypeFn>("EspGetCollectionType")) {
+        int queried_type = 0;
+        const EspResult type_res =
+            type_fn(AsSharedWrapper(collection), &queried_type);
+        if (Succeeded(type_res) &&
+            queried_type >= static_cast<int>(kCollectionTypeInteger) &&
+            queried_type <= static_cast<int>(kCollectionTypeBinary)) {
+          effective_type = static_cast<std::uint32_t>(queried_type);
+        }
+      }
     } else {
+      std::uint32_t eff_string_flags = spec.stringFlags;
+      if (!spec.hasStringFlags) {
+        eff_string_flags =
+            (spec.stringFlags & kCollectionStringFlagCaseSensitive) |
+            (spec.supportPatternMatch ? kCollectionStringFlagSupportPatternMatch
+                                      : kCollectionStringFlagsNone);
+      }
       EspCollectionDescriptorRaw desc = MakeCollectionDescriptor(
-          spec.type, spec.lifetime, spec.stringFlags);
+          spec.type, spec.lifetime, eff_string_flags);
       if (spec.hasGuid) {
         desc.id = spec.guid;
       }
@@ -821,66 +955,113 @@ bool EspSession::InstallDocumentCollections(
         continue;
       }
       collections_.push_back(collection);
-      for (const std::string& entry_text : spec.entries) {
-        if (spec.type == kCollectionTypeInteger) {
-          std::uint64_t parsed = 0;
-          if (!text::ParseUnsigned(entry_text, parsed)) {
-            Warn("integer collection entry is not a number");
+    }
+
+    // Build unified entry updates from entryUpdates (G-11) or legacy entries[].
+    std::vector<model::CollectionEntrySpec> updates;
+    if (!spec.entryUpdates.empty()) {
+      updates = spec.entryUpdates;
+    } else if (!spec.entries.empty()) {
+      updates.reserve(spec.entries.size());
+      for (const std::string& e : spec.entries) {
+        updates.push_back(model::CollectionEntrySpec{e, kCollectionUpdateAdd});
+      }
+    }
+
+    if (updates.empty()) {
+      if (spec.removeAllExisting && !ClearCollectionEntries(collection)) {
+        all_ok = false;
+      }
+    } else {
+      const std::uint32_t update_flags =
+          spec.removeAllExisting ? kCollectionUpdateFlagRemoveAllExisting
+                                 : kCollectionUpdateFlagNone;
+      if (effective_type == kCollectionTypeInteger) {
+        std::vector<CollectionIntegerUpdateEntry> batch;
+        batch.reserve(updates.size());
+        for (const model::CollectionEntrySpec& item : updates) {
+          std::int64_t parsed = 0;
+          if (!ParseSignedInt64(item.value, parsed)) {
+            Warn("integer collection entry is not a signed 64-bit integer");
             all_ok = false;
             continue;
           }
+          const std::uint32_t op =
+              (item.op == kCollectionUpdateRemove) ? kCollectionUpdateRemove
+                                                   : kCollectionUpdateAdd;
           CollectionIntegerUpdateEntry entry{};
-          entry.value = static_cast<std::int64_t>(parsed);
-          integer_entries_.push_back(entry);
+          entry.operation = op;
+          entry.value = parsed;
+          batch.push_back(entry);
+        }
+        if (!batch.empty()) {
           const EspResult update_result = update_fn(
-              AsSharedWrapper(collection), kCollectionUpdateFlagNone, 1,
-              &integer_entries_.back());
+              AsSharedWrapper(collection), update_flags,
+              static_cast<std::uint32_t>(batch.size()), batch.data());
           Record("EspUpdateCollection", update_result);
           if (Failed(update_result)) {
             all_ok = false;
           }
-        } else if (spec.type == kCollectionTypeBinary) {
+        }
+      } else if (effective_type == kCollectionTypeBinary) {
+        std::vector<CollectionBinaryUpdateEntry> batch;
+        batch.reserve(updates.size());
+        for (const model::CollectionEntrySpec& item : updates) {
           std::vector<std::uint8_t> bytes;
-          if (!ParseBinaryCollectionEntry(entry_text, bytes) || bytes.empty()) {
+          if (!ParseBinaryCollectionEntry(item.value, bytes) || bytes.empty()) {
             Warn("binary collection entry is not hex or IP");
             all_ok = false;
             continue;
           }
+          const std::uint32_t op =
+              (item.op == kCollectionUpdateRemove) ? kCollectionUpdateRemove
+                                                   : kCollectionUpdateAdd;
           binary_storage_.push_back(std::move(bytes));
           CollectionBinaryUpdateEntry entry{};
+          entry.operation = op;
           entry.byte_count =
               static_cast<std::uint32_t>(binary_storage_.back().size());
           entry.data = binary_storage_.back().data();
-          binary_entries_.push_back(entry);
+          batch.push_back(entry);
+        }
+        if (!batch.empty()) {
           const EspResult update_result = update_fn(
-              AsSharedWrapper(collection), kCollectionUpdateFlagNone, 1,
-              &binary_entries_.back());
+              AsSharedWrapper(collection), update_flags,
+              static_cast<std::uint32_t>(batch.size()), batch.data());
           Record("EspUpdateCollection", update_result);
           if (Failed(update_result)) {
             all_ok = false;
           }
-        } else {
-          const std::wstring expanded = ExpandFilterValue(entry_text);
+        }
+      } else {
+        std::vector<CollectionUpdateEntry> batch;
+        batch.reserve(updates.size());
+        for (const model::CollectionEntrySpec& item : updates) {
+          const std::wstring expanded = ExpandFilterValue(item.value);
           if (expanded.empty()) {
             Warn("string collection entry is empty");
             all_ok = false;
             continue;
           }
-          filter_strings_.push_back(expanded);
-          CollectionUpdateEntry entry{};
-          entry.operation = kCollectionUpdateAdd;
-          const std::uint64_t bytes =
-              filter_strings_.back().size() * sizeof(wchar_t);
+          const std::uint64_t bytes = expanded.size() * sizeof(wchar_t);
           if (bytes == 0 || bytes > kMaxUtf16Bytes) {
             all_ok = false;
             continue;
           }
+          const std::uint32_t op =
+              (item.op == kCollectionUpdateRemove) ? kCollectionUpdateRemove
+                                                   : kCollectionUpdateAdd;
+          filter_strings_.push_back(expanded);
+          CollectionUpdateEntry entry{};
+          entry.operation = op;
           entry.utf16_bytes = static_cast<std::uint16_t>(bytes);
           entry.text = filter_strings_.back().c_str();
-          collection_entries_.push_back(entry);
+          batch.push_back(entry);
+        }
+        if (!batch.empty()) {
           const EspResult update_result = update_fn(
-              AsSharedWrapper(collection), kCollectionUpdateFlagNone, 1,
-              &collection_entries_.back());
+              AsSharedWrapper(collection), update_flags,
+              static_cast<std::uint32_t>(batch.size()), batch.data());
           Record("EspUpdateCollection", update_result);
           if (Failed(update_result)) {
             all_ok = false;
@@ -888,9 +1069,10 @@ bool EspSession::InstallDocumentCollections(
         }
       }
     }
+
     if (collection && !spec.name.empty()) {
       named_collections_.emplace_back(spec.name, collection);
-      named_collection_types_.emplace_back(spec.name, spec.type);
+      named_collection_types_.emplace_back(spec.name, effective_type);
     }
   }
   return all_ok;
@@ -901,21 +1083,20 @@ bool EspSession::ExerciseCollectionsExtended(int lifetime, bool enum_ids,
                                              std::uint32_t create_type) {
   decoded_collection_entries_.clear();
   enumerated_collection_ids_.clear();
+  const std::uint32_t eff_lifetime =
+      (lifetime >= static_cast<int>(kCollectionLifetimeMin) &&
+       lifetime <= static_cast<int>(kCollectionLifetimeMax))
+          ? static_cast<std::uint32_t>(lifetime)
+          : kCollectionLifetimeClientSession;
   Collection created{};
   if (create_type == kCollectionTypeInteger) {
     const EspCollectionDescriptorRaw desc =
-        MakeCollectionDescriptor(kCollectionTypeInteger);
-    const auto create_fn =
-        RequireTyped<CreateCollectionFn>("EspCreateCollection");
+        MakeCollectionDescriptor(kCollectionTypeInteger, eff_lifetime);
     const auto update_fn =
         RequireTyped<UpdateCollectionFn>("EspUpdateCollection");
-    if (create_fn == nullptr || update_fn == nullptr || !client_handle_ ||
-        !Adopt("EspCreateCollection", created, [&](void** slot) {
-          return create_fn(AsSharedWrapper(client_handle_), &desc, slot);
-        })) {
+    if (update_fn == nullptr || !CreateCollectionRaw(desc, created)) {
       return false;
     }
-    collections_.push_back(created);
     CollectionIntegerUpdateEntry entry{};
     entry.value = 42;
     integer_entries_.push_back(entry);
@@ -928,18 +1109,12 @@ bool EspSession::ExerciseCollectionsExtended(int lifetime, bool enum_ids,
     }
   } else if (create_type == kCollectionTypeBinary) {
     const EspCollectionDescriptorRaw desc =
-        MakeCollectionDescriptor(kCollectionTypeBinary);
-    const auto create_fn =
-        RequireTyped<CreateCollectionFn>("EspCreateCollection");
+        MakeCollectionDescriptor(kCollectionTypeBinary, eff_lifetime);
     const auto update_fn =
         RequireTyped<UpdateCollectionFn>("EspUpdateCollection");
-    if (create_fn == nullptr || update_fn == nullptr || !client_handle_ ||
-        !Adopt("EspCreateCollection", created, [&](void** slot) {
-          return create_fn(AsSharedWrapper(client_handle_), &desc, slot);
-        })) {
+    if (update_fn == nullptr || !CreateCollectionRaw(desc, created)) {
       return false;
     }
-    collections_.push_back(created);
     binary_storage_.push_back({0x65, 0x73, 0x70});
     CollectionBinaryUpdateEntry entry{};
     entry.byte_count =
@@ -953,9 +1128,29 @@ bool EspSession::ExerciseCollectionsExtended(int lifetime, bool enum_ids,
     if (Failed(update_result)) {
       return false;
     }
-  } else if (!CreateStringCollection(L"esptool-collection-entry", created) ||
-             !created) {
-    return false;
+  } else {
+    const EspCollectionDescriptorRaw desc = MakeCollectionDescriptor(
+        kCollectionTypeString, eff_lifetime,
+        kCollectionStringFlagSupportPatternMatch);
+    const auto update_fn =
+        RequireTyped<UpdateCollectionFn>("EspUpdateCollection");
+    if (update_fn == nullptr || !CreateCollectionRaw(desc, created)) {
+      return false;
+    }
+    filter_strings_.emplace_back(L"esptool-collection-entry");
+    CollectionUpdateEntry entry{};
+    entry.operation = kCollectionUpdateAdd;
+    entry.utf16_bytes = static_cast<std::uint16_t>(
+        filter_strings_.back().size() * sizeof(wchar_t));
+    entry.text = filter_strings_.back().c_str();
+    collection_entries_.push_back(entry);
+    const EspResult update_result = update_fn(
+        AsSharedWrapper(created), kCollectionUpdateFlagNone, 1,
+        &collection_entries_.back());
+    Record("EspUpdateCollection", update_result);
+    if (Failed(update_result)) {
+      return false;
+    }
   }
   Guid created_id{};
   if (const auto fn = RequireTyped<GetCollectionIdFn>("EspGetCollectionId")) {

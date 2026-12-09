@@ -1,5 +1,5 @@
 {
-  "count": 152,
+  "count": 177,
   "rules": [
     {
       "file": "action_allow_with_notify_queue.xml",
@@ -121,6 +121,24 @@
     {
       "file": "deny_file_create.xml",
       "sha256": "d55ab2c7de5fa7c92ff2b180887d6faba69c5a2fb888f9afa5d7fe0c411f97f3",
+      "event_types": [
+        2000
+      ],
+      "ctors": [
+        6
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        5
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "deny_file_create_virus.xml",
+      "sha256": "cb2ffde22253a17926e2077bab827053d8d9b8b2b4becfbf5d7334c921cbe9dc",
       "event_types": [
         2000
       ],
@@ -421,6 +439,43 @@
       "negative_control": true
     },
     {
+      "file": "filter_bind_property_process_self.xml",
+      "sha256": "ff555098f4ef689e727380d8c4804423b58122011ed11c5d1fc1ed5797cd267f",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_collection_signed_int64_and_literal_string.xml",
+      "sha256": "cd19e60cf7ed2c9a6589644132adb2d7e5099ad589cfb848ce54cece358be533",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        3,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
       "file": "filter_comparand_binary_writebuffer.xml",
       "sha256": "4f050711afed55447c18b8c8dd592c708d2374c8e3d350872a3b4183114a3cb6",
       "event_types": [
@@ -481,8 +536,48 @@
       "negative_control": true
     },
     {
+      "file": "filter_comparand_ea_list_subop.xml",
+      "sha256": "453777a6c7f13ea241c6bec0b0e502c9e10a38cdccf03b5e1cbb06684fc69e6e",
+      "event_types": [
+        3006
+      ],
+      "ctors": [
+        0,
+        6
+      ],
+      "comparands": [
+        4,
+        7
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
       "file": "filter_comparand_ecp_list.xml",
       "sha256": "7960a21431254b3c6bd56c69eef21db99308aa66d3fdf55a410ca5e1abdde84b",
+      "event_types": [
+        2000
+      ],
+      "ctors": [
+        0,
+        6
+      ],
+      "comparands": [
+        4,
+        8
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_comparand_ecp_list_subop.xml",
+      "sha256": "4e901b4d662b1c0486c6bea86fd33fc2bfe4ab73d46d474694c74210081ee44a",
       "event_types": [
         2000
       ],
@@ -512,6 +607,27 @@
       "comparands": [
         3,
         4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_comparand_mbi_subops.xml",
+      "sha256": "c3505db65af4c9056737562a54948201929d6269018f93551df1a8273ec11f5f",
+      "event_types": [
+        1002
+      ],
+      "ctors": [
+        0,
+        10
+      ],
+      "comparands": [
+        4,
+        14,
+        17
       ],
       "actions": [
         1
@@ -621,6 +737,26 @@
       "negative_control": true
     },
     {
+      "file": "filter_comparand_sd_subops.xml",
+      "sha256": "60b5e99130695e662699a6eb862706096c501351456907bd8936513b86c42d81",
+      "event_types": [
+        2001
+      ],
+      "ctors": [
+        5,
+        6
+      ],
+      "comparands": [
+        4,
+        18
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
       "file": "filter_comparand_security_descriptor.xml",
       "sha256": "599f91111e8f3baf7a436728c115622005205cc6505b77e09cee3001cf9af7b4",
       "event_types": [
@@ -693,6 +829,68 @@
       "comparands": [
         4,
         13
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_comparand_token_subops.xml",
+      "sha256": "48e0ebbe80e0f9a61551853003f15225fe8207655052ac465a08a69351e56142",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10,
+        12
+      ],
+      "comparands": [
+        4,
+        12,
+        13
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_file_attributes_bitwise_ops.xml",
+      "sha256": "602ad24458fef65b54d902287875b6f4b6c493bfa71cf8f63e43082e5f5d4206",
+      "event_types": [
+        2001
+      ],
+      "ctors": [
+        5,
+        6
+      ],
+      "comparands": [
+        3,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_fo_create_access_state_subject_token.xml",
+      "sha256": "9e886ceecb8be8b4cdd1545b8826ad7cf70b8a6e7b3ad3b49bd427db79d3ad76",
+      "event_types": [
+        2000
+      ],
+      "ctors": [
+        0,
+        6,
+        12
+      ],
+      "comparands": [
+        3,
+        4
       ],
       "actions": [
         1
@@ -777,6 +975,89 @@
       "negative_control": true
     },
     {
+      "file": "filter_fo_open_io_base_slots.xml",
+      "sha256": "d52c98bc927d5177f4d47fa9b64211965149619404a9f03887b9a25e017fa632",
+      "event_types": [
+        2001
+      ],
+      "ctors": [
+        0,
+        6
+      ],
+      "comparands": [
+        2,
+        3,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_fo_open_skip_if_absent.xml",
+      "sha256": "378f292c880feb1fb04473389d3d122874f51fd9490cd2f27efcd1502179b337",
+      "event_types": [
+        2001
+      ],
+      "ctors": [
+        6,
+        16
+      ],
+      "comparands": [
+        3,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_fo_write_byterange_bind_ops.xml",
+      "sha256": "ddaa13aa520197b4b647c70d3316d075073266dd781fff3eb456b0f2a2ceaf71",
+      "event_types": [
+        2003
+      ],
+      "ctors": [
+        0,
+        6
+      ],
+      "comparands": [
+        3,
+        4,
+        9
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_fo_write_io_base_slots.xml",
+      "sha256": "318cba73373804d142df8ad85193c11fb9a3fb2812d18b79426595795cf45927",
+      "event_types": [
+        2003
+      ],
+      "ctors": [
+        0,
+        6
+      ],
+      "comparands": [
+        2,
+        3,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
       "file": "filter_ktm_commit_ktm.xml",
       "sha256": "9ae43357292e77ed73efd46e186c92502ad74254c9164988794c707ab3ddf7f4",
       "event_types": [
@@ -851,6 +1132,63 @@
       "negative_control": true
     },
     {
+      "file": "filter_ob_create_process_parent.xml",
+      "sha256": "e12a8f54ef7183f9b493c61db13456502d4b995d164850d23a9601cc7f6eaaec",
+      "event_types": [
+        8000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_ob_dup_process_parent.xml",
+      "sha256": "66411047bea0541489db3470d06920bac04b36bdcfde8e777e1b78be3e199554",
+      "event_types": [
+        8001
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_pipe_create_access_state_subject_token.xml",
+      "sha256": "d6043ae51362d58ea3eb2adfe6bf274a69d32107e302fa8551656aeabe64f0e5",
+      "event_types": [
+        5000
+      ],
+      "ctors": [
+        0,
+        12,
+        14
+      ],
+      "comparands": [
+        3,
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
       "file": "filter_pipe_create_pipe.xml",
       "sha256": "bdd949363cda0871d586a46ebd6351f98a91d9442e8216c592ca309e4ddbb054",
       "event_types": [
@@ -858,6 +1196,24 @@
       ],
       "ctors": [
         14
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_ancestors.xml",
+      "sha256": "627d3611907f8a46486ff3036924f941a42ff07dedaed1e6cb8c6cb04eeeb49a",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
       ],
       "comparands": [
         4
@@ -1015,6 +1371,43 @@
         10
       ],
       "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_parent_chain.xml",
+      "sha256": "cab888acf42ae9a6108508d321083c56cac5a15c33000a8781392b936c67e9a9",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
+      "file": "filter_process_create_parent_depth2.xml",
+      "sha256": "adbb506a8869bd47954e8d86a0f9f4a83d041ec3da362dcd4d865d650be92a40",
+      "event_types": [
+        1000
+      ],
+      "ctors": [
+        10
+      ],
+      "comparands": [
+        3,
         4
       ],
       "actions": [
@@ -1322,6 +1715,25 @@
       "negative_control": true
     },
     {
+      "file": "filter_reg_open_actor_parent.xml",
+      "sha256": "c5f9ad854c99459474bb7544447e976cdf6c9bccb07a123bbd868c686e57e622",
+      "event_types": [
+        7001
+      ],
+      "ctors": [
+        8,
+        10
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": true
+    },
+    {
       "file": "filter_thread_create_thread.xml",
       "sha256": "a3b3d316e04292dea1fe41a5ac5dbdcd7b5615e6900ea0f41484e5be474f82a7",
       "event_types": [
@@ -1434,6 +1846,24 @@
       "negative_control": true
     },
     {
+      "file": "fixture_skip_if_absent_pipe_rejected.xml",
+      "sha256": "20eedcab632c5c4e22cd1703e9ca731341eade8bb32102839be8f3e257474912",
+      "event_types": [
+        5000
+      ],
+      "ctors": [
+        14
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "negative",
+      "negative_control": true
+    },
+    {
       "file": "modify_fs_query_open_veto_binding.xml",
       "sha256": "03d1caaadb40afd7a49e042a4fe068a92625c794e572b8f9db4503462c6a75fc",
       "event_types": [
@@ -1525,6 +1955,27 @@
       ],
       "tier": "tier1",
       "negative_control": false
+    },
+    {
+      "file": "monitor_context_transforms_and_types.xml",
+      "sha256": "ca828c240fdba0b424f18cab59dde60e4241452d5c37aa0f0e7449b0efdd0a27",
+      "event_types": [
+        2000
+      ],
+      "ctors": [
+        1,
+        6
+      ],
+      "comparands": [
+        1,
+        4
+      ],
+      "actions": [
+        1,
+        3
+      ],
+      "tier": "tier1",
+      "negative_control": true
     },
     {
       "file": "monitor_create_trio.xml",
@@ -1873,6 +2324,42 @@
       ],
       "ctors": [],
       "comparands": [],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_include_value_ecp_remoteclient.xml",
+      "sha256": "d1764db89a89ebd16921842a0e5eea32ce08a44a4f2066d61e825457ae00859a",
+      "event_types": [
+        2000
+      ],
+      "ctors": [
+        6
+      ],
+      "comparands": [
+        4
+      ],
+      "actions": [
+        1
+      ],
+      "tier": "tier1",
+      "negative_control": false
+    },
+    {
+      "file": "monitor_include_value_reg_olddata.xml",
+      "sha256": "5c94b61549c5d4ead4752a5f465e97034c981c96b73bf1c51cf0ef3dc34b81e5",
+      "event_types": [
+        7003
+      ],
+      "ctors": [
+        8
+      ],
+      "comparands": [
+        4
+      ],
       "actions": [
         1
       ],

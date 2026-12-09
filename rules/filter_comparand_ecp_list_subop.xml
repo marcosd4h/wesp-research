@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises EcpList composite non-EQUALS sub-predicates (ecpGuidOp="ne",
+  ecpIsFromUserModeOp="ne") on FoCreate (2000).
+-->
+<esptool>
+  <client name="esptool-cmp-ecp-subop" altitude="413210"/>
+  <rules>
+    <rule name="focreate-ecp-subop" event="FoCreate" eventType="2000"
+          lifetime="transient" action="notify">
+      <filter type="0" field="EcpList" comparisonType="8" listOp="contains"
+              ecpGuid="{e3b8d9a1-4c2f-4a11-9b00-112233445566}" ecpGuidOp="ne"
+              ecpIsFromUserMode="true" ecpIsFromUserModeOp="ne"/>
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_ecp_subop.txt"/>
+    </rule>
+  </rules>
+</esptool>

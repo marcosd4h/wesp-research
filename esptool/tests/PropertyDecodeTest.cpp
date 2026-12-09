@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -610,5 +611,192 @@ TEST_CASE("DecodeCollectionEntries and DecodeClientDescriptorRaw decode all vari
     const DecodedContextKeyEntry d_bin = DecodeContextKeyInfo(ck_bin);
     REQUIRE(d_bin.binary_value.size() == 3);
     CHECK(d_bin.formatted_value.find("aabbcc") != std::string::npos);
+  }
+}
+
+TEST_CASE("G-05/G-14/G-15/G-22: signed INT64 collections, MemoryAddressBasic 8 fields, full TokenPrivileges/Groups with truncation metadata, and StorageBusType/DeviceType names") {
+  using namespace esptool::esp;
+
+  // G-05: Signed INT64 integer collection entries (negative, zero, positive, INT64_MIN)
+  {
+    const std::array<std::int64_t, 4> vals = {
+        -42LL, -1LL, 0LL, std::numeric_limits<std::int64_t>::min()};
+    std::array<EspCollectionEntryRaw, 4> raw{};
+    for (std::size_t i = 0; i < vals.size(); ++i) {
+      raw[i].integer = static_cast<std::uint64_t>(vals[i]);
+    }
+    const auto decoded = DecodeCollectionEntries(raw.data(), 4, 1);
+    REQUIRE(decoded.size() == 4);
+    CHECK(decoded[0].signed_integer_value == -42LL);
+    CHECK(decoded[0].formatted_value.starts_with("-42 "));
+    CHECK(decoded[0].json_value == "-42");
+    CHECK(decoded[1].signed_integer_value == -1LL);
+    CHECK(decoded[1].json_value == "-1");
+    CHECK(decoded[2].signed_integer_value == 0LL);
+    CHECK(decoded[2].json_value == "0");
+    CHECK(decoded[3].signed_integer_value ==
+          std::numeric_limits<std::int64_t>::min());
+    CHECK(decoded[3].json_value == "-9223372036854775808");
+  }
+
+  // G-14: MemoryAddressBasic includes AllocationProtect and PartitionId in text & JSON
+  {
+    EspMemoryAddressBasicRaw mem{};
+    mem.base_address = 0x7FF600000000ULL;
+    mem.allocation_base = 0x7FF600000000ULL;
+    mem.allocation_protect = 0x80u;  // PAGE_EXECUTE_WRITECOPY
+    mem.partition_id = 3u;
+    mem.region_size = 0x4000u;
+    mem.state = 0x1000u;
+    mem.protect = 0x20u;
+    mem.type = 0x1000000u;
+    EspPropertyRaw p_mem{
+        5, static_cast<std::uint32_t>(EspVariantType::MemoryAddressBasic),
+        reinterpret_cast<std::uintptr_t>(&mem)};
+    const DecodedEspProperty dec = DecodeEspProperty(p_mem, "Thread");
+    REQUIRE(dec.ok);
+    CHECK(dec.formatted_value.find("alloc_protect=0x80") != std::string::npos);
+    CHECK(dec.formatted_value.find("partition=3") != std::string::npos);
+    CHECK(dec.json_value.find("\"allocation_protect\":128") !=
+          std::string::npos);
+    CHECK(dec.json_value.find("\"partition_id\":3") != std::string::npos);
+  }
+
+  // G-15: TokenPrivileges & TokenGroups decode >16 entries without silent truncation,
+  // and emit explicit truncated/total_count metadata when >256 entries.
+  {
+    constexpr std::size_t kCount32 = 32;
+    std::vector<std::byte> tp_buf(
+        offsetof(TOKEN_PRIVILEGES, Privileges) +
+        kCount32 * sizeof(LUID_AND_ATTRIBUTES));
+    auto* tp = reinterpret_cast<TOKEN_PRIVILEGES*>(tp_buf.data());
+    tp->PrivilegeCount = static_cast<DWORD>(kCount32);
+    for (std::size_t i = 0; i < kCount32; ++i) {
+      tp->Privileges[i].Luid.LowPart = static_cast<DWORD>(100 + i);
+      tp->Privileges[i].Luid.HighPart = 0;
+      tp->Privileges[i].Attributes = SE_PRIVILEGE_ENABLED;
+    }
+    EspPropertyRaw p_tp{
+        9, static_cast<std::uint32_t>(EspVariantType::TokenPrivileges),
+        reinterpret_cast<std::uintptr_t>(tp)};
+    const DecodedEspProperty dec32 = DecodeEspProperty(p_tp, "Token");
+    REQUIRE(dec32.ok);
+    CHECK(dec32.u64_value == 32u);
+    CHECK(dec32.formatted_value.find("luid=0x83") != std::string::npos);  // 100+31=131=0x83
+    CHECK(dec32.formatted_value.find("truncated=true") == std::string::npos);
+    CHECK(dec32.json_value.find("\"total_count\":32") != std::string::npos);
+    CHECK(dec32.json_value.find("\"shown\":32") != std::string::npos);
+    CHECK(dec32.json_value.find("\"truncated\":false") != std::string::npos);
+    CHECK(dec32.json_value.find("\"luid\":131") != std::string::npos);
+
+    // >256 entries triggers explicit truncation metadata
+    constexpr std::size_t kCount270 = 270;
+    std::vector<std::byte> tp_big_buf(
+        offsetof(TOKEN_PRIVILEGES, Privileges) +
+        kCount270 * sizeof(LUID_AND_ATTRIBUTES));
+    auto* tp_big = reinterpret_cast<TOKEN_PRIVILEGES*>(tp_big_buf.data());
+    tp_big->PrivilegeCount = static_cast<DWORD>(kCount270);
+    for (std::size_t i = 0; i < kCount270; ++i) {
+      tp_big->Privileges[i].Luid.LowPart = static_cast<DWORD>(i + 1);
+      tp_big->Privileges[i].Attributes = 0;
+    }
+    EspPropertyRaw p_tp_big{
+        9, static_cast<std::uint32_t>(EspVariantType::TokenPrivileges),
+        reinterpret_cast<std::uintptr_t>(tp_big)};
+    const DecodedEspProperty dec270 = DecodeEspProperty(p_tp_big, "Token");
+    REQUIRE(dec270.ok);
+    CHECK(dec270.formatted_value.find("count=270 shown=256 truncated=true") !=
+          std::string::npos);
+    CHECK(dec270.json_value.find("\"total_count\":270") != std::string::npos);
+    CHECK(dec270.json_value.find("\"shown\":256") != std::string::npos);
+    CHECK(dec270.json_value.find("\"truncated\":true") != std::string::npos);
+
+    // TokenGroups with 24 entries (>16) decodes all 24 without truncation
+    PSID sid = nullptr;
+    REQUIRE(ConvertStringSidToSidW(L"S-1-5-32-544", &sid));
+    constexpr std::size_t kGrp24 = 24;
+    std::vector<std::byte> tg_buf(offsetof(TOKEN_GROUPS, Groups) +
+                                  kGrp24 * sizeof(SID_AND_ATTRIBUTES));
+    auto* tg = reinterpret_cast<TOKEN_GROUPS*>(tg_buf.data());
+    tg->GroupCount = static_cast<DWORD>(kGrp24);
+    for (std::size_t i = 0; i < kGrp24; ++i) {
+      tg->Groups[i].Sid = sid;
+      tg->Groups[i].Attributes = static_cast<DWORD>(0x1000u + i);
+    }
+    EspPropertyRaw p_tg{
+        4, static_cast<std::uint32_t>(EspVariantType::TokenGroups),
+        reinterpret_cast<std::uintptr_t>(tg)};
+    const DecodedEspProperty dec_tg = DecodeEspProperty(p_tg, "Token");
+    REQUIRE(dec_tg.ok);
+    CHECK(dec_tg.formatted_value.find("attr=0x1017") != std::string::npos);  // 0x1000+23
+    CHECK(dec_tg.json_value.find("\"total_count\":24") != std::string::npos);
+    CHECK(dec_tg.json_value.find("\"truncated\":false") != std::string::npos);
+    LocalFree(sid);
+  }
+
+  // G-22: StorageBusType and DeviceType include human-readable enum names + numeric values
+  {
+    EspPropertyRaw p_nvme{
+        7, static_cast<std::uint32_t>(EspVariantType::StorageBusType), 17u};
+    const DecodedEspProperty dec_nvme = DecodeEspProperty(p_nvme, "Disk");
+    REQUIRE(dec_nvme.ok);
+    CHECK(dec_nvme.formatted_value == "17 (0x11, BusTypeNvme)");
+    CHECK(dec_nvme.json_value == "17");
+
+    EspPropertyRaw p_sata{
+        7, static_cast<std::uint32_t>(EspVariantType::StorageBusType), 11u};
+    CHECK(DecodeEspProperty(p_sata, "Disk").formatted_value ==
+          "11 (0xB, BusTypeSata)");
+
+    EspPropertyRaw p_disk{
+        2, static_cast<std::uint32_t>(EspVariantType::DeviceType), 0x07u};
+    const DecodedEspProperty dec_disk = DecodeEspProperty(p_disk, "Volume");
+    REQUIRE(dec_disk.ok);
+    CHECK(dec_disk.formatted_value == "7 (0x7, FILE_DEVICE_DISK)");
+    CHECK(dec_disk.json_value == "7");
+
+    EspPropertyRaw p_pipe{
+        2, static_cast<std::uint32_t>(EspVariantType::DeviceType), 0x11u};
+    CHECK(DecodeEspProperty(p_pipe, "Volume").formatted_value ==
+          "17 (0x11, FILE_DEVICE_NAMED_PIPE)");
+  }
+
+  // SecurityDescriptor bounds safety: truncated self-relative SD and absolute SD
+  // must fail closed without OOB reads before IsValidSecurityDescriptor runs.
+  {
+    PSECURITY_DESCRIPTOR raw_sd = nullptr;
+    ULONG sd_size = 0;
+    REQUIRE(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        L"O:SYG:SYD:(A;;GA;;;SY)", SDDL_REVISION_1, &raw_sd, &sd_size));
+    REQUIRE(sd_size > sizeof(SECURITY_DESCRIPTOR_RELATIVE));
+
+    // 1. Exact full bounded length decodes cleanly
+    g_region.begin = reinterpret_cast<const std::byte*>(raw_sd);
+    g_region.end = g_region.begin + sd_size;
+    const std::string full_sddl =
+        FormatSecurityDescriptorParam(raw_sd, BoundedReadable);
+    CHECK(full_sddl.find("O:SY") != std::string::npos);
+
+    // 2. Truncated to 24 bytes (header readable, DACL/Owner/Group OOB) -> "<unreadable-sd>"
+    g_region.end = g_region.begin + 24;
+    CHECK(FormatSecurityDescriptorParam(raw_sd, BoundedReadable) ==
+          "<unreadable-sd>");
+
+    // 3. Truncated 1 byte short of full sd_size -> "<unreadable-sd>"
+    g_region.end = g_region.begin + (sd_size - 1);
+    CHECK(FormatSecurityDescriptorParam(raw_sd, BoundedReadable) ==
+          "<unreadable-sd>");
+
+    // 4. Non-self-relative (absolute) SD header -> "<invalid-sd>" without pointer deref
+    SECURITY_DESCRIPTOR_RELATIVE abs_hdr{};
+    abs_hdr.Revision = SECURITY_DESCRIPTOR_REVISION;
+    abs_hdr.Control = SE_DACL_PRESENT;  // SE_SELF_RELATIVE intentionally cleared!
+    abs_hdr.Dacl = 0xDEADBEEFu;
+    g_region.begin = reinterpret_cast<const std::byte*>(&abs_hdr);
+    g_region.end = g_region.begin + sizeof(abs_hdr);
+    CHECK(FormatSecurityDescriptorParam(&abs_hdr, BoundedReadable) ==
+          "<invalid-sd>");
+
+    LocalFree(raw_sd);
   }
 }

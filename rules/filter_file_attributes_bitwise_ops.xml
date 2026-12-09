@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises integer bitwise filter operators all_bits_set, no_bits_set,
+  any_bit_set, and not_all_bits_set on File:2 (ATTRIBUTES) during FoOpen (2001).
+-->
+<esptool>
+  <client name="esptool-file-attr-bw" altitude="413190"/>
+  <rules>
+    <rule name="foopen-file-attr-bitwise" event="FoOpen" eventType="2001"
+          lifetime="transient" action="notify">
+      <filter type="6" property="1" op="contains" value="esptool_attr_bw"/>
+      <filter type="5" property="2" op="all_bits_set" value="0x20"/>
+      <filter type="5" property="2" op="no_bits_set" value="0x06"/>
+      <filter type="5" property="2" op="any_bit_set" value="0x22"/>
+      <filter type="5" property="2" op="not_all_bits_set" value="0x22"/>
+    </rule>
+  </rules>
+</esptool>

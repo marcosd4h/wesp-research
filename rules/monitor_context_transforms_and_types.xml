@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises <context-write op="modify"> across all remaining numerical
+  transforms (sub, mul, div, mod, bitand, bitor, bitxor, bitnot), plus
+  valueType="string" and valueType="binding-key", and context key filter
+  operators exists and not_found.
+-->
+<esptool>
+  <client name="esptool-ctx-tf-types" altitude="413180"/>
+  <rules>
+    <rule name="ctx-tf-seed" orderGroup="1" event="FoCreate" eventType="2000"
+          lifetime="transient" action="no-notify">
+      <bind-property target="process" property="PID" key="301"/>
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_ctx_tf1.txt"/>
+      <context-write target="client" key="60" lifetime="client-session"
+                     op="create-or-replace" valueType="integer" value="100"/>
+      <context-write target="client" key="61" lifetime="client-session"
+                     op="create-or-replace" valueType="integer" value="255"/>
+      <context-write target="client" key="62" lifetime="client-session"
+                     op="create-or-replace" valueType="string"
+                     value="wesp-ctx-str"/>
+      <context-write target="client" key="63" lifetime="client-session"
+                     op="create-or-replace" valueType="binding-key"
+                     value="301"/>
+      <context-write target="client" key="65" lifetime="client-session"
+                     op="create-or-replace" valueType="integer" value="10"/>
+      <context-write target="client" key="66" lifetime="client-session"
+                     op="create-or-replace" valueType="integer" value="100"/>
+      <context-write target="client" key="67" lifetime="client-session"
+                     op="create-or-replace" valueType="integer" value="17"/>
+      <context-write target="client" key="68" lifetime="client-session"
+                     op="create-or-replace" valueType="integer" value="16"/>
+      <context-write target="client" key="69" lifetime="client-session"
+                     op="create-or-replace" valueType="integer" value="15"/>
+      <context-write target="client" key="70" lifetime="client-session"
+                     op="create-or-replace" valueType="integer" value="0"/>
+    </rule>
+    <rule name="ctx-tf-modify-all" orderGroup="2" event="FoCreate"
+          eventType="2000" lifetime="transient" action="no-notify">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_ctx_tf2.txt"/>
+      <context-write target="client" key="60" lifetime="client-session"
+                     op="modify" transform="sub" valueType="integer" value="20"/>
+      <context-write target="client" key="65" lifetime="client-session"
+                     op="modify" transform="mul" valueType="integer" value="3"/>
+      <context-write target="client" key="66" lifetime="client-session"
+                     op="modify" transform="div" valueType="integer" value="4"/>
+      <context-write target="client" key="67" lifetime="client-session"
+                     op="modify" transform="mod" valueType="integer" value="5"/>
+      <context-write target="client" key="61" lifetime="client-session"
+                     op="modify" transform="bitand" valueType="integer"
+                     value="15"/>
+      <context-write target="client" key="68" lifetime="client-session"
+                     op="modify" transform="bitor" valueType="integer"
+                     value="5"/>
+      <context-write target="client" key="69" lifetime="client-session"
+                     op="modify" transform="bitxor" valueType="integer"
+                     value="10"/>
+      <context-write target="client" key="70" lifetime="client-session"
+                     op="modify" transform="bitnot" valueType="integer"
+                     value="0"/>
+    </rule>
+    <rule name="ctx-tf-verify" orderGroup="3" event="FoCreate" eventType="2000"
+          lifetime="transient" action="notify">
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_ctx_tf3.txt"/>
+      <filter type="1" comparisonType="1" property="context:60"
+              contextOp="integer" op="eq" value="80"/>
+      <filter type="1" comparisonType="1" property="context:65"
+              contextOp="integer" op="eq" value="30"/>
+      <filter type="1" comparisonType="1" property="context:66"
+              contextOp="integer" op="eq" value="25"/>
+      <filter type="1" comparisonType="1" property="context:67"
+              contextOp="integer" op="eq" value="2"/>
+      <filter type="1" comparisonType="1" property="context:61"
+              contextOp="integer" op="eq" value="15"/>
+      <filter type="1" comparisonType="1" property="context:68"
+              contextOp="integer" op="eq" value="21"/>
+      <filter type="1" comparisonType="1" property="context:69"
+              contextOp="integer" op="eq" value="5"/>
+      <filter type="1" comparisonType="1" property="context:70"
+              contextOp="integer" op="ne" value="0"/>
+      <filter type="1" comparisonType="1" property="context:62"
+              contextOp="string" op="eq" value="wesp-ctx-str"/>
+      <filter type="1" comparisonType="1" property="context:63"
+              contextOp="integer" op="gt" value="0"/>
+      <filter type="1" comparisonType="1" property="context:62" op="exists"/>
+      <filter type="1" comparisonType="1" property="context:71" op="not_found"/>
+      <query kind="client" properties="context:60,context:62,context:63,context:66,context:67"/>
+    </rule>
+  </rules>
+</esptool>

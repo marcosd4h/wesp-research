@@ -110,73 +110,124 @@ void BindConfigBlob(RuleDescriptor& descriptor, FoIoConfigBlob& blob) noexcept {
   return true;
 }
 
-// Propagates IncludeInNotification == 1 up nested ESP_<DOMAIN>_CONFIG chains so
-// child queries/inclusions are never orphaned beneath an excluded parent.
+// Propagates IncludeInNotification == 1 up nested ESP_<DOMAIN>_CONFIG chains
+// (including recursive parent_process_config pointers and RuleDescriptor actor
+// slots) so child queries/inclusions are never orphaned beneath an excluded
+// parent.
+void PropagateProcessPtrInclusions(EspProcessConfigRaw* proc,
+                                   unsigned depth_guard = 0) noexcept {
+  if (proc == nullptr || depth_guard > 16u) {
+    return;
+  }
+  if (proc->image_file_config.file_config.volume_config.disk_config
+          .object_config.include_in_notification != 0u) {
+    proc->image_file_config.file_config.volume_config.base.object_config
+        .include_in_notification = 1u;
+  }
+  if (proc->image_file_config.file_config.volume_config.base.object_config
+          .include_in_notification != 0u) {
+    proc->image_file_config.file_config.base.object_config
+        .include_in_notification = 1u;
+  }
+  if (proc->image_file_config.file_config.base.object_config
+          .include_in_notification != 0u) {
+    proc->image_file_config.base.object_config.include_in_notification = 1u;
+  }
+  if (proc->parent_process_config != nullptr) {
+    auto* parent = const_cast<EspProcessConfigRaw*>(proc->parent_process_config);
+    PropagateProcessPtrInclusions(parent, depth_guard + 1u);
+    if (parent->base.object_config.include_in_notification != 0u) {
+      proc->base.object_config.include_in_notification = 1u;
+    }
+  }
+  if (proc->token_config.object_config.include_in_notification != 0u ||
+      proc->image_file_config.base.object_config.include_in_notification !=
+          0u) {
+    proc->base.object_config.include_in_notification = 1u;
+  }
+}
+
 void PropagateNestedDomainInclusions(std::uint32_t event_type,
-                                     FoIoConfigBlob& blob) noexcept {
+                                     RuleDescriptor& descriptor,
+                                     FoIoConfigBlob* blob) noexcept {
+  auto propagate_process_at = [&](void* base, std::size_t proc_base) noexcept {
+    EspProcessConfigRaw* proc = nullptr;
+    auto* raw_ptr = static_cast<std::uint8_t*>(base) + proc_base;
+    // Propagate nested FileStream -> Process and parent_process_config chain.
+    proc = reinterpret_cast<EspProcessConfigRaw*>(raw_ptr);
+    PropagateProcessPtrInclusions(proc);
+  };
+
+  auto propagate_thread_at = [&](void* base, std::size_t thread_base) noexcept {
+    propagate_process_at(base, thread_base + 128);
+    if (ReadU32At(base, thread_base + 64 + kObjCfgIncludeRelOffset) != 0 ||
+        ReadU32At(base, thread_base + 128 + kObjCfgIncludeRelOffset) != 0) {
+      WriteU32At(base, thread_base + kObjCfgIncludeRelOffset, 1u);
+    }
+  };
+
+  // Always propagate RuleDescriptor actor slots (CurrentThreadConfig +160 and
+  // CurrentProcessConfig +680), including their recursive parent chains.
+  propagate_thread_at(&descriptor, 160);
+  propagate_process_at(&descriptor, 680);
+
+  if (blob == nullptr) {
+    return;
+  }
+
   auto propagate_file_stream_chain = [&](std::size_t stream_base) {
     const std::size_t file_base = stream_base + 64;
     const std::size_t vol_base = file_base + 64;
     const std::size_t disk_base = vol_base + 64;
-    if (ReadU32At(blob.bytes, disk_base + kObjCfgIncludeRelOffset) != 0) {
-      WriteU32At(blob.bytes, vol_base + kObjCfgIncludeRelOffset, 1u);
+    if (ReadU32At(blob->bytes, disk_base + kObjCfgIncludeRelOffset) != 0) {
+      WriteU32At(blob->bytes, vol_base + kObjCfgIncludeRelOffset, 1u);
     }
-    if (ReadU32At(blob.bytes, vol_base + kObjCfgIncludeRelOffset) != 0) {
-      WriteU32At(blob.bytes, file_base + kObjCfgIncludeRelOffset, 1u);
+    if (ReadU32At(blob->bytes, vol_base + kObjCfgIncludeRelOffset) != 0) {
+      WriteU32At(blob->bytes, file_base + kObjCfgIncludeRelOffset, 1u);
     }
-    if (ReadU32At(blob.bytes, file_base + kObjCfgIncludeRelOffset) != 0) {
-      WriteU32At(blob.bytes, stream_base + kObjCfgIncludeRelOffset, 1u);
+    if (ReadU32At(blob->bytes, file_base + kObjCfgIncludeRelOffset) != 0) {
+      WriteU32At(blob->bytes, stream_base + kObjCfgIncludeRelOffset, 1u);
     }
   };
 
   auto propagate_file_object = [&](std::size_t fo_base) {
-    const std::uint32_t tag = ReadU32At(blob.bytes, fo_base + 128);
+    const std::uint32_t tag = ReadU32At(blob->bytes, fo_base + 128);
     const std::size_t union_base = fo_base + 136;
     if (tag == kFoTargetFileStream) {
       propagate_file_stream_chain(union_base);
-      if (ReadU32At(blob.bytes, union_base + kObjCfgIncludeRelOffset) != 0) {
-        WriteU32At(blob.bytes, fo_base + kObjCfgIncludeRelOffset, 1u);
+      if (ReadU32At(blob->bytes, union_base + kObjCfgIncludeRelOffset) != 0) {
+        WriteU32At(blob->bytes, fo_base + kObjCfgIncludeRelOffset, 1u);
       }
     } else if (tag == kFoTargetVolume) {
-      if (ReadU32At(blob.bytes, union_base + 64 + kObjCfgIncludeRelOffset) !=
+      if (ReadU32At(blob->bytes, union_base + 64 + kObjCfgIncludeRelOffset) !=
           0) {
-        WriteU32At(blob.bytes, union_base + kObjCfgIncludeRelOffset, 1u);
+        WriteU32At(blob->bytes, union_base + kObjCfgIncludeRelOffset, 1u);
       }
-      if (ReadU32At(blob.bytes, union_base + kObjCfgIncludeRelOffset) != 0) {
-        WriteU32At(blob.bytes, fo_base + kObjCfgIncludeRelOffset, 1u);
+      if (ReadU32At(blob->bytes, union_base + kObjCfgIncludeRelOffset) != 0) {
+        WriteU32At(blob->bytes, fo_base + kObjCfgIncludeRelOffset, 1u);
       }
     } else if (tag == kFoTargetPipe || tag == kFoTargetMailslot) {
-      if (ReadU32At(blob.bytes, union_base + kObjCfgIncludeRelOffset) != 0) {
-        WriteU32At(blob.bytes, fo_base + kObjCfgIncludeRelOffset, 1u);
+      if (ReadU32At(blob->bytes, union_base + kObjCfgIncludeRelOffset) != 0) {
+        WriteU32At(blob->bytes, fo_base + kObjCfgIncludeRelOffset, 1u);
       }
     }
-    if (ReadU32At(blob.bytes, fo_base + 64 + kObjCfgIncludeRelOffset) != 0) {
-      WriteU32At(blob.bytes, fo_base + kObjCfgIncludeRelOffset, 1u);
+    if (ReadU32At(blob->bytes, fo_base + 64 + kObjCfgIncludeRelOffset) != 0) {
+      WriteU32At(blob->bytes, fo_base + kObjCfgIncludeRelOffset, 1u);
     }
   };
 
   auto propagate_process = [&](std::size_t proc_base) {
-    propagate_file_stream_chain(proc_base + 128);
-    if (ReadU32At(blob.bytes, proc_base + 64 + kObjCfgIncludeRelOffset) != 0 ||
-        ReadU32At(blob.bytes, proc_base + 128 + kObjCfgIncludeRelOffset) != 0) {
-      WriteU32At(blob.bytes, proc_base + kObjCfgIncludeRelOffset, 1u);
-    }
+    propagate_process_at(blob->bytes, proc_base);
   };
 
   auto propagate_thread = [&](std::size_t thread_base) {
-    propagate_process(thread_base + 128);
-    if (ReadU32At(blob.bytes, thread_base + 64 + kObjCfgIncludeRelOffset) !=
-            0 ||
-        ReadU32At(blob.bytes, thread_base + 128 + kObjCfgIncludeRelOffset) !=
-            0) {
-      WriteU32At(blob.bytes, thread_base + kObjCfgIncludeRelOffset, 1u);
-    }
+    propagate_thread_at(blob->bytes, thread_base);
   };
 
   auto propagate_reg_key_obj = [&](std::size_t rko_base) {
-    if (ReadU32At(blob.bytes, rko_base + 64 + kObjCfgIncludeRelOffset) != 0 ||
-        ReadU32At(blob.bytes, rko_base + 128 + kObjCfgIncludeRelOffset) != 0) {
-      WriteU32At(blob.bytes, rko_base + kObjCfgIncludeRelOffset, 1u);
+    if (ReadU32At(blob->bytes, rko_base + 64 + kObjCfgIncludeRelOffset) != 0 ||
+        ReadU32At(blob->bytes, rko_base + 128 + kObjCfgIncludeRelOffset) != 0) {
+      WriteU32At(blob->bytes, rko_base + kObjCfgIncludeRelOffset, 1u);
     }
   };
 
@@ -205,13 +256,13 @@ void PropagateNestedDomainInclusions(std::uint32_t event_type,
       propagate_process(1440);
     } else if (event_type == kEventVolumeMount ||
                event_type == kEventVolumeFsctl) {
-      if (ReadU32At(blob.bytes, 1448 + kObjCfgIncludeRelOffset) != 0) {
-        WriteU32At(blob.bytes, 1384 + kObjCfgIncludeRelOffset, 1u);
+      if (ReadU32At(blob->bytes, 1448 + kObjCfgIncludeRelOffset) != 0) {
+        WriteU32At(blob->bytes, 1384 + kObjCfgIncludeRelOffset, 1u);
       }
     }
   } else if (event_type == kEventVolumeDismount) {
-    if (ReadU32At(blob.bytes, 64 + kObjCfgIncludeRelOffset) != 0) {
-      WriteU32At(blob.bytes, kObjCfgIncludeRelOffset, 1u);
+    if (ReadU32At(blob->bytes, 64 + kObjCfgIncludeRelOffset) != 0) {
+      WriteU32At(blob->bytes, kObjCfgIncludeRelOffset, 1u);
     }
   } else if (event_type == kEventRegCreateKey) {
     propagate_reg_key_obj(192);
@@ -224,7 +275,7 @@ void PropagateNestedDomainInclusions(std::uint32_t event_type,
     }
   } else if (event_type == kEventObCreateHandle ||
              event_type == kEventObDuplicateHandle) {
-    const std::uint32_t tag = ReadU32At(blob.bytes, 0);
+    const std::uint32_t tag = ReadU32At(blob->bytes, 0);
     if (tag == 1) {
       propagate_thread(8);
     } else if (tag == 2) {
@@ -344,15 +395,35 @@ void PopulateDefaultNotificationQueries(std::uint32_t event_type,
   return spec.selector_override.value_or(named);
 }
 
-[[nodiscard]] bool ApplyValueInclude(std::uint32_t event_type,
-                                     FoIoConfigBlob& blob,
-                                     const model::ValueIncludeSpec& vi,
-                                     bool allow_completion) noexcept {
+[[nodiscard]] bool ApplyValueInclude(
+    std::uint32_t event_type, FoIoConfigBlob& blob,
+    const model::ValueIncludeSpec& vi, bool allow_completion,
+    std::vector<std::pair<std::size_t, EspEcpDescriptorConfigRaw>>&
+        pending_ecps) noexcept {
+  const std::uint32_t inc = vi.include ? 1u : 0u;
+  // G-12: Direct composite container inclusion for RemoteClient (2000/2001)
+  // and RegValueQuery (OldData on 7003).
+  if (EqualsIdentifierNormalized(vi.field, "RemoteClient")) {
+    if (event_type == kEventFoCreate) {
+      WriteU32At(blob.bytes, 1584, inc);
+      return true;
+    }
+    if (event_type == kEventFoOpen) {
+      WriteU32At(blob.bytes, 1568, inc);
+      return true;
+    }
+    return false;
+  }
+  if (EqualsIdentifierNormalized(vi.field, "OldData") &&
+      event_type == kEventRegSetValueKey) {
+    WriteU32At(blob.bytes, 272, inc);
+    return true;
+  }
+
   const ValueSlotSpec* vslot = ResolveEventValueSlot(event_type, vi.field);
   if (vslot == nullptr || (vslot->completion_only && !allow_completion)) {
     return false;
   }
-  const std::uint32_t inc = vi.include ? 1u : 0u;
   switch (vslot->config_kind) {
     case ValueConfigKind::String:
     case ValueConfigKind::Binary:
@@ -376,9 +447,35 @@ void PopulateDefaultNotificationQueries(std::uint32_t event_type,
       WriteU32At(blob.bytes, vslot->filter_offset + 12,
                  vi.includeEaBuffers ? 1u : 0u);
       break;
+    case ValueConfigKind::EcpList: {
+      // G-07: Populate ESP_ECP_DESCRIPTOR_CONFIG entries for ESP_ECP_LIST_CONFIG.
+      std::array<std::uint8_t, text::kGuidOctets> guid_bytes{};
+      if (vi.ecpGuid.empty() || !text::ParseGuid(vi.ecpGuid, guid_bytes)) {
+        return false;
+      }
+      EspEcpDescriptorConfigRaw desc{};
+      desc.ecp = std::bit_cast<Guid>(guid_bytes);
+      desc.include_in_notification =
+          (inc != 0u || vi.includeEcpContext) ? 1u : 0u;
+      desc.include_ecp_context = vi.includeEcpContext ? 1u : 0u;
+      PropagateParentNotificationInclusion(desc);
+      pending_ecps.emplace_back(vslot->filter_offset, desc);
+      return true;
+    }
     case ValueConfigKind::RegData:
       WriteU32At(blob.bytes, vslot->filter_offset + 20, inc);
       break;
+    case ValueConfigKind::Bool:
+    case ValueConfigKind::Integer:
+    case ValueConfigKind::NetworkIpAddress:
+    case ValueConfigKind::NetworkPort:
+      // G-12: Standalone IncludeInNotification on RemoteClient / RegValueQuery
+      // sub-fields that carry a composite parent_include_offset.
+      if (vslot->parent_include_offset == kNoSlotOffset) {
+        return false;
+      }
+      WriteU32At(blob.bytes, vslot->parent_include_offset, inc);
+      return true;
     default:
       return false;
   }
@@ -393,8 +490,23 @@ void PopulateDefaultNotificationQueries(std::uint32_t event_type,
                                      const model::PropertyBindingSpec& bind,
                                      bool allow_completion) noexcept {
   const ValueSlotSpec* vslot = ResolveEventValueSlot(event_type, bind.field);
-  if (vslot == nullptr || bind.bindingKey == 0 ||
-      (vslot->completion_only && !allow_completion)) {
+  if (vslot == nullptr || (vslot->completion_only && !allow_completion)) {
+    return false;
+  }
+  if (vslot->config_kind == ValueConfigKind::ByteRange) {
+    // G-13: Allow OffsetBindingKey alone, LengthBindingKey alone, or both.
+    if (bind.bindingKey == 0 && bind.lengthBindingKey == 0) {
+      return false;
+    }
+    if (bind.bindingKey != 0) {
+      WriteU64At(blob.bytes, vslot->filter_offset + 8, bind.bindingKey);
+    }
+    if (bind.lengthBindingKey != 0) {
+      WriteU64At(blob.bytes, vslot->filter_offset + 16, bind.lengthBindingKey);
+    }
+    return true;
+  }
+  if (bind.bindingKey == 0) {
     return false;
   }
   switch (vslot->config_kind) {
@@ -407,10 +519,6 @@ void PopulateDefaultNotificationQueries(std::uint32_t event_type,
     case ValueConfigKind::SecurityDescriptor:
     case ValueConfigKind::MemoryAddressBasic:
       WriteU64At(blob.bytes, vslot->filter_offset + 8, bind.bindingKey);
-      return true;
-    case ValueConfigKind::ByteRange:
-      WriteU64At(blob.bytes, vslot->filter_offset + 8, bind.bindingKey);
-      WriteU64At(blob.bytes, vslot->filter_offset + 16, bind.lengthBindingKey);
       return true;
     case ValueConfigKind::RegData: {
       const std::uint32_t dtype = bind.dataType != 0 ? bind.dataType : 2u;
@@ -482,36 +590,213 @@ void PopulateDefaultNotificationQueries(std::uint32_t event_type,
   return ValidateContextKeyUpdate(out_update, true);
 }
 
-[[nodiscard]] bool WriteResolvedFilterPtr(RuleDescriptor& descriptor,
-                                          FoIoConfigBlob* blob,
-                                          const ResolvedFilterSlot& slot,
-                                          Filter filter) noexcept {
+[[nodiscard]] bool ApplyDomainObjectFlags(void* target_base,
+                                          std::size_t mode_flags_offset,
+                                          std::int32_t ctor,
+                                          std::uint32_t flags) noexcept {
+  if (flags == kObjFlagNone) {
+    return true;
+  }
+  if (target_base == nullptr || mode_flags_offset == kNoSlotOffset) {
+    return false;
+  }
+  if (!IsValidDomainObjectFlags(ctor, flags)) {
+    return false;
+  }
+  const std::uint32_t existing = ReadU32At(target_base, mode_flags_offset);
+  const std::uint32_t merged = existing | flags;
+  if (!IsValidDomainObjectFlags(ctor, merged)) {
+    return false;
+  }
+  WriteU32At(target_base, mode_flags_offset, merged);
+  return true;
+}
+
+[[nodiscard]] bool WriteResolvedFilterPtr(
+    RuleDescriptor& descriptor, FoIoConfigBlob* blob,
+    const ResolvedFilterSlot& slot, Filter filter,
+    std::optional<std::uint32_t> object_flags = std::nullopt) noexcept {
   if (!filter || slot.filter_offset == kNoSlotOffset) {
     return false;
   }
+  void* target_base = nullptr;
+  std::size_t max_size = 0;
   if (slot.target == SlotTarget::EventBlob) {
-    if (blob == nullptr ||
-        slot.filter_offset + sizeof(void*) > sizeof(blob->bytes)) {
+    if (blob == nullptr) {
       return false;
     }
     if (!ApplyUnionTag(*blob, slot.union_tag_offset, slot.union_tag_value)) {
       return false;
     }
-    if (slot.mode_flags_offset != kNoSlotOffset &&
-        ReadU32At(blob->bytes, slot.mode_flags_offset) != 0) {
-      return false;
-    }
-    WritePtrAt(blob->bytes, slot.filter_offset, filter);
-    return true;
+    target_base = blob->bytes;
+    max_size = sizeof(blob->bytes);
+  } else {
+    target_base = &descriptor;
+    max_size = sizeof(descriptor);
   }
-  if (slot.filter_offset + sizeof(void*) > sizeof(descriptor)) {
+  if (slot.filter_offset + sizeof(void*) > max_size) {
     return false;
   }
-  WritePtrAt(&descriptor, slot.filter_offset, filter);
+  if (object_flags.has_value()) {
+    if (!ApplyDomainObjectFlags(target_base, slot.mode_flags_offset, slot.ctor,
+                                *object_flags)) {
+      return false;
+    }
+  } else if (slot.mode_flags_offset != kNoSlotOffset) {
+    const std::uint32_t existing = ReadU32At(target_base, slot.mode_flags_offset);
+    if (!IsValidDomainObjectFlags(slot.ctor, existing)) {
+      return false;
+    }
+  }
+  WritePtrAt(target_base, slot.filter_offset, filter);
   return true;
 }
 
+// Walks or allocates the nested parent_process_config chain hanging off either
+// an EventBlob or RuleDescriptor ESP_PROCESS_CONFIG and returns the node at
+// 1-based depth `depth` (1..8). Existing nodes are preserved so multiple
+// predicates/queries/bindings/context-writes share the same parent chain.
+[[nodiscard]] EspProcessConfigRaw* EnsureParentChainNode(
+    RuleDescriptor& descriptor, FoIoConfigBlob* blob,
+    const ResolvedFilterSlot& slot, std::uint32_t depth,
+    std::deque<EspProcessConfigRaw>& arena) {
+  if (!slot.parent_chain_scope || slot.process_config_base == kNoSlotOffset ||
+      depth < 1u || depth > 8u) {
+    return nullptr;
+  }
+  void* target_base = nullptr;
+  std::size_t max_size = 0;
+  if (slot.target == SlotTarget::EventBlob) {
+    if (blob == nullptr ||
+        !ApplyUnionTag(*blob, slot.union_tag_offset, slot.union_tag_value)) {
+      return nullptr;
+    }
+    target_base = blob->bytes;
+    max_size = sizeof(blob->bytes);
+  } else {
+    target_base = &descriptor;
+    max_size = sizeof(descriptor);
+  }
+  const std::size_t child_parent_ptr_offset =
+      slot.process_config_base + kProcessParentConfigPtrRelOffset;
+  if (child_parent_ptr_offset + sizeof(void*) > max_size) {
+    return nullptr;
+  }
+
+  auto* head = static_cast<EspProcessConfigRaw*>(
+      ReadPtrAt(target_base, child_parent_ptr_offset));
+  if (head == nullptr) {
+    arena.emplace_back();
+    head = &arena.back();
+    WritePtrAt(target_base, child_parent_ptr_offset, head);
+  }
+  EspProcessConfigRaw* cursor = head;
+  for (std::uint32_t step = 1u; step < depth; ++step) {
+    if (cursor->parent_process_config == nullptr) {
+      arena.emplace_back();
+      cursor->parent_process_config = &arena.back();
+    }
+    cursor = const_cast<EspProcessConfigRaw*>(cursor->parent_process_config);
+  }
+  return cursor;
+}
+
 }  // namespace
+
+EspResult EspSession::AttachParentChainProcessFilter(
+    RuleDescriptor& descriptor, FoIoConfigBlob* blob,
+    const ResolvedFilterSlot& slot, Filter filter,
+    const model::FilterNode& leaf) {
+  if (!filter || !slot.parent_chain_scope ||
+      slot.process_config_base == kNoSlotOffset) {
+    return kInvalidArg;
+  }
+
+  std::optional<std::uint32_t> obj_flags;
+  std::optional<std::uint32_t> parent_flags;
+  std::optional<std::uint32_t> parent_depth;
+  CollectTreeConfigAttrs(leaf, obj_flags, parent_flags, parent_depth);
+
+  const bool ancestors = slot.parent_chain_ancestors ||
+                         EqualsIdentifierNormalized(leaf.scope, "ancestors");
+  const std::uint32_t depth = parent_depth.value_or(1u);
+  if (depth < 1u || depth > 8u) {
+    return kInvalidArg;
+  }
+
+  // Official MSDN & live wesp.sys 29712.1013 semantics:
+  // - 0x00 evaluates only the single node at exact depth N (no walk).
+  // - 0x08 = FILTER_MATCH_ANY_PARENT (matches this process or any ancestor).
+  // - 0x10 = FILTER_MATCH_ALL_PARENTS (matches this process and every ancestor).
+  // - 0x08 and 0x10 are mutually exclusive; flags >= 0x20 are rejected.
+  // For scope="ancestors" without explicit parentFlags, default to
+  // kProcessFlagFilterMatchAnyParent (0x08) so the rule matches ANY ancestor.
+  const std::uint32_t chain_flags =
+      parent_flags.value_or(ancestors ? kProcessFlagFilterMatchAnyParent : 0u);
+  if (!IsValidDomainObjectFlags(kFilterCtorProcess, chain_flags)) {
+    return kInvalidArg;
+  }
+
+  // Validate union-tag compatibility and child-level flags BEFORE mutating
+  // either child_base or parent_process_configs_ so conflicting union variants
+  // (e.g. ObCreateHandle Thread=1 vs Process=2) fail closed atomically.
+  void* child_base = nullptr;
+  if (slot.target == SlotTarget::EventBlob) {
+    if (blob == nullptr) {
+      return kInvalidArg;
+    }
+    if (slot.union_tag_offset != kNoSlotOffset && slot.union_tag_value != 0) {
+      const std::uint32_t existing_tag =
+          ReadU32At(blob->bytes, slot.union_tag_offset);
+      if (existing_tag != 0 && existing_tag != slot.union_tag_value) {
+        return kInvalidArg;
+      }
+    }
+    child_base = blob->bytes;
+  } else {
+    child_base = &descriptor;
+  }
+  if (obj_flags.has_value()) {
+    const std::uint32_t existing_child_flags =
+        ReadU32At(child_base, slot.process_config_base);
+    if (!IsValidDomainObjectFlags(kFilterCtorProcess, *obj_flags) ||
+        !IsValidDomainObjectFlags(kFilterCtorProcess,
+                                  existing_child_flags | *obj_flags)) {
+      return kInvalidArg;
+    }
+  }
+
+  EspProcessConfigRaw* target_node = EnsureParentChainNode(
+      descriptor, blob, slot, depth, parent_process_configs_);
+  if (target_node == nullptr) {
+    return kInvalidArg;
+  }
+
+  auto* sub_bytes = reinterpret_cast<std::uint8_t*>(target_node) +
+                    slot.parent_subobject_rel_offset;
+  if (ReadPtrAt(sub_bytes, kObjCfgFilterRelOffset) != nullptr) {
+    // One filter per (parent depth, sub-object) slot; combine siblings with
+    // <and>/<or> instead of overwriting.
+    return kInvalidArg;
+  }
+
+  // Validate & merge chain_flags on the target parent node before writing
+  // child_base flags or the filter pointer.
+  if (!ApplyDomainObjectFlags(target_node, kObjCfgModeFlagsRelOffset,
+                              kFilterCtorProcess, chain_flags)) {
+    return kInvalidArg;
+  }
+  if (obj_flags.has_value() &&
+      !ApplyDomainObjectFlags(child_base, slot.process_config_base,
+                              kFilterCtorProcess, *obj_flags)) {
+    return kInvalidArg;
+  }
+  WritePtrAt(sub_bytes, kObjCfgFilterRelOffset, filter);
+  Record(std::format("filter:parent-chain:depth={}:flags=0x{:x}", depth,
+                     chain_flags),
+         kOk, true);
+  return kOk;
+}
 
 bool DocumentNeedsQueue(const model::RuleDocument& document) noexcept {
   return std::ranges::any_of(document.rules, [](const model::RuleSpec& spec) {
@@ -654,25 +939,80 @@ EspResult EspSession::AttachFilterToDescriptor(RuleDescriptor& descriptor,
     }
   }
 
-  // Route explicit <query> elements fail-closed across EventConfig and
-  // RuleDescriptor slots.
+  // Route explicit <query> elements fail-closed across EventConfig,
+  // RuleDescriptor, and nested parent-chain ProcessConfig slots.
   for (const model::QueryRecipe& recipe : spec.queries) {
     const ObjectSlotSpec* qslot = ResolveEventObjectSlotByKind(
         spec.eventType, recipe.kind, recipe.scope, allow_completion);
-    if (qslot == nullptr || qslot->query_count_offset == kNoSlotOffset ||
+    if (qslot == nullptr) {
+      const auto ptarget = ResolveParentChainObjectTarget(
+          spec.eventType, recipe.kind, recipe.scope, allow_completion);
+      if (!ptarget.has_value()) {
+        return kInvalidArg;
+      }
+      const std::uint32_t depth = recipe.parentDepth.value_or(1u);
+      const std::uint32_t pflags = recipe.parentFlags.value_or(0u);
+      if (!IsValidDomainObjectFlags(kFilterCtorProcess, pflags)) {
+        return kInvalidArg;
+      }
+      EspProcessConfigRaw* pnode = EnsureParentChainNode(
+          descriptor, blob, *ptarget, depth, parent_process_configs_);
+      if (pnode == nullptr ||
+          !ApplyDomainObjectFlags(pnode, kObjCfgModeFlagsRelOffset,
+                                  kFilterCtorProcess, pflags)) {
+        return kInvalidArg;
+      }
+      auto* sub_bytes = reinterpret_cast<std::uint8_t*>(pnode) +
+                        ptarget->parent_subobject_rel_offset;
+      if (recipe.objectFlags.has_value() &&
+          !ApplyDomainObjectFlags(sub_bytes, kObjCfgModeFlagsRelOffset,
+                                  ptarget->ctor, *recipe.objectFlags)) {
+        return kInvalidArg;
+      }
+      WriteU32At(sub_bytes, kObjCfgIncludeRelOffset, kCfgIncludeEnabled);
+      if (!recipe.properties.empty()) {
+        std::vector<std::int32_t> ids;
+        ids.reserve(recipe.properties.size());
+        for (const unsigned prop : recipe.properties) {
+          const auto prop_u32 = static_cast<std::uint32_t>(prop);
+          if (!IsContextKeyPropertyId(prop_u32)) {
+            const PropertySchema* pschema =
+                FindPropertySchema(ptarget->ctor, prop_u32);
+            if (pschema == nullptr || !pschema->query_supported) {
+              return kInvalidArg;
+            }
+          }
+          ids.push_back(static_cast<std::int32_t>(prop_u32));
+        }
+        dynamic_queries_.push_back(std::move(ids));
+        WriteU32At(sub_bytes, kObjCfgQueryCountRelOffset,
+                   static_cast<std::uint32_t>(dynamic_queries_.back().size()));
+        WritePtrAt(sub_bytes, kObjCfgQueryPtrRelOffset,
+                   dynamic_queries_.back().data());
+      }
+      continue;
+    }
+    if (qslot->query_count_offset == kNoSlotOffset ||
         qslot->query_ptr_offset == kNoSlotOffset) {
       return kInvalidArg;
     }
+    void* q_target_base = nullptr;
     if (qslot->target == SlotTarget::EventBlob) {
       if (blob == nullptr || !ApplyUnionTag(*blob, qslot->union_tag_offset,
                                             qslot->union_tag_value)) {
         return kInvalidArg;
       }
-      if (qslot->include_offset != kNoSlotOffset) {
-        WriteU32At(blob->bytes, qslot->include_offset, kCfgIncludeEnabled);
-      }
-    } else if (qslot->include_offset != kNoSlotOffset) {
-      WriteU32At(&descriptor, qslot->include_offset, kCfgIncludeEnabled);
+      q_target_base = blob->bytes;
+    } else {
+      q_target_base = &descriptor;
+    }
+    if (recipe.objectFlags.has_value() &&
+        !ApplyDomainObjectFlags(q_target_base, qslot->mode_flags_offset,
+                                qslot->ctor, *recipe.objectFlags)) {
+      return kInvalidArg;
+    }
+    if (qslot->include_offset != kNoSlotOffset) {
+      WriteU32At(q_target_base, qslot->include_offset, kCfgIncludeEnabled);
     }
 
     if (!recipe.properties.empty()) {
@@ -690,21 +1030,44 @@ EspResult EspSession::AttachFilterToDescriptor(RuleDescriptor& descriptor,
         ids.push_back(static_cast<std::int32_t>(prop_u32));
       }
       dynamic_queries_.push_back(std::move(ids));
-      void* target_base = qslot->target == SlotTarget::EventBlob
-                              ? static_cast<void*>(blob->bytes)
-                              : static_cast<void*>(&descriptor);
-      WriteU32At(target_base, qslot->query_count_offset,
+      WriteU32At(q_target_base, qslot->query_count_offset,
                  static_cast<std::uint32_t>(dynamic_queries_.back().size()));
-      WritePtrAt(target_base, qslot->query_ptr_offset,
+      WritePtrAt(q_target_base, qslot->query_ptr_offset,
                  dynamic_queries_.back().data());
     }
   }
 
-  // Route <include-value> elements fail-closed.
+  // Route <include-value> elements fail-closed (including G-07 ECP descriptors
+  // and G-12 RemoteClient/RegValueQuery standalone IncludeInNotification).
+  std::vector<std::pair<std::size_t, EspEcpDescriptorConfigRaw>> pending_ecps;
   for (const model::ValueIncludeSpec& vi : spec.valueIncludes) {
     if (blob == nullptr ||
-        !ApplyValueInclude(spec.eventType, *blob, vi, allow_completion)) {
+        !ApplyValueInclude(spec.eventType, *blob, vi, allow_completion,
+                           pending_ecps)) {
       return kInvalidArg;
+    }
+  }
+  if (!pending_ecps.empty() && blob != nullptr) {
+    // Group ECP descriptors by their ESP_ECP_LIST_CONFIG blob offset.
+    std::vector<std::size_t> seen_offsets;
+    for (const auto& [offset, _] : pending_ecps) {
+      if (std::ranges::find(seen_offsets, offset) == seen_offsets.end()) {
+        seen_offsets.push_back(offset);
+      }
+    }
+    for (const std::size_t offset : seen_offsets) {
+      std::vector<EspEcpDescriptorConfigRaw> descs;
+      for (const auto& [off, desc] : pending_ecps) {
+        if (off == offset) {
+          descs.push_back(desc);
+        }
+      }
+      ecp_descriptor_configs_.push_back(std::move(descs));
+      WriteU32At(
+          blob->bytes, offset + 8,
+          static_cast<std::uint32_t>(ecp_descriptor_configs_.back().size()));
+      WritePtrAt(blob->bytes, offset + 16,
+                 ecp_descriptor_configs_.back().data());
     }
   }
 
@@ -712,14 +1075,16 @@ EspResult EspSession::AttachFilterToDescriptor(RuleDescriptor& descriptor,
   // bindings per slot while writing standalone value BindingKeys directly).
   if (!spec.bindings.empty()) {
     struct SlotBindGroup {
-      const ObjectSlotSpec* slot = nullptr;
+      void* target_base = nullptr;
+      std::size_t count_offset = kNoSlotOffset;
+      std::size_t ptr_offset = kNoSlotOffset;
+      std::size_t union_tag_offset = kNoSlotOffset;
+      std::uint32_t union_tag_value = 0;
+      bool is_event_blob = false;
       std::vector<EspPropertyBindingRaw> items;
     };
     std::vector<SlotBindGroup> groups;
     for (const model::PropertyBindingSpec& bind : spec.bindings) {
-      if (bind.bindingKey == 0) {
-        return kInvalidArg;
-      }
       if (!bind.field.empty()) {
         if (blob == nullptr ||
             !ApplyValueBinding(spec.eventType, *blob, bind, allow_completion)) {
@@ -727,88 +1092,193 @@ EspResult EspSession::AttachFilterToDescriptor(RuleDescriptor& descriptor,
         }
         continue;
       }
-      const ObjectSlotSpec* bslot = ResolveEventObjectSlotByKind(
-          spec.eventType, bind.target, bind.scope, allow_completion);
-      if (bslot == nullptr || bslot->bindings_count_offset == kNoSlotOffset ||
-          bslot->bindings_ptr_offset == kNoSlotOffset) {
+      if (bind.bindingKey == 0) {
         return kInvalidArg;
       }
+      const ObjectSlotSpec* bslot = ResolveEventObjectSlotByKind(
+          spec.eventType, bind.target, bind.scope, allow_completion);
+      void* target_base = nullptr;
+      std::size_t count_off = kNoSlotOffset;
+      std::size_t ptr_off = kNoSlotOffset;
+      std::size_t utag_off = kNoSlotOffset;
+      std::uint32_t utag_val = 0;
+      std::int32_t bctor = 0;
+      bool is_blob = false;
+      if (bslot != nullptr) {
+        if (bslot->bindings_count_offset == kNoSlotOffset ||
+            bslot->bindings_ptr_offset == kNoSlotOffset) {
+          return kInvalidArg;
+        }
+        is_blob = (bslot->target == SlotTarget::EventBlob);
+        if (is_blob && blob == nullptr) {
+          return kInvalidArg;
+        }
+        target_base = is_blob ? static_cast<void*>(blob->bytes)
+                              : static_cast<void*>(&descriptor);
+        count_off = bslot->bindings_count_offset;
+        ptr_off = bslot->bindings_ptr_offset;
+        utag_off = bslot->union_tag_offset;
+        utag_val = bslot->union_tag_value;
+        bctor = bslot->ctor;
+        if (bind.objectFlags.has_value() &&
+            !ApplyDomainObjectFlags(target_base, bslot->mode_flags_offset,
+                                    bctor, *bind.objectFlags)) {
+          return kInvalidArg;
+        }
+      } else {
+        const auto ptarget = ResolveParentChainObjectTarget(
+            spec.eventType, bind.target, bind.scope, allow_completion);
+        if (!ptarget.has_value()) {
+          return kInvalidArg;
+        }
+        const std::uint32_t depth = bind.parentDepth.value_or(1u);
+        const std::uint32_t pflags = bind.parentFlags.value_or(0u);
+        if (!IsValidDomainObjectFlags(kFilterCtorProcess, pflags)) {
+          return kInvalidArg;
+        }
+        EspProcessConfigRaw* pnode = EnsureParentChainNode(
+            descriptor, blob, *ptarget, depth, parent_process_configs_);
+        if (pnode == nullptr ||
+            !ApplyDomainObjectFlags(pnode, kObjCfgModeFlagsRelOffset,
+                                    kFilterCtorProcess, pflags)) {
+          return kInvalidArg;
+        }
+        target_base = reinterpret_cast<std::uint8_t*>(pnode) +
+                      ptarget->parent_subobject_rel_offset;
+        count_off = kObjCfgBindingsCountRelOffset;
+        ptr_off = kObjCfgBindingsPtrRelOffset;
+        bctor = ptarget->ctor;
+        if (bind.objectFlags.has_value() &&
+            !ApplyDomainObjectFlags(target_base, kObjCfgModeFlagsRelOffset,
+                                    bctor, *bind.objectFlags)) {
+          return kInvalidArg;
+        }
+      }
       if (!IsContextKeyPropertyId(bind.propertyId) &&
-          FindPropertySchema(bslot->ctor, bind.propertyId) == nullptr) {
+          FindPropertySchema(bctor, bind.propertyId) == nullptr) {
         return kInvalidArg;
       }
       auto it = std::ranges::find_if(groups, [&](const SlotBindGroup& g) {
-        return g.slot->target == bslot->target &&
-               g.slot->bindings_count_offset == bslot->bindings_count_offset;
+        return g.target_base == target_base && g.count_offset == count_off;
       });
       if (it == groups.end()) {
-        groups.push_back(SlotBindGroup{bslot, {}});
+        groups.push_back(SlotBindGroup{target_base, count_off, ptr_off,
+                                       utag_off, utag_val, is_blob, {}});
         it = std::prev(groups.end());
       }
       it->items.push_back(EspPropertyBindingRaw{bind.propertyId, 0u,
                                                 bind.bindingKey});
     }
     for (SlotBindGroup& g : groups) {
-      if (g.slot->target == SlotTarget::EventBlob) {
-        if (blob == nullptr || !ApplyUnionTag(*blob, g.slot->union_tag_offset,
-                                              g.slot->union_tag_value)) {
+      if (g.is_event_blob) {
+        if (blob == nullptr ||
+            !ApplyUnionTag(*blob, g.union_tag_offset, g.union_tag_value)) {
           return kInvalidArg;
         }
       }
       property_bindings_.push_back(std::move(g.items));
-      void* target_base = g.slot->target == SlotTarget::EventBlob
-                              ? static_cast<void*>(blob->bytes)
-                              : static_cast<void*>(&descriptor);
-      WriteU32At(target_base, g.slot->bindings_count_offset,
+      WriteU32At(g.target_base, g.count_offset,
                  static_cast<std::uint32_t>(property_bindings_.back().size()));
-      WritePtrAt(target_base, g.slot->bindings_ptr_offset,
+      WritePtrAt(g.target_base, g.ptr_offset,
                  property_bindings_.back().data());
     }
   }
 
-  // Route <context-write> elements fail-closed per slot.
+  // Route <context-write> elements fail-closed per slot (including parent-chain
+  // ProcessConfig targets).
   if (!spec.contextWrites.empty()) {
     struct SlotCtxGroup {
-      const ObjectSlotSpec* slot = nullptr;
+      void* target_base = nullptr;
+      std::size_t count_offset = kNoSlotOffset;
+      std::size_t ptr_offset = kNoSlotOffset;
+      std::size_t union_tag_offset = kNoSlotOffset;
+      std::uint32_t union_tag_value = 0;
+      bool is_event_blob = false;
       std::vector<EspContextKeyUpdateRaw> items;
     };
     std::vector<SlotCtxGroup> groups;
     for (const model::ContextWriteSpec& cw : spec.contextWrites) {
-      const ObjectSlotSpec* cslot = ResolveEventObjectSlotByKind(
-          spec.eventType, cw.target, cw.scope, allow_completion);
-      if (cslot == nullptr || cslot->context_count_offset == kNoSlotOffset ||
-          cslot->context_ptr_offset == kNoSlotOffset) {
-        return kInvalidArg;
-      }
       EspContextKeyUpdateRaw raw_upd{};
       if (!BuildRuleContextUpdate(cw, comparand_arena_, raw_upd)) {
         return kInvalidArg;
       }
+      const ObjectSlotSpec* cslot = ResolveEventObjectSlotByKind(
+          spec.eventType, cw.target, cw.scope, allow_completion);
+      void* target_base = nullptr;
+      std::size_t count_off = kNoSlotOffset;
+      std::size_t ptr_off = kNoSlotOffset;
+      std::size_t utag_off = kNoSlotOffset;
+      std::uint32_t utag_val = 0;
+      bool is_blob = false;
+      if (cslot != nullptr) {
+        if (cslot->context_count_offset == kNoSlotOffset ||
+            cslot->context_ptr_offset == kNoSlotOffset) {
+          return kInvalidArg;
+        }
+        is_blob = (cslot->target == SlotTarget::EventBlob);
+        if (is_blob && blob == nullptr) {
+          return kInvalidArg;
+        }
+        target_base = is_blob ? static_cast<void*>(blob->bytes)
+                              : static_cast<void*>(&descriptor);
+        count_off = cslot->context_count_offset;
+        ptr_off = cslot->context_ptr_offset;
+        utag_off = cslot->union_tag_offset;
+        utag_val = cslot->union_tag_value;
+        if (cw.objectFlags.has_value() &&
+            !ApplyDomainObjectFlags(target_base, cslot->mode_flags_offset,
+                                    cslot->ctor, *cw.objectFlags)) {
+          return kInvalidArg;
+        }
+      } else {
+        const auto ptarget = ResolveParentChainObjectTarget(
+            spec.eventType, cw.target, cw.scope, allow_completion);
+        if (!ptarget.has_value()) {
+          return kInvalidArg;
+        }
+        const std::uint32_t depth = cw.parentDepth.value_or(1u);
+        const std::uint32_t pflags = cw.parentFlags.value_or(0u);
+        if (!IsValidDomainObjectFlags(kFilterCtorProcess, pflags)) {
+          return kInvalidArg;
+        }
+        EspProcessConfigRaw* pnode = EnsureParentChainNode(
+            descriptor, blob, *ptarget, depth, parent_process_configs_);
+        if (pnode == nullptr ||
+            !ApplyDomainObjectFlags(pnode, kObjCfgModeFlagsRelOffset,
+                                    kFilterCtorProcess, pflags)) {
+          return kInvalidArg;
+        }
+        target_base = reinterpret_cast<std::uint8_t*>(pnode) +
+                      ptarget->parent_subobject_rel_offset;
+        count_off = kObjCfgContextCountRelOffset;
+        ptr_off = kObjCfgContextPtrRelOffset;
+        if (cw.objectFlags.has_value() &&
+            !ApplyDomainObjectFlags(target_base, kObjCfgModeFlagsRelOffset,
+                                    ptarget->ctor, *cw.objectFlags)) {
+          return kInvalidArg;
+        }
+      }
       auto it = std::ranges::find_if(groups, [&](const SlotCtxGroup& g) {
-        return g.slot->target == cslot->target &&
-               g.slot->context_count_offset == cslot->context_count_offset;
+        return g.target_base == target_base && g.count_offset == count_off;
       });
       if (it == groups.end()) {
-        groups.push_back(SlotCtxGroup{cslot, {}});
+        groups.push_back(SlotCtxGroup{target_base, count_off, ptr_off,
+                                      utag_off, utag_val, is_blob, {}});
         it = std::prev(groups.end());
       }
       it->items.push_back(raw_upd);
     }
     for (SlotCtxGroup& g : groups) {
-      if (g.slot->target == SlotTarget::EventBlob) {
-        if (blob == nullptr || !ApplyUnionTag(*blob, g.slot->union_tag_offset,
-                                              g.slot->union_tag_value)) {
+      if (g.is_event_blob) {
+        if (blob == nullptr ||
+            !ApplyUnionTag(*blob, g.union_tag_offset, g.union_tag_value)) {
           return kInvalidArg;
         }
       }
       context_updates_.push_back(std::move(g.items));
-      void* target_base = g.slot->target == SlotTarget::EventBlob
-                              ? static_cast<void*>(blob->bytes)
-                              : static_cast<void*>(&descriptor);
-      WriteU32At(target_base, g.slot->context_count_offset,
+      WriteU32At(g.target_base, g.count_offset,
                  static_cast<std::uint32_t>(context_updates_.back().size()));
-      WritePtrAt(target_base, g.slot->context_ptr_offset,
-                 context_updates_.back().data());
+      WritePtrAt(g.target_base, g.ptr_offset, context_updates_.back().data());
     }
   }
 
@@ -829,14 +1299,27 @@ EspResult EspSession::AttachFilterToDescriptor(RuleDescriptor& descriptor,
     if (!resolved.has_value()) {
       return kInvalidArg;
     }
-    if (!WriteResolvedFilterPtr(descriptor, blob, *resolved, filter)) {
-      return kInvalidArg;
+    if (resolved->parent_chain_scope) {
+      // VG-19 / G-01 ancestry predicate: route to the nested parent config
+      // chain instead of the process config's own Filter slot.
+      const EspResult chain_res = AttachParentChainProcessFilter(
+          descriptor, blob, *resolved, filter, single_node);
+      if (Failed(chain_res)) {
+        return chain_res;
+      }
+    } else {
+      std::optional<std::uint32_t> obj_flags;
+      std::optional<std::uint32_t> unused_pf;
+      std::optional<std::uint32_t> unused_pd;
+      CollectTreeConfigAttrs(single_node, obj_flags, unused_pf, unused_pd);
+      if (!WriteResolvedFilterPtr(descriptor, blob, *resolved, filter,
+                                  obj_flags)) {
+        return kInvalidArg;
+      }
     }
   }
 
-  if (blob != nullptr) {
-    PropagateNestedDomainInclusions(spec.eventType, *blob);
-  }
+  PropagateNestedDomainInclusions(spec.eventType, descriptor, blob);
   return kOk;
 }
 
@@ -907,6 +1390,7 @@ EspResult EspSession::BuildAndAttachRuleConfig(RuleDescriptor& descriptor,
     std::vector<const model::FilterNode*> nodes;
   };
   std::vector<SlotBucket> buckets;
+  std::vector<const model::FilterNode*> parent_chain_roots;
   for (const model::FilterNode* root : active_roots) {
     const auto target = ValidateHomogeneousFilterCtor(*root);
     if (!target.has_value()) {
@@ -919,6 +1403,10 @@ EspResult EspSession::BuildAndAttachRuleConfig(RuleDescriptor& descriptor,
     if (!resolved.has_value()) {
       Record(std::format("filter:{}", label), kInvalidArg);
       return kInvalidArg;
+    }
+    if (resolved->parent_chain_scope) {
+      parent_chain_roots.push_back(root);
+      continue;
     }
     auto it = std::ranges::find_if(buckets, [&](const SlotBucket& b) {
       return b.slot.target == resolved->target &&
@@ -942,6 +1430,33 @@ EspResult EspSession::BuildAndAttachRuleConfig(RuleDescriptor& descriptor,
       ReadPtrAt(&descriptor, kRuleEventConfigPtrOffset));
   std::vector<ScopedFilterGuard> built_slot_guards;
   built_slot_guards.reserve(buckets.size());
+
+  // VG-19 parent-chain roots attach to the nested parent config chain
+  // before the slot buckets (each carries its own resolved slot).
+  for (const model::FilterNode* root : parent_chain_roots) {
+    const auto target = ValidateHomogeneousFilterCtor(*root);
+    const auto resolved = ResolveEventFilterSlot(
+        spec.eventType, target->ctor, target->scope, target->field,
+        target->untyped_cmp, allow_completion);
+    if (!resolved.has_value() || !resolved->parent_chain_scope) {
+      Record(std::format("filter:{}", label), kInvalidArg);
+      return kInvalidArg;
+    }
+    Filter chain_raw;
+    EspResult res = CreateFilterTree(*root, chain_raw);
+    Record(std::format("filter:{}", label), res);
+    if (Failed(res) || !chain_raw) {
+      return Failed(res) ? res : kInvalidArg;
+    }
+    ScopedFilterGuard chain_guard(chain_raw, close_fn);
+    const EspResult attach_res = AttachParentChainProcessFilter(
+        descriptor, blob, *resolved, chain_guard.Get(), *root);
+    if (Failed(attach_res)) {
+      Record(std::format("filter:{}", label), attach_res);
+      return attach_res;
+    }
+    built_slot_guards.push_back(std::move(chain_guard));
+  }
 
   for (const SlotBucket& bucket : buckets) {
     Filter first_raw;
@@ -970,15 +1485,24 @@ EspResult EspSession::BuildAndAttachRuleConfig(RuleDescriptor& descriptor,
       acc.Reset(combined_raw);
     }
 
-    if (!WriteResolvedFilterPtr(descriptor, blob, bucket.slot, acc.Get())) {
+    std::optional<std::uint32_t> merged_obj_flags;
+    for (const model::FilterNode* node_ptr : bucket.nodes) {
+      std::optional<std::uint32_t> nf;
+      std::optional<std::uint32_t> unused_pf;
+      std::optional<std::uint32_t> unused_pd;
+      CollectTreeConfigAttrs(*node_ptr, nf, unused_pf, unused_pd);
+      if (nf.has_value()) {
+        merged_obj_flags = merged_obj_flags.value_or(0u) | *nf;
+      }
+    }
+    if (!WriteResolvedFilterPtr(descriptor, blob, bucket.slot, acc.Get(),
+                                merged_obj_flags)) {
       return kInvalidArg;
     }
     built_slot_guards.push_back(std::move(acc));
   }
 
-  if (blob != nullptr) {
-    PropagateNestedDomainInclusions(spec.eventType, *blob);
-  }
+  PropagateNestedDomainInclusions(spec.eventType, descriptor, blob);
   for (ScopedFilterGuard& guard : built_slot_guards) {
     filters_.push_back(guard.Release());
   }
@@ -1262,7 +1786,7 @@ InstallStatus EspSession::InstallRules(const model::RuleDocument& document,
       const std::uint32_t default_reason =
           is_boot_driver ? kBlockReasonBadImage : kBlockReasonNotFound;
       const std::uint32_t reason =
-          spec.modify_kind_override.value_or(default_reason);
+          spec.block_reason_override.value_or(default_reason);
       const bool reason_valid =
           is_boot_driver ? (reason >= kBlockReasonBadImage &&
                             reason <= kBlockReasonBadImageBootCritical)

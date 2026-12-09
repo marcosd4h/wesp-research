@@ -4,6 +4,7 @@
 #include <cstdint>
 
 #include "esp/EspEventIds.h"
+#include "esp/EspFilterSchema.h"
 #include "esp/EspIoConfigAbi.h"
 #include "esp/EspRuleAbi.h"
 
@@ -47,6 +48,40 @@ constexpr std::uint32_t kBindingKeyDataTypeNone = 0;
 constexpr std::uint32_t kBindingKeyDataTypeInteger = 1;
 constexpr std::uint32_t kBindingKeyDataTypeString = 2;
 constexpr std::uint32_t kBindingKeyDataTypeBinary = 3;
+
+// Domain-object config Flags bitmasks verified against MSDN esptypes.h, all 14
+// espclient.dll eventobject::*::new constructors, and live wesp.sys 29712.1013:
+// - Thread, Token, FileStream, FileObject, Disk, KtmTransaction accept 0..1.
+// - Process accepts 0..0x1F with (Flags & 0x18) != 0x18:
+//   * 0x08 = ESP_PROCESS_CONFIG_FLAGS_FILTER_MATCH_ANY_PARENT (matches ANY ancestor)
+//   * 0x10 = ESP_PROCESS_CONFIG_FLAGS_FILTER_MATCH_ALL_PARENTS (matches ALL ancestors)
+// - File, Volume, Pipe, Mailslot, Desktop, RegistryKey, RegistryKeyObject
+//   require Flags == 0.
+constexpr std::uint32_t kObjFlagNone = 0x00000000u;
+constexpr std::uint32_t kObjFlagSkipIfObjectAbsent = 0x00000001u;
+constexpr std::uint32_t kProcessFlagIncludeParentChain = 0x00000002u;
+constexpr std::uint32_t kProcessFlagQueryPropertiesParentChain = 0x00000004u;
+constexpr std::uint32_t kProcessFlagFilterMatchAnyParent = 0x00000008u;
+constexpr std::uint32_t kProcessFlagFilterMatchAllParents = 0x00000010u;
+constexpr std::uint32_t kProcessFlagsValidMask = 0x0000001Fu;
+constexpr std::uint32_t kProcessFlagsMatchModeMask = 0x00000018u;
+
+[[nodiscard]] constexpr bool IsValidDomainObjectFlags(
+    std::int32_t ctor, std::uint32_t flags) noexcept {
+  if (flags == kObjFlagNone) {
+    return true;
+  }
+  if (ctor == kFilterCtorProcess) {
+    return flags <= kProcessFlagsValidMask &&
+           (flags & kProcessFlagsMatchModeMask) != kProcessFlagsMatchModeMask;
+  }
+  if (ctor == kFilterCtorThread || ctor == kFilterCtorToken ||
+      ctor == kFilterCtorFileStream || ctor == kFilterCtorFileObject ||
+      ctor == kFilterCtorDisk || ctor == kFilterCtorKtm) {
+    return flags <= kObjFlagSkipIfObjectAbsent;
+  }
+  return false;
+}
 
 // Rust FFI BOOL validator in espclient.dll enforces (val & 0xFFFFFFFE) == 0.
 [[nodiscard]] constexpr bool IsValidConfigBool(std::uint32_t val) noexcept {
@@ -371,6 +406,10 @@ static_assert(sizeof(EspProcessConfigRaw) == 392);
 static_assert(offsetof(EspProcessConfigRaw, token_config) == 64);
 static_assert(offsetof(EspProcessConfigRaw, image_file_config) == 128);
 static_assert(offsetof(EspProcessConfigRaw, parent_process_config) == 384);
+// Offset of the recursive parent_process_config pointer within every
+// ESP_PROCESS_CONFIG (drives client-side ProcessConfig::try_as_ffi
+// recursion and the kernel-side parent-chain walk).
+constexpr std::size_t kProcessParentConfigPtrRelOffset = 384;
 
 struct alignas(8) EspThreadConfigRaw {
   EspDomainObjectConfigBaseRaw base{};

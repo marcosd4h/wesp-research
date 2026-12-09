@@ -741,3 +741,128 @@ TEST_CASE("ParseOptions and CommandNeedsWorker cover Phase-3 RC-07 CLI flags and
   MustReject({L"refs", L"file", L"--context-set", L"--context-remove"},
              "cannot specify both --context-set and --context-remove");
 }
+
+TEST_CASE("G-16/G-17/G-18/G-20: ParseOptions and Usage cover context, collection, queue, and IPC subcommand flags") {
+  // G-16: context value types (string, binary, int), ops, and transforms
+  {
+    const Options str_ctx = MustParse({
+        L"context",
+        L"--context-key",
+        L"7",
+        L"--context-value-type",
+        L"string",
+        L"--context-value",
+        L"hello world",
+        L"--context-op",
+        L"create-if-not-found",
+        L"--context-lifetime",
+        L"boot-session",
+    });
+    CHECK(str_ctx.context_key == "7");
+    CHECK(str_ctx.context_value_type == "string");
+    CHECK(str_ctx.context_value == "hello world");
+    CHECK(str_ctx.context_op == "create-if-not-found");
+    CHECK(str_ctx.context_lifetime == "boot-session");
+
+    const Options bin_ctx = MustParse({
+        L"context",
+        L"--context-key=9",
+        L"--context-value-type=binary",
+        L"--context-value=de ad be ef",
+        L"--context-op=create",
+    });
+    CHECK(bin_ctx.context_value_type == "binary");
+    CHECK(bin_ctx.context_value == "de ad be ef");
+
+    const Options mod_ctx = MustParse({
+        L"context",
+        L"--context-key=3",
+        L"--context-op=modify",
+        L"--context-transform=div",
+        L"--context-value=5",
+    });
+    CHECK(mod_ctx.context_op == "modify");
+    CHECK(mod_ctx.context_transform == "div");
+    CHECK(mod_ctx.context_value == "5");
+
+    MustReject({L"context", L"--context-value-type", L"float"},
+               "invalid value for --context-value-type: float");
+    MustReject({L"context", L"--context-op", L"upsert"},
+               "invalid value for --context-op: upsert");
+    MustReject({L"context", L"--context-transform", L"pow"},
+               "invalid value for --context-transform: pow");
+    MustReject({L"context", L"--context-value-type", L"binary",
+                L"--context-value", L"abc"},
+               "invalid value for --context-value: abc");
+  }
+
+  // G-17: collection flags (string flags, no-pattern-match, case-sensitive, repeatable add/remove)
+  {
+    const Options col = MustParse({
+        L"collections",
+        L"--type",
+        L"1",
+        L"--collection-lifetime",
+        L"2",
+        L"--collection-string-flags",
+        L"1",
+        L"--no-pattern-match",
+        L"--case-sensitive",
+        L"--collection-add",
+        L"-42",
+        L"--collection-add=100",
+        L"--collection-remove",
+        L"-1",
+        L"--replace-all",
+    });
+    CHECK(col.collection_type == 1u);
+    CHECK(col.collection_lifetime == 2u);
+    CHECK(col.collection_string_flags == 1u);
+    CHECK(col.collection_string_flags_set);
+    CHECK(col.no_pattern_match);
+    CHECK(col.case_sensitive);
+    CHECK(col.replace_all);
+    REQUIRE(col.collection_add.size() == 2);
+    CHECK(col.collection_add[0] == "-42");
+    CHECK(col.collection_add[1] == "100");
+    REQUIRE(col.collection_remove.size() == 1);
+    CHECK(col.collection_remove[0] == "-1");
+
+    MustReject({L"collections", L"--collection-string-flags", L"4"},
+               "invalid value for --collection-string-flags: 4");
+  }
+
+  // G-18: queue tuning flags (--queue-guid, --max-workers, --queue-buffers)
+  {
+    const Options q = MustParse({
+        L"monitor",
+        L"--rules",
+        L"r.xml",
+        L"--queue-guid",
+        L"{11223344-5566-7788-99AA-BBCCDDEEFF00}",
+        L"--max-workers",
+        L"4",
+        L"--queue-buffers",
+        L"8",
+    });
+    CHECK(q.queue_guid == "{11223344-5566-7788-99AA-BBCCDDEEFF00}");
+    CHECK(q.max_workers == 4u);
+    CHECK(q.max_workers_set);
+    CHECK(q.queue_buffers == 8u);
+    CHECK(q.queue_buffers_set);
+
+    MustReject({L"monitor", L"--queue-buffers", L"0"},
+               "invalid value for --queue-buffers: 0");
+  }
+
+  // G-20: Usage() lists all 25 ipc subcommands including enable-rule, disable-rule, delete-rule
+  {
+    const std::string usage = esptool::cli::Usage();
+    const std::size_t ipc_pos = usage.find("ipc <subcmd>");
+    REQUIRE(ipc_pos != std::string::npos);
+    const std::string ipc_block = usage.substr(ipc_pos, 400);
+    CHECK(ipc_block.find("enable-rule") != std::string::npos);
+    CHECK(ipc_block.find("disable-rule") != std::string::npos);
+    CHECK(ipc_block.find("delete-rule") != std::string::npos);
+  }
+}

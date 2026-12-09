@@ -507,6 +507,11 @@ using CollectionResolverFn = std::function<bool(
     std::string_view spec_csv,
     std::vector<model::NumericTransformSpec>& out) noexcept;
 
+// Parses a signed 64-bit integer in decimal or 0x-hex (supporting negative
+// decimal values for signed INT64 collections and integer comparands).
+[[nodiscard]] bool ParseComparandSignedInt64(std::string_view raw,
+                                             std::int64_t& out) noexcept;
+
 // Parses hex ("0x01020304", "01-02-03-04", "01 02"), GUID ("{...}"), or
 // explicit "ascii:..." literals into raw bytes.
 [[nodiscard]] bool ParseBinaryFilterBytes(std::string_view raw,

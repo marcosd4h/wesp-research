@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "TestSupport.h"
+#include "esp/EspComparandEncode.h"
 #include "esp/EspEventIds.h"
 #include "esp/EspEventSchema.h"
 #include "esp/EspFilterAbi.h"
@@ -218,8 +219,12 @@ TEST_CASE("ParseRuleText parses all 9 ESP_RULE_ACTION names, RuleFlags, id, orde
            "disjoint");
 
   // Unknown action name is rejected fail-closed, whereas "block" and "allow" succeed.
-  CHECK(MustOk(Doc(R"(<rule name="b" event="FoCreate" action="block" disposition="bad_image"/>)"))
-            .document.rules[0].modify_kind_override == 4u);
+  const auto blk_doc = MustOk(Doc(
+      R"(<rule name="b" event="FoCreate" action="block" disposition="bad_image" modifyKind="3"/>)"));
+  CHECK(blk_doc.document.rules[0].block_reason_override == 4u);
+  CHECK(blk_doc.document.rules[0].modify_kind_override == 3u);
+  CHECK(MustOk(Doc(R"(<rule name="v" event="FoCreate" action="block" disposition="virus"/>)"))
+            .document.rules[0].block_reason_override == 1u);
   CHECK(MustOk(Doc(R"(<rule name="a" event="BootLoadDriver" lifetime="persisted-early-boot" action="allow" notify="true"/>)"))
             .document.rules[0].notify);
   MustFail(Doc(R"(<rule name="r" event="FoCreate" action="not_an_action"/>)"),
@@ -402,6 +407,7 @@ TEST_CASE("CorpusXmlValidation parses all tier1 XML rules and rejects malformed 
   const std::set<std::string> semantic_neg_fixtures = {
       "deny_registry_object.xml",
       "fixture_combinator_invalid_eventtype.xml",
+      "fixture_skip_if_absent_pipe_rejected.xml",
   };
 
   std::set<std::uint32_t> covered_events;
@@ -466,4 +472,103 @@ TEST_CASE("CorpusXmlValidation parses all tier1 XML rules and rejects malformed 
     INFO(mod);
     CHECK(covered_modifies.contains(mod));
   }
+}
+
+TEST_CASE("RuleParser parses parent-chain, objectFlags, div/mod context-write, ECP include-value, ByteRange lengthKey, and G-11 collection attrs") {
+  // ABI-Bug-1: <context-write op="modify" transform="div|mod"> must succeed.
+  const auto div_mod = MustOk(Doc(
+      R"(<rule name="cw-div-mod" event="ProcessCreate" action="no-notify">)"
+      R"(<context-write target="client" key="1" op="modify" transform="div" value="2"/>)"
+      R"(<context-write target="client" key="2" op="modify" transform="mod" value="5"/>)"
+      R"(</rule>)"));
+  REQUIRE(div_mod.document.rules[0].contextWrites.size() == 2);
+  CHECK(div_mod.document.rules[0].contextWrites[0].transform ==
+        esptool::esp::kEspTransformDivide);
+  CHECK(div_mod.document.rules[0].contextWrites[1].transform ==
+        esptool::esp::kEspTransformModulo);
+
+  // G-13: standalone lengthKey on ByteRange <bind-property>.
+  const auto br_bind = MustOk(Doc(
+      R"(<rule name="br-len" event="FoRead" action="no-notify">)"
+      R"(<bind-property field="ReadRange" lengthKey="42"/>)"
+      R"(</rule>)"));
+  REQUIRE(br_bind.document.rules[0].bindings.size() == 1);
+  CHECK(br_bind.document.rules[0].bindings[0].bindingKey == 0u);
+  CHECK(br_bind.document.rules[0].bindings[0].lengthBindingKey == 42u);
+
+  // G-07: <include-value field="EcpList" ecpGuid="..." includeEcpContext="true"/>.
+  const auto ecp_inc = MustOk(Doc(
+      R"(<rule name="ecp-inc" event="FoCreate" action="notify">)"
+      R"(<include-value field="EcpList" ecpGuid="{11111111-2222-3333-4444-555555555555}" includeEcpContext="true"/>)"
+      R"(</rule>)"));
+  REQUIRE(ecp_inc.document.rules[0].valueIncludes.size() == 1);
+  CHECK(ecp_inc.document.rules[0].valueIncludes[0].ecpGuid ==
+        "{11111111-2222-3333-4444-555555555555}");
+  CHECK(ecp_inc.document.rules[0].valueIncludes[0].includeEcpContext);
+
+  // G-11: supportPatternMatch="false", removeAllExisting="true", <entry op="add|remove">
+  // including inside open="true" collections.
+  const auto col_doc = MustOk(Doc(
+      R"(<collections>)"
+      R"(<collection name="lit" type="string" caseSensitive="true" supportPatternMatch="false" removeAllExisting="true">)"
+      R"(<entry op="add">foo*bar</entry>)"
+      R"(<entry op="remove">baz</entry>)"
+      R"(</collection>)"
+      R"(<collection name="opened" type="integer" open="true" guid="{11111111-2222-3333-4444-555555555555}">)"
+      R"(<entry op="add">-42</entry>)"
+      R"(<entry op="remove" value="7"/>)"
+      R"(</collection>)"
+      R"(</collections>)"
+      R"(<rule name="r" event="ProcessCreate" action="no-notify"/>)"));
+  REQUIRE(col_doc.document.collections.size() == 2);
+  CHECK(col_doc.document.collections[0].stringFlags == 1u);
+  CHECK_FALSE(col_doc.document.collections[0].supportPatternMatch);
+  CHECK(col_doc.document.collections[0].removeAllExisting);
+  REQUIRE(col_doc.document.collections[0].entryUpdates.size() == 2);
+  CHECK(col_doc.document.collections[0].entryUpdates[0].op == 1u);
+  CHECK(col_doc.document.collections[0].entryUpdates[0].value == "foo*bar");
+  CHECK(col_doc.document.collections[0].entryUpdates[1].op == 2u);
+  CHECK(col_doc.document.collections[0].entryUpdates[1].value == "baz");
+  REQUIRE(col_doc.document.collections[0].entries.size() == 1);
+  REQUIRE(col_doc.document.collections[1].entryUpdates.size() == 2);
+  CHECK(col_doc.document.collections[1].entryUpdates[0].value == "-42");
+  CHECK(col_doc.document.collections[1].entryUpdates[1].op == 2u);
+  CHECK(col_doc.document.collections[1].entryUpdates[1].value == "7");
+
+  // G-01 / G-06: combinator parentFlags/parentDepth, skipIfAbsent, and fail-closed flag checks.
+  const auto comb = MustOk(Doc(
+      R"(<rule name="pc" event="ProcessCreate" action="notify">)"
+      R"(<and scope="ancestors" parentFlags="0x11" parentDepth="2" skipIfAbsent="true">)"
+      R"(<filter type="process" property="20" op="contains" value="cmd.exe"/>)"
+      R"(<filter type="process" property="1" op="gt" value="4"/>)"
+      R"(</and>)"
+      R"(</rule>)"));
+  CHECK(comb.document.rules[0].filter.parentFlags == 0x11u);
+  CHECK(comb.document.rules[0].filter.parentDepth == 2u);
+  CHECK(comb.document.rules[0].filter.objectFlags == 0x01u);
+
+  const auto sym_any = MustOk(Doc(
+      R"(<rule name="sym-any" event="ProcessCreate" action="notify">)"
+      R"(<filter type="process" scope="ancestors" parentFlags="match_any_parent" property="6" op="gt" value="4"/>)"
+      R"(</rule>)"));
+  CHECK(sym_any.document.rules[0].filter.parentFlags ==
+        esptool::esp::kProcessFlagFilterMatchAnyParent);
+  CHECK(sym_any.document.rules[0].filter.parentFlags == 0x08u);
+
+  const auto sym_all = MustOk(Doc(
+      R"(<rule name="sym-all" event="ProcessCreate" action="notify">)"
+      R"(<filter type="process" scope="ancestors" parentFlags="match_all_parents" property="6" op="gt" value="4"/>)"
+      R"(</rule>)"));
+  CHECK(sym_all.document.rules[0].filter.parentFlags ==
+        esptool::esp::kProcessFlagFilterMatchAllParents);
+  CHECK(sym_all.document.rules[0].filter.parentFlags == 0x10u);
+
+  MustFail(Doc(R"(<rule name="bad-pf1" event="ProcessCreate" action="notify">)"
+               R"(<filter type="process" scope="parent" parentFlags="0x20" property="1" op="eq" value="4"/>)"
+               R"(</rule>)"),
+           "parentFlags");
+  MustFail(Doc(R"(<rule name="bad-pf2" event="ProcessCreate" action="notify">)"
+               R"(<filter type="process" scope="parent" parentFlags="0x18" property="1" op="eq" value="4"/>)"
+               R"(</rule>)"),
+           "parentFlags");
 }

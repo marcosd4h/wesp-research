@@ -200,7 +200,7 @@ TEST_CASE("EventSchema covers 0 + 46 active events with exact blob_size, union t
   }
 
   // Verify top-level RuleDescriptor fallback filter & query offsets.
-  REQUIRE(kRuleDescriptorFallbackSlots.size() == 6);
+  REQUIRE(kRuleDescriptorFallbackSlots.size() == 16);
   CHECK(kRuleDescriptorFallbackSlots[0].filter_offset == 40);
   CHECK(kRuleDescriptorFallbackSlots[0].query_count_offset == 64);
   CHECK(kRuleDescriptorFallbackSlots[1].filter_offset == 104);
@@ -213,6 +213,8 @@ TEST_CASE("EventSchema covers 0 + 46 active events with exact blob_size, union t
   CHECK(kRuleDescriptorFallbackSlots[4].filter_offset == 688);
   CHECK(kRuleDescriptorFallbackSlots[5].mode_flags_offset == 744);
   CHECK(kRuleDescriptorFallbackSlots[5].filter_offset == 752);
+  CHECK(kRuleDescriptorFallbackSlots[6].mode_flags_offset == 808);
+  CHECK(kRuleDescriptorFallbackSlots[10].mode_flags_offset == 288);
 
   // Exhaustively verify all 19 official ESP_*_CONFIG rule value/composite structs:
   // 1. ESP_INTEGER_CONFIG (16B) & 2. ESP_BOOL_CONFIG (16B)
@@ -597,6 +599,285 @@ TEST_CASE("PropagateNestedDomainInclusions on 3002, 3008, and 3009 sets +1432/+1
     CHECK(U32At(b, kCfgProcessIncludeOffset) == 1u);
     CHECK(U32At(b, kCfgFileObjectIncludeOffset) == 0u);
     CHECK(U32At(b, 1384 + kObjCfgIncludeRelOffset) == 1u);
+  }
+
+  session.Disconnect();
+  g_sstate = nullptr;
+}
+
+TEST_CASE("G-03 IoBase value slots, G-04 AccessState slots, and G-08 nested domain slots") {
+  using namespace esptool::esp;
+
+  // G-03: All 18 minifilter I/O events expose all 5 ESP_IO_OPERATION_CONFIG base value slots.
+  constexpr std::array<std::uint32_t, 18> kIoEvents = {
+      2000, 2001, 2002, 2003, 2004, 3000, 3001, 3002, 3003,
+      3004, 3005, 3006, 3007, 3008, 3009, 4000, 4002, 5000,
+  };
+  for (const std::uint32_t ev : kIoEvents) {
+    INFO("IO Event: " << ev);
+    CHECK(ResolveEventValueSlot(ev, "IoFlags") != nullptr);
+    CHECK(ResolveEventValueSlot(ev, "IrpFlags") != nullptr);
+    CHECK(ResolveEventValueSlot(ev, "OperationFlags") != nullptr);
+    CHECK(ResolveEventValueSlot(ev, "RequestorModeIsKernelMode") != nullptr);
+    CHECK(ResolveEventValueSlot(ev, "IoPriorityHint") != nullptr);
+  }
+  CHECK(ResolveEventValueSlot(6000, "IoPriorityHint") != nullptr);
+
+  // G-04: All 6 AccessState fields on FoCreate(2000), FoOpen(2001), PipeCreate(5000), MailslotCreate(6000).
+  struct AccessStateExpect {
+    std::uint32_t ev;
+    std::size_t base;
+  };
+  for (const AccessStateExpect& ex :
+       {AccessStateExpect{2000, 1592}, AccessStateExpect{2001, 1576},
+        AccessStateExpect{5000, 1528}, AccessStateExpect{6000, 1496}}) {
+    INFO("AccessState Event: " << ex.ev);
+    const auto* f = ResolveEventValueSlot(ex.ev, "AccessState.Flags");
+    const auto* rem = ResolveEventValueSlot(ex.ev, "AccessState.RemainingDesiredAccess");
+    const auto* prev = ResolveEventValueSlot(ex.ev, "AccessState.PreviouslyGrantedAccess");
+    const auto* orig = ResolveEventValueSlot(ex.ev, "AccessState.OriginalGrantedAccess");
+    const auto* sd = ResolveEventValueSlot(ex.ev, "AccessState.SecurityDescriptor");
+    REQUIRE(f != nullptr);
+    REQUIRE(rem != nullptr);
+    REQUIRE(prev != nullptr);
+    REQUIRE(orig != nullptr);
+    REQUIRE(sd != nullptr);
+    CHECK(f->filter_offset == ex.base);
+    CHECK(rem->filter_offset == ex.base + 16);
+    CHECK(prev->filter_offset == ex.base + 32);
+    CHECK(orig->filter_offset == ex.base + 48);
+    CHECK(sd->filter_offset == ex.base + 64);
+    const auto subj = ResolveEventFilterSlot(ex.ev, kFilterCtorToken, "subject");
+    REQUIRE(subj.has_value());
+    CHECK(subj->mode_flags_offset == ex.base + 88);
+  }
+
+  // G-08: Nested domain slots across Thread, ProcessCreate, I/O, Volume/Pipe/Mailslot, Reg, Ob.
+  CHECK(ResolveEventFilterSlot(1, kFilterCtorToken, "owning-process")->mode_flags_offset == 192);
+  CHECK(ResolveEventFilterSlot(1000, kFilterCtorFileStream, "process-image")->mode_flags_offset == 128);
+  CHECK(ResolveEventFilterSlot(1000, kFilterCtorProcess, "creator")->mode_flags_offset == 936);
+  CHECK(ResolveEventFilterSlot(2002, kFilterCtorVolume, "fileobject-volume")->union_tag_value == kFoTargetVolume);
+  CHECK(ResolveEventFilterSlot(2002, kFilterCtorPipe, "target")->union_tag_value == kFoTargetPipe);
+  CHECK(ResolveEventFilterSlot(4000, kFilterCtorToken, "requestor")->mode_flags_offset == 600);
+  CHECK(ResolveEventFilterSlot(5000, kFilterCtorToken, "requestor")->mode_flags_offset == 600);
+  CHECK(ResolveEventFilterSlot(6000, kFilterCtorToken, "requestor")->mode_flags_offset == 600);
+  CHECK(ResolveEventFilterSlot(7000, kFilterCtorRegistryKey, "result", {}, EspComparisonType::None, true)->mode_flags_offset == 256);
+  CHECK(ResolveEventFilterSlot(7001, kFilterCtorRegistryKey, "result", {}, EspComparisonType::None, true)->mode_flags_offset == 208);
+  CHECK(ResolveEventFilterSlot(7007, kFilterCtorKtm, "file-ktm")->mode_flags_offset == 256);
+  CHECK(ResolveEventFilterSlot(8001, kFilterCtorToken, "source")->mode_flags_offset == 592);
+  CHECK(ResolveEventFilterSlot(8001, kFilterCtorToken, "target-process")->mode_flags_offset == 984);
+  CHECK(ResolveEventFilterSlot(7000, kFilterCtorFileStream, "actor-image")->mode_flags_offset == 808);
+  CHECK(ResolveEventFilterSlot(7000, kFilterCtorProcess, "actor-thread-process")->mode_flags_offset == 288);
+}
+
+TEST_CASE("G-01 parent-chain fixes, G-06 objectFlags, G-07 ECP descriptors, G-12/G-13 rule install") {
+  using namespace esptool::esp;
+  SchemaMockState state;
+  g_sstate = &state;
+  EspApi api;
+  BindSchemaMock(api);
+  EspSession session(api);
+  REQUIRE(session.Connect(esptool::model::ClientSpec{}));
+  REQUIRE(session.CreateQueue());
+
+  // 1. G-01: scope="ancestors" defaults to walk flag 0x10 at depth 1 (not dead no-op),
+  //    and parentDepth="3" attaches filter at depth 3 (not depth 1).
+  {
+    const auto doc = ParseRuleText(
+        R"(<esptool><rule name="anc-walk" event="ProcessCreate" action="notify">)"
+        R"(<filter type="process" scope="ancestors" property="20" op="contains" value="cmd.exe"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(doc.ok);
+    REQUIRE(session.InstallRules(doc.document) == InstallStatus::Complete);
+    const auto* head = static_cast<const EspProcessConfigRaw*>(
+        PtrAt(state.last_blob_copy.bytes, kProcessParentConfigPtrRelOffset));
+    REQUIRE(head != nullptr);
+    CHECK(head->base.mode_flags == kProcessFlagFilterMatchAnyParent);
+    CHECK(head->base.mode_flags == 0x08u);
+    CHECK(head->base.object_config.filter != nullptr);
+    CHECK(head->parent_process_config == nullptr);
+
+    const auto doc3 = ParseRuleText(
+        R"(<esptool><rule name="depth3" event="ProcessCreate" action="notify">)"
+        R"(<filter type="process" scope="parent" parentDepth="3" parentFlags="0x09" property="6" op="gt" value="4"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(doc3.ok);
+    REQUIRE(session.InstallRules(doc3.document) == InstallStatus::Complete);
+    const auto* n1 = static_cast<const EspProcessConfigRaw*>(
+        PtrAt(state.last_blob_copy.bytes, kProcessParentConfigPtrRelOffset));
+    REQUIRE(n1 != nullptr);
+    CHECK(n1->base.object_config.filter == nullptr);
+    REQUIRE(n1->parent_process_config != nullptr);
+    CHECK(n1->parent_process_config->base.object_config.filter == nullptr);
+    REQUIRE(n1->parent_process_config->parent_process_config != nullptr);
+    const auto* n3 = n1->parent_process_config->parent_process_config;
+    CHECK(n3->base.object_config.filter != nullptr);
+    CHECK(n3->base.mode_flags == 0x09u);
+  }
+
+  // 2. G-01: RuleDescriptor actor CurrentProcessConfig (+680, parent ptr +1064) on RegCreateKey (7000)
+  //    AND parent <query>/<bind-property>/<context-write> + inclusion propagation.
+  {
+    const auto doc = ParseRuleText(
+        R"(<esptool><rule name="reg-actor-parent" event="RegCreateKey" action="notify">)"
+        R"(<and scope="ancestors" parentFlags="0x11" parentDepth="2" processFlags="0x02">)"
+        R"(<filter type="process" property="20" op="contains" value="powershell.exe"/>)"
+        R"(<filter type="process" property="6" op="gt" value="4"/>)"
+        R"(</and>)"
+        R"(<query kind="process" scope="parent" parentDepth="2" properties="6,20"/>)"
+        R"(<bind-property target="process" scope="parent" parentDepth="2" property="6" key="88"/>)"
+        R"(<context-write target="process" scope="parent" parentDepth="2" key="3" valueType="integer" value="5"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(doc.ok);
+    REQUIRE(session.InstallRules(doc.document) == InstallStatus::Complete);
+    const auto* desc_bytes =
+        reinterpret_cast<const std::uint8_t*>(&state.last_rule_desc);
+    CHECK(U32At(desc_bytes, 680) == 0x02u);  // child CurrentProcessConfig Flags
+    CHECK(U32At(desc_bytes, 680 + kObjCfgIncludeRelOffset) == 1u);  // propagated!
+    const auto* p1 = static_cast<const EspProcessConfigRaw*>(PtrAt(desc_bytes, 680 + 384));
+    REQUIRE(p1 != nullptr);
+    CHECK(p1->base.object_config.include_in_notification == 1u);
+    REQUIRE(p1->parent_process_config != nullptr);
+    const auto* p2 = p1->parent_process_config;
+    CHECK(p2->base.mode_flags == 0x11u);
+    CHECK(p2->base.object_config.filter != nullptr);
+    CHECK(p2->base.object_config.include_in_notification == 1u);
+    CHECK(p2->base.properties_count == 2u);
+    CHECK(p2->base.object_config.bindings_count == 1u);
+    CHECK(p2->base.object_config.context_config.updates_count == 1u);
+  }
+
+  // 3. G-01: ObCreateHandle (8000) parent-chain sets union tag +0 = 2, and
+  //    ObDuplicateHandle (8001) supports scope="source-parent" (+528+384).
+  {
+    const auto ob8000 = ParseRuleText(
+        R"(<esptool><rule name="ob8000-p" event="ObCreateHandle" action="notify">)"
+        R"(<filter type="process" scope="parent" property="6" op="gt" value="4"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(ob8000.ok);
+    REQUIRE(session.InstallRules(ob8000.document) == InstallStatus::Complete);
+    CHECK(U32At(state.last_blob_copy.bytes, 0) == 2u);  // TargetObjectType = Process
+    CHECK(PtrAt(state.last_blob_copy.bytes, 8 + 384) != nullptr);
+
+    const auto ob8001 = ParseRuleText(
+        R"(<esptool><rule name="ob8001-sp" event="ObDuplicateHandle" action="notify">)"
+        R"(<filter type="process" scope="source-parent" property="6" op="gt" value="4"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(ob8001.ok);
+    REQUIRE(session.InstallRules(ob8001.document) == InstallStatus::Complete);
+    CHECK(PtrAt(state.last_blob_copy.bytes, 528 + 384) != nullptr);
+
+    // Union-tag conflict atomicity (#20 Finding 2): TargetObjectType=1 (Thread)
+    // must NOT have Thread.Flags at +8 mutated when a conflicting Process
+    // scope="parent" filter with objectFlags="0x01" fails closed.
+    RuleDescriptor conflict_desc{};
+    const auto ob8000_thread = ParseRuleText(
+        R"(<esptool><rule name="ob8000-thr" event="ObCreateHandle" action="notify">)"
+        R"(<filter type="thread" property="1" op="gt" value="0"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(ob8000_thread.ok);
+    REQUIRE(session.AttachFilterToDescriptor(
+                conflict_desc, ob8000_thread.document.rules[0],
+                Filter{reinterpret_cast<void*>(0x6001)}) == kOk);
+    auto* conflict_blob = static_cast<FoIoConfigBlob*>(
+        PtrAt(&conflict_desc, kRuleEventConfigPtrOffset));
+    REQUIRE(conflict_blob != nullptr);
+    REQUIRE(U32At(conflict_blob->bytes, 0) == 1u);
+    REQUIRE(U32At(conflict_blob->bytes, 8) == 0u);
+    const auto ob8000_parent_conflict = ParseRuleText(
+        R"(<esptool><rule name="ob8000-p-conf" event="ObCreateHandle" action="notify">)"
+        R"(<filter type="process" scope="parent" objectFlags="0x01" property="6" op="gt" value="4"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(ob8000_parent_conflict.ok);
+    const auto resolved_p =
+        ResolveEventFilterSlot(kEventObCreateHandle, kFilterCtorProcess, "parent");
+    REQUIRE(resolved_p.has_value());
+    CHECK(session.AttachParentChainProcessFilter(
+              conflict_desc, conflict_blob, *resolved_p,
+              Filter{reinterpret_cast<void*>(0x6002)},
+              ob8000_parent_conflict.document.rules[0].filter) == kInvalidArg);
+    CHECK(U32At(conflict_blob->bytes, 0) == 1u);
+    CHECK(U32At(conflict_blob->bytes, 8) == 0u);
+    CHECK(PtrAt(conflict_blob->bytes, 8 + 384) == nullptr);
+  }
+
+  // 4. G-06: skipIfAbsent="true" accepted on Thread/Process/Token/FileStream/FileObject/Disk/Ktm,
+  //    rejected fail-closed on Pipe/Volume/Desktop/Mailslot/RegistryKey/RegistryKeyObject.
+  {
+    const auto ok_skip = ParseRuleText(
+        R"(<esptool><rule name="skip-ok" event="FoCreate" action="notify">)"
+        R"(<filter type="thread" scope="requestor" skipIfAbsent="true" property="1" op="gt" value="0"/>)"
+        R"(<filter type="fileobject" skipIfAbsent="true" property="1" op="contains" value="test"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(ok_skip.ok);
+    REQUIRE(session.InstallRules(ok_skip.document) == InstallStatus::Complete);
+    CHECK(U32At(state.last_blob_copy.bytes, 16) == 1u);
+    CHECK(U32At(state.last_blob_copy.bytes, 928) == 1u);
+
+    const auto bad_pipe = ParseRuleText(
+        R"(<esptool><rule name="skip-pipe" event="PipeCreate" action="notify">)"
+        R"(<filter type="pipe" skipIfAbsent="true" property="1" op="contains" value="p"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(bad_pipe.ok);
+    CHECK(session.InstallRules(bad_pipe.document) == InstallStatus::Failed);
+
+    const auto bad_vol = ParseRuleText(
+        R"(<esptool><rule name="skip-vol" event="VolumeDismount" action="notify">)"
+        R"(<filter type="volume" skipIfAbsent="true" property="1" op="contains" value="C"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(bad_vol.ok);
+    CHECK(session.InstallRules(bad_vol.document) == InstallStatus::Failed);
+
+    const auto bad_reg = ParseRuleText(
+        R"(<esptool><rule name="skip-reg" event="RegCreateKey" action="notify">)"
+        R"(<filter type="registry" skipIfAbsent="true" property="1" op="contains" value="Software"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(bad_reg.ok);
+    CHECK(session.InstallRules(bad_reg.document) == InstallStatus::Failed);
+  }
+
+  // 5. G-07 ECP descriptors, G-12 RemoteClient/RegValueQuery standalone Include, G-13 ByteRange lengthKey.
+  {
+    const auto ecp_rc = ParseRuleText(
+        R"(<esptool><rule name="ecp-rc" event="FoCreate" action="notify">)"
+        R"(<include-value field="EcpList" ecpGuid="{11111111-2222-3333-4444-555555555555}" includeEcpContext="true"/>)"
+        R"(<include-value field="EcpList" ecpGuid="{22222222-3333-4444-5555-666666666666}" includeEcpContext="false"/>)"
+        R"(<include-value field="RemoteClient.IpAddress"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(ecp_rc.ok);
+    REQUIRE(session.InstallRules(ecp_rc.document) == InstallStatus::Complete);
+    const std::uint8_t* b = state.last_blob_copy.bytes;
+    CHECK(U32At(b, 1480 + 8) == 2u);
+    const auto* descs = static_cast<const EspEcpDescriptorConfigRaw*>(PtrAt(b, 1480 + 16));
+    REQUIRE(descs != nullptr);
+    CHECK(descs[0].include_in_notification == 1u);
+    CHECK(descs[0].include_ecp_context == 1u);
+    CHECK(descs[1].include_in_notification == 1u);
+    CHECK(descs[1].include_ecp_context == 0u);
+    CHECK(U32At(b, 1584) == 1u);  // RemoteClient.IncludeInNotification
+
+    const auto reg_inc = ParseRuleText(
+        R"(<esptool><rule name="reg-vq-inc" event="RegSetValueKey" action="notify">)"
+        R"(<include-value field="OldData.DataType"/>)"
+        R"(<include-value field="NewData.DataSize"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(reg_inc.ok);
+    REQUIRE(session.InstallRules(reg_inc.document) == InstallStatus::Complete);
+    CHECK(U32At(state.last_blob_copy.bytes, 272) == 1u);
+    CHECK(U32At(state.last_blob_copy.bytes, 336) == 1u);
+
+    const auto br_doc = ParseRuleText(
+        R"(<esptool><rule name="br-len-only" event="FoRead" action="notify">)"
+        R"(<bind-property field="ReadRange" lengthKey="77"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(br_doc.ok);
+    REQUIRE(session.InstallRules(br_doc.document) == InstallStatus::Complete);
+    std::uint64_t off_k = 0;
+    std::uint64_t len_k = 0;
+    std::memcpy(&off_k, state.last_blob_copy.bytes + 1384 + 8, sizeof(off_k));
+    std::memcpy(&len_k, state.last_blob_copy.bytes + 1384 + 16, sizeof(len_k));
+    CHECK(off_k == 0u);
+    CHECK(len_k == 77u);
   }
 
   session.Disconnect();

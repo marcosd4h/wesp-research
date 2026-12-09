@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises AccessState value slots (RemainingDesiredAccess, Flags) and
+  SubjectToken (scope="subject") filter + query on FoCreate (2000).
+-->
+<esptool>
+  <client name="esptool-fo-access-state" altitude="413150"/>
+  <rules>
+    <rule name="focreate-access-state-subject-token" event="FoCreate"
+          eventType="2000" lifetime="transient" action="notify">
+      <filter type="0" field="AccessState.RemainingDesiredAccess"
+              op="any_bit_set" value="0x40000002"/>
+      <filter type="0" field="AccessState.Flags" op="ge" value="0"/>
+      <filter type="12" scope="subject" property="11" op="ge" value="0x3000"/>
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_access_state_fo.txt"/>
+      <query kind="token" scope="subject" properties="10,11"/>
+    </rule>
+  </rules>
+</esptool>

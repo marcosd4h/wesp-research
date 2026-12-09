@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises AccessState.RemainingDesiredAccess and SubjectToken (scope="subject")
+  on PipeCreate (5000).
+-->
+<esptool>
+  <client name="esptool-pipe-access-state" altitude="413160"/>
+  <rules>
+    <rule name="pipecreate-access-state-subject-token" event="PipeCreate"
+          eventType="5000" lifetime="transient" action="notify">
+      <filter type="0" field="AccessState.RemainingDesiredAccess"
+              op="gt" value="0"/>
+      <filter type="12" scope="subject" property="11" op="ge" value="0x3000"/>
+      <filter type="14" property="1" op="contains" value="esptool_pipe_as_pos"/>
+    </rule>
+  </rules>
+</esptool>

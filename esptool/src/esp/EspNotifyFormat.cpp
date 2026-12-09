@@ -108,6 +108,7 @@ void AppendDecodedQuery(const EspPropertyQueryRaw& query,
     prop.raw_value = item.raw_value;
     prop.name = item.property_name;
     prop.formatted_value = item.formatted_value;
+    prop.json_value = item.json_value;
     prop.is_string = item.is_string;
     out.push_back(std::move(prop));
   }
@@ -344,6 +345,64 @@ std::string FormatQueueNotification(const std::byte* bytes, unsigned index) {
         prop.formatted_value);
   }
   return line;
+}
+
+std::string FormatNotificationKeysJson(const NotificationKeys& keys,
+                                       unsigned index) {
+  const std::string_view event_name = EventTypePascalName(keys.event_type);
+  const auto queue_bytes =
+      std::bit_cast<std::array<std::uint8_t, 16>>(keys.event_queue_id);
+  const auto rule_bytes =
+      std::bit_cast<std::array<std::uint8_t, 16>>(keys.rule_id);
+  std::string json = std::format(
+      "{{\"index\":{},\"event_id\":{},\"version\":{},\"action\":{},\"flags\":{},"
+      "\"event_type\":{},\"event_name\":\"{}\",\"queue_id\":\"{}\","
+      "\"rule_id\":\"{}\",\"pid\":{},\"tid\":{},\"name\":\"{}\",\"params\":{{",
+      index, keys.event_id, keys.version, keys.rule_action,
+      keys.notification_flags, keys.event_type, EscapeJsonString(event_name),
+      EscapeJsonString(text::FormatGuid(queue_bytes)),
+      EscapeJsonString(text::FormatGuid(rule_bytes)), keys.pid, keys.tid,
+      EscapeJsonString(keys.name));
+  for (std::size_t i = 0; i < keys.param_fields.size(); ++i) {
+    if (i > 0) {
+      json += ",";
+    }
+    json += std::format("\"{}\":\"{}\"",
+                        EscapeJsonString(keys.param_fields[i].name),
+                        EscapeJsonString(keys.param_fields[i].value));
+  }
+  json += "},\"properties\":[";
+  for (std::size_t i = 0; i < keys.properties.size(); ++i) {
+    const DecodedProperty& prop = keys.properties[i];
+    if (i > 0) {
+      json += ",";
+    }
+    const std::string val_json =
+        prop.json_value.empty()
+            ? std::format("\"{}\"", EscapeJsonString(prop.formatted_value))
+            : prop.json_value;
+    json += std::format(
+        "{{\"family\":\"{}\",\"id\":{},\"name\":\"{}\",\"role\":\"{}\","
+        "\"type\":\"{}\",\"value\":{}}}",
+        EscapeJsonString(prop.family), prop.id, EscapeJsonString(prop.name),
+        EscapeJsonString(prop.role),
+        EscapeJsonString(VariantTypeName(prop.type)), val_json);
+  }
+  json += "]}";
+  return json;
+}
+
+std::string FormatQueueNotificationJson(const std::byte* bytes,
+                                        unsigned index) {
+  NotificationKeys keys;
+  if (!DecodeNotificationKeys(bytes, keys)) {
+    return std::format(
+        "{{\"index\":{},\"event_id\":0,\"version\":0,\"action\":0,\"flags\":0,"
+        "\"event_type\":0,\"event_name\":\"None\",\"pid\":0,\"tid\":0,"
+        "\"name\":\"\",\"params\":{{}},\"properties\":[]}}",
+        index);
+  }
+  return FormatNotificationKeysJson(keys, index);
 }
 
 }  // namespace esptool::esp

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises standalone lengthKey on ByteRange <bind-property>, <filter bindingKey>,
+  ByteRange op="subset" and op="disjoint", and <include-value field="WriteBuffer">.
+-->
+<esptool>
+  <client name="esptool-fowrite-br-bind" altitude="413080"/>
+  <rules>
+    <rule name="fowrite-byterange-lengthkey-ops" event="FoWrite"
+          eventType="2003" lifetime="transient" action="notify">
+      <bind-property field="WriteRange" lengthKey="202"/>
+      <filter type="0" field="WriteBufferSize" comparisonType="3" op="eq"
+              bindingKey="202"/>
+      <and>
+        <filter type="0" field="WriteRange" comparisonType="9" op="subset"
+                rangeOffset="0" rangeLength="32"/>
+        <filter type="0" field="WriteRange" comparisonType="9" op="disjoint"
+                rangeOffset="64" rangeLength="64"/>
+      </and>
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_br_bind_target.txt"/>
+      <include-value field="WriteBuffer" include="true"/>
+    </rule>
+  </rules>
+</esptool>

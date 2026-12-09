@@ -467,6 +467,7 @@ struct DecodedEspProperty {
 struct DecodedCollectionEntry {
   std::uint32_t collection_type = 0;  // 1=INTEGER, 2=STRING, 3=BINARY
   std::uint64_t integer_value = 0;
+  std::int64_t signed_integer_value = 0;
   std::string string_value;
   std::vector<std::uint8_t> binary_value;
   std::string formatted_value;
@@ -521,5 +522,26 @@ struct DecodedClientDescriptor {
     NotifyReadableFn readable = NotifyAlwaysReadable);
 
 [[nodiscard]] std::string EscapeJsonString(std::string_view input);
+
+[[nodiscard]] std::string_view StorageBusTypeName(std::uint32_t val) noexcept;
+[[nodiscard]] std::string_view DeviceTypeName(std::uint32_t val) noexcept;
+
+[[nodiscard]] std::string FormatMemoryAddressBasicText(
+    const EspMemoryAddressBasicRaw& mbi);
+[[nodiscard]] std::string FormatSecurityDescriptorParam(
+    const void* sd_ptr, NotifyReadableFn readable = NotifyAlwaysReadable);
+[[nodiscard]] std::string FormatSidParam(
+    const void* sid_ptr, NotifyReadableFn readable = NotifyAlwaysReadable);
+[[nodiscard]] std::string FormatBoundedBufferParam(
+    const void* data, std::uint32_t size,
+    NotifyReadableFn readable = NotifyAlwaysReadable);
+[[nodiscard]] std::string FormatRemoteIpAddressParam(
+    const EspRemoteIpAddressRaw& ip);
+[[nodiscard]] std::string FormatEaDescriptorParam(
+    const EspEaDescriptorRaw& desc,
+    NotifyReadableFn readable = NotifyAlwaysReadable);
+[[nodiscard]] std::string FormatEcpDescriptorParam(
+    const EspEcpDescriptorRaw& desc,
+    NotifyReadableFn readable = NotifyAlwaysReadable);
 
 }  // namespace esptool::esp

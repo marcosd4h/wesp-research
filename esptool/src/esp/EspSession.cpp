@@ -27,6 +27,71 @@
 namespace esptool::esp {
 namespace {
 
+[[nodiscard]] bool IsReadableMemoryRange(const std::byte* pointer,
+                                         std::size_t size) noexcept {
+  if (pointer == nullptr || size == 0) {
+    return false;
+  }
+  const auto start = reinterpret_cast<std::uintptr_t>(pointer);
+  if (start + size < start) {
+    return false;
+  }
+  std::uintptr_t cursor = start;
+  const std::uintptr_t end = start + size;
+  while (cursor < end) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &mbi, sizeof(mbi)) !=
+        sizeof(mbi)) {
+      return false;
+    }
+    if (mbi.State != MEM_COMMIT) {
+      return false;
+    }
+    const DWORD protect = mbi.Protect & 0xFFu;
+    const bool readable =
+        protect == PAGE_READONLY || protect == PAGE_READWRITE ||
+        protect == PAGE_WRITECOPY || protect == PAGE_EXECUTE_READ ||
+        protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY;
+    if (!readable || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
+      return false;
+    }
+    const auto region_end =
+        reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    if (region_end <= cursor) {
+      return false;
+    }
+    cursor = region_end;
+  }
+  return true;
+}
+
+// Detects a queue-disconnect sentinel: EventType == 0 (ESP_EVENT_TYPE_NONE)
+// with ESP_EVENT_NOTIFICATION_FLAGS_DISCONNECTED (0x1). Real buffered events
+// that occurred while the queue was disconnected (e.g. early boot or between
+// EspUpdateRules and EspConnectEventQueueWithCallback) carry EventType != 0
+// with flags == 0x1 and MUST be delivered, completed, and re-armed normally.
+[[nodiscard]] bool IsDisconnectedNotification(const std::byte* bytes) noexcept {
+  if (bytes == nullptr) {
+    return false;
+  }
+  EspEventNotificationRaw header{};
+  if (!ReadPod(bytes, 0, &header, &IsReadableMemoryRange)) {
+    return false;
+  }
+  if (header.version != kEventNotificationVersion1 ||
+      header.notification_data == nullptr) {
+    return false;
+  }
+  const auto* data_bytes =
+      reinterpret_cast<const std::byte*>(header.notification_data);
+  EspNotificationDataV1Raw data{};
+  if (!ReadPod(data_bytes, 0, &data, &IsReadableMemoryRange)) {
+    return false;
+  }
+  return data.event_type == kEventNone &&
+         (data.notification_flags & kNotificationFlagDisconnected) != 0u;
+}
+
 void DecodeContextKeyArray(const void* raw_keys, int count,
                            std::vector<DecodedContextKey>* out_keys) {
   if (out_keys == nullptr) {
@@ -265,6 +330,8 @@ void EspSession::Disconnect() {
   integer_entries_.clear();
   binary_entries_.clear();
   fo_io_configs_.clear();
+  parent_process_configs_.clear();
+  ecp_descriptor_configs_.clear();
   filter_strings_.clear();
   collection_entries_.clear();
   comparand_arena_ = ComparandArena{};
@@ -275,6 +342,7 @@ void EspSession::Disconnect() {
   context_updates_.clear();
   subrule_arrays_.clear();
   dynamic_queries_.clear();
+  queue_disconnected_ = false;
   last_notify_query_ok_ = true;
   state_changes_received_ = 0;
   UnregisterIfOwned();
@@ -290,7 +358,7 @@ void EspSession::UnregisterIfOwned() {
   registered_this_session_ = false;
 }
 
-bool EspSession::CreateQueue(std::uint32_t lifetime) {
+bool EspSession::CreateQueue(std::uint32_t lifetime, const Guid* explicit_id) {
   const auto fn = RequireTyped<CreateEventQueueFn>("EspCreateEventQueue");
   if (fn == nullptr || !client_handle_) {
     return false;
@@ -305,7 +373,11 @@ bool EspSession::CreateQueue(std::uint32_t lifetime) {
     TeardownQueueGracefully();
   }
   EventQueueDescriptor descriptor{};
+  if (explicit_id != nullptr) {
+    descriptor.id = *explicit_id;
+  }
   descriptor.lifetime = lifetime;
+  queue_disconnected_ = false;
   return Adopt("EspCreateEventQueue", queue_handle_, [&](void** slot) {
     return fn(AsSharedWrapper(client_handle_), &descriptor, slot);
   });
@@ -569,17 +641,20 @@ bool EspSession::DeletePersistedEventQueue(const Guid& queue_id) {
 }
 
 bool EspSession::ConnectQueueToCallback(QueueNotifyAbi callback,
-                                        EspSession* context) {
+                                        EspSession* context,
+                                        std::uint32_t max_worker_threads) {
   const auto fn =
       RequireTyped<ConnectQueueCallbackFn>("EspConnectEventQueueWithCallback");
   if (fn == nullptr || !queue_handle_) {
     return false;
   }
-  const EspResult result = fn(AsSharedWrapper(queue_handle_), 0,
+  const EspResult result = fn(AsSharedWrapper(queue_handle_),
+                              max_worker_threads,
                               reinterpret_cast<void*>(callback), context);
   Record("EspConnectEventQueueWithCallback", result);
   if (Succeeded(result)) {
     queue_connected_ = true;
+    queue_disconnected_ = false;
     return true;
   }
   return false;
@@ -645,10 +720,11 @@ bool EspSession::GetEventCapabilities(std::uint32_t event_type,
 }
 
 bool EspSession::ConnectAndArm() {
-  if (!ConnectQueueToCallback(&OnQueueNotification, this)) {
+  if (!ConnectQueueToCallback(&OnQueueNotification, this,
+                              queue_max_worker_threads_)) {
     return false;
   }
-  return ArmNotification();
+  return ArmNotifications(queue_arm_count_);
 }
 
 bool EspSession::AllocateAndArmNotification(Notification& out) {
@@ -705,6 +781,20 @@ bool EspSession::ArmNotification() {
     Record("EspAllocateEventNotification", kOk);
   }
   return ArmNotification(notification_);
+}
+
+bool EspSession::ArmNotifications(std::uint32_t count) {
+  const std::uint32_t target_count = count > 0u ? count : 1u;
+  if (!ArmNotification()) {
+    return false;
+  }
+  for (std::uint32_t i = 1; i < target_count; ++i) {
+    Notification extra;
+    if (!AllocateAndArmNotification(extra)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool EspSession::CompleteNotification(Notification target) {
@@ -771,7 +861,7 @@ bool EspSession::CreateStringCollection(const std::wstring& value,
   return Succeeded(update_result);
 }
 
-bool EspSession::CreateIntegerCollection(std::uint64_t value, Collection& out) {
+bool EspSession::CreateIntegerCollection(std::int64_t value, Collection& out) {
   const auto create_fn =
       RequireTyped<CreateCollectionFn>("EspCreateCollection");
   const auto update_fn =
@@ -791,7 +881,7 @@ bool EspSession::CreateIntegerCollection(std::uint64_t value, Collection& out) {
   collections_.push_back(out);
   CollectionIntegerUpdateEntry entry{};
   entry.operation = kCollectionUpdateAdd;
-  entry.value = static_cast<std::int64_t>(value);
+  entry.value = value;
   integer_entries_.push_back(entry);
   const EspResult update_result = update_fn(
       AsSharedWrapper(out), kCollectionUpdateFlagNone, 1,
@@ -1060,6 +1150,13 @@ bool EspSession::ConsumeNotification(HANDLE wait_event,
 bool EspSession::EmitCompleteAndRearm(Notification delivered,
                                       unsigned max_notifications) {
   const auto* bytes = static_cast<const std::byte*>(delivered.get());
+  if (bytes != nullptr && IsDisconnectedNotification(bytes)) {
+    queue_disconnected_ = true;
+    queue_connected_ = false;
+    Log::Info("notification queue disconnected sentinel received");
+    Record("notification:disconnected", kOk);
+    return false;
+  }
   ++notifications_received_;
   if (bytes != nullptr) {
     NotificationKeys nkeys;
@@ -1100,6 +1197,7 @@ bool EspSession::EmitCompleteAndRearm(Notification delivered,
 void EspSession::PumpNotifications(unsigned milliseconds,
                                    unsigned max_notifications) {
   notifications_received_ = 0;
+  queue_disconnected_ = false;
   ResetRuleHitCounts();
   if (!queue_handle_) {
     Warn(
@@ -1110,7 +1208,8 @@ void EspSession::PumpNotifications(unsigned milliseconds,
     }
     return;
   }
-  if (!ConnectQueueToCallback(&OnQueueNotification, this)) {
+  if (!ConnectQueueToCallback(&OnQueueNotification, this,
+                              queue_max_worker_threads_)) {
     return;
   }
 
@@ -1121,7 +1220,7 @@ void EspSession::PumpNotifications(unsigned milliseconds,
   }
   pump_event_ = event.get();
 
-  if (!ArmNotification()) {
+  if (!ArmNotifications(queue_arm_count_)) {
     pump_event_ = nullptr;
     return;
   }
@@ -1170,6 +1269,7 @@ void EspSession::PumpConnectedIocp(HANDLE iocp_port, unsigned milliseconds,
 void EspSession::PumpNotificationsIocp(unsigned milliseconds,
                                        unsigned max_notifications) {
   notifications_received_ = 0;
+  queue_disconnected_ = false;
   ResetRuleHitCounts();
   if (!queue_handle_) {
     Warn(
@@ -1181,10 +1281,10 @@ void EspSession::PumpNotificationsIocp(unsigned milliseconds,
     return;
   }
   UniqueHandle iocp;
-  if (!ConnectQueueToIocp(0, iocp)) {
+  if (!ConnectQueueToIocp(queue_max_worker_threads_, iocp)) {
     return;
   }
-  if (owned_notifications_.empty() && !ArmNotification()) {
+  if (owned_notifications_.empty() && !ArmNotifications(queue_arm_count_)) {
     return;
   }
   PumpConnectedIocp(iocp.get(), milliseconds, max_notifications);

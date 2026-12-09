@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises IoOperationConfig base value slots (RequestorModeIsKernelMode,
+  IrpFlags, OperationFlags, IoPriorityHint) on FoOpen (2001) along with
+  integer comparison operators lt and le.
+-->
+<esptool>
+  <client name="esptool-foopen-iobase" altitude="413130"/>
+  <rules>
+    <rule name="foopen-io-base-slots" event="FoOpen" eventType="2001"
+          lifetime="transient" action="notify">
+      <filter type="0" field="RequestorModeIsKernelMode" op="eq" value="false"/>
+      <filter type="0" field="IrpFlags" op="ge" value="0"/>
+      <filter type="0" field="OperationFlags" op="ge" value="0"/>
+      <filter type="0" field="IoPriorityHint" op="lt" value="5"/>
+      <filter type="0" field="IoPriorityHint" op="le" value="4"/>
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_io_base_open.txt"/>
+    </rule>
+  </rules>
+</esptool>

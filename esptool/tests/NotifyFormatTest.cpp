@@ -212,3 +212,43 @@ TEST_CASE("DecodeNotificationKeys prefers requestor_process/thread over current_
   CHECK(keys.pid == 1111u);
   CHECK(keys.tid == 2222u);
 }
+
+TEST_CASE("FormatQueueNotification and FormatQueueNotificationJson emit extended G-09 param_fields and properties") {
+  using namespace esptool::esp;
+
+  const std::array<std::uint8_t, 4> img_hash = {0x12, 0x34, 0x56, 0x78};
+  const std::array<std::uint8_t, 2> thumb = {0xFE, 0xDC};
+  EspBootLoadDriverParametersRaw params{};
+  params.image_flags = 0x3u;
+  params.image_hash_algorithm = 0x800Cu;
+  params.image_hash_size = 4u;
+  params.image_hash = img_hash.data();
+  params.thumbprint_hash_algorithm = 0x8004u;
+  params.certificate_thumbprint_size = 2u;
+  params.certificate_thumbprint = thumb.data();
+
+  EspNotificationDataV1Raw data{};
+  data.event_id = 555;
+  data.rule_action = 1;
+  data.event_type = kEventBootLoadDriver;
+  data.event_parameters = &params;
+
+  EspEventNotificationRaw notif{};
+  notif.version = kEventNotificationVersion1;
+  notif.notification_data = &data;
+
+  const std::string text = FormatQueueNotification(
+      reinterpret_cast<const std::byte*>(&notif), 2);
+  CHECK(text.find("param[ImageHash]: size=4 hex=12345678") !=
+        std::string::npos);
+  CHECK(text.find("param[CertificateThumbprint]: size=2 hex=fedc") !=
+        std::string::npos);
+
+  const std::string json = FormatQueueNotificationJson(
+      reinterpret_cast<const std::byte*>(&notif), 2);
+  CHECK(json.find("\"event_type\":9000") != std::string::npos);
+  CHECK(json.find("\"ImageHash\":\"size=4 hex=12345678\"") !=
+        std::string::npos);
+  CHECK(json.find("\"CertificateThumbprint\":\"size=2 hex=fedc\"") !=
+        std::string::npos);
+}

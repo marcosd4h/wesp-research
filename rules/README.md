@@ -1,8 +1,8 @@
 Esptool XML Rule Document Specification and Reference
 
-`rules/` contains `152` UTF-8 XML rule documents consumed by `esptool`. `EspSession::InstallRules` (`esptool/src/esp/EspRuleInstall.cpp`) compiles rule descriptors from XML elements and attributes rather than from file names. Leaf file names encode the role, event domain, filter constructor, and qualifier for test automation and lookup.
+`rules/` contains `177` UTF-8 XML rule documents consumed by `esptool`. `EspSession::InstallRules` (`esptool/src/esp/EspRuleInstall.cpp`) compiles rule descriptors from XML elements and attributes rather than from file names. Leaf file names encode the role, event domain, filter constructor, and qualifier for test automation and lookup.
 
-`smoke/rules.manifest.json` indexes all `152` XML files (`"count": 152`) with SHA-256 digests, event IDs, filter constructors, comparison types, actions, permission tiers, and negative-control flags. Both `esptool_tests.exe` (`*CorpusXmlValidation*` and `*ManifestSha256*`) and `smoke/Run-EsptoolSmoke.ps1` validate `100%` of the corpus against this manifest.
+`smoke/rules.manifest.json` indexes all `177` XML files (`"count": 177`) with SHA-256 digests, event IDs, filter constructors, comparison types, actions, permission tiers, and negative-control flags. Both `esptool_tests.exe` (`*CorpusXmlValidation*` and `*ManifestSha256*`) and `smoke/Run-EsptoolSmoke.ps1` validate `100%` of the corpus against this manifest.
 
 # Consumption Model and CLI Session Contracts
 
@@ -151,9 +151,23 @@ Element and attribute validation failures append `" (line N)"` via `MakeError`. 
 | `include-value include must be true or false` | `<include-value include="...">` is not boolean |
 | `include-value format must be dos (1) or nt (2)` | `<include-value format="...">` is not `1`, `2`, `dos`, or `nt` |
 | `include-value includeEaBuffers must be true or false` | `<include-value includeEaBuffers="...">` is not boolean |
+| `include-value includeEcpContext must be true or false` | `<include-value includeEcpContext="...">` is not boolean |
+| `objectFlags is not a valid flag mask` | `objectFlags` is neither a `UINT32` mask nor valid symbolic object flag tokens |
+| `processFlags is not a valid flag mask` | `processFlags` is neither a `UINT32` mask nor valid symbolic `ESP_PROCESS_CONFIG_FLAGS` tokens |
+| `skipIfAbsent must be true or false` | `skipIfAbsent` is not boolean |
+| `filter parentFlags is not a number` | `parentFlags` is neither a valid `UINT32` mask nor symbolic parent-chain flag tokens |
+| `filter parentFlags must be < 0x20 and cannot set both 0x08 and 0x10` | `parentFlags` exceeds `0x1F` or combines mutually exclusive `0x08` (`ANY`) and `0x10` (`ALL`) |
+| `filter parentDepth must be 1..8` | `parentDepth` is outside `1..8` |
+| `<prefix>CaseSensitive / <prefix>CaseInsensitive must be true or false` | Composite sub-predicate case-sensitivity attribute is not boolean |
+| `<prefix>BindingKey / LhsOffset / LhsLength / RhsOffset / RhsLength is not a number` | Composite sub-predicate numeric binding or byte-slice attribute is malformed |
+| `<prefix>LhsTransforms / <prefix>RhsTransforms is invalid` | Composite sub-predicate numerical transform list failed `ParseNumericalTransformSpecs` |
 | `collection type must be integer, string, or binary` | `<collection type="...">` is not `1..3` or `integer`, `string`, `binary` |
 | `collection lifetime must be 1..3` | `<collection lifetime="...">` is outside `1..3` and known lifetime names |
 | `collection caseSensitive must be true or false` | `<collection caseSensitive="...">` is not boolean |
+| `collection supportPatternMatch must be true or false` | `<collection supportPatternMatch="...">` is not boolean |
+| `collection stringFlags must be 0..3` | `<collection stringFlags="...">` is outside `0..3` |
+| `collection removeAllExisting must be true or false` | `<collection removeAllExisting="...">` is not boolean |
+| `<entry> op must be add (1) or remove (2)` | `<entry op="...">` is not `1`, `2`, `add`, `remove`, or `delete` |
 | `collection guid is not a valid GUID` | `<collection guid="...">` is not a valid GUID |
 | `open="true" requires guid` | `<collection open="true">` omits `guid` |
 
@@ -228,10 +242,10 @@ Each `<rule>` compiles into an `ESP_RULE_DESCRIPTOR` (`1,128` ABI bytes; `RuleDe
 | `action` | Token or `UINT64` | `1` (`notify`) | `ESP_RULE_ACTION` (`1..9`); numeric `0` normalizes to `1` (`NOTIFY`) |
 | `notify` | Boolean | `false` | Attaches the session `ESP_EVENT_QUEUE` to `u.Block.AsyncEventQueue` (`+1120` on `Action 5`) or `u.Allow.AsyncEventQueue` (`+1112` on `Action 6`) |
 | `subrule` | Boolean | `false` | Marks the rule as a child subrule excluded from top-level `EspUpdateRules` `ADD` entries |
-| `disposition` / `reason` | Token or `1..5` | `3` (or `4` on `9000`) | `ESP_BLOCK_REASON` (`1..5`) written to `+1112` on `Action 5` (`reason` is accepted when `disposition` is omitted) |
+| `blockReason` / `disposition` / `reason` | Token or `1..5` | `3` (or `4` on `9000`) | `ESP_BLOCK_REASON` (`1..5`) written to `+1112` on `Action 5` (`blockReason` > `disposition` > `reason`; stored independently of `modifyKind`) |
 | `selector` | `UINT32` | Unset | Low-level action selector override; if paired with a symbolic `action`, both must resolve to the same `1..9` code or installation fails closed |
 | `modifier` | `UINT32` | Unset | Low-level override for `RuleDescriptor.lifetime` (`+24`) |
-| `modifyKind` | `UINT32` | Unset | Low-level numeric override for `u.Block.Reason` (`+1112`), superseded if `disposition` or `reason` is also present |
+| `modifyKind` | `UINT32` | Unset | Low-level numeric override for `EventModify.Type` (no longer collides with `blockReason`/`disposition` on `Action 5`) |
 
 ## Symbolic Event Resolution (`event`)
 
@@ -392,26 +406,30 @@ Multiple `<modify>` elements on `8000`, `8001`, or `2000` are packed sequentiall
 | `scope` | String | Optional | Object slot disambiguator |
 | `property` | Token or `UINT32` | Object form | Numeric property ID, symbolic property name, or `context:<key>` (`!= 0`) |
 | `field` | String | Value form | Standalone `ValueSlotSpec` name (writes `BindingKey` directly at `filter_offset + 8`) |
-| `key` (or `bindingKey`) | `UINT64` | Yes | Non-zero `UINT64` binding key identifier |
-| `lengthKey` | `UINT64` | Optional | `ESP_BYTE_RANGE_CONFIG.LengthBindingKey` written at `filter_offset + 16` |
+| `key` (or `bindingKey`) | `UINT64` | Required (unless `ByteRange` `lengthKey` is set) | Non-zero `UINT64` binding key identifier (`OffsetBindingKey` on `ESP_BYTE_RANGE_CONFIG`; may be omitted on `ByteRange` when `lengthKey` alone is bound) |
+| `lengthKey` | `UINT64` | Optional | `ESP_BYTE_RANGE_CONFIG.LengthBindingKey` written at `filter_offset + 16` (usable standalone or paired with `key`) |
 | `dataType` | Token or `1..3` | Optional | `ESP_REG_DATA_CONFIG.BindingKeyDataType` (`1=integer`, `2=string` default, `3=binary`) written at `filter_offset + 16` |
 
 ## Standalone Value Notification Inclusion (`<include-value>`)
 
-Scalar integer and boolean `ESP_*_CONFIG` fields are always present in event notifications, whereas variable-length or pointer-backed value slots require explicit `IncludeInNotification = 1`. `<include-value>` configures those flags on per-event `ValueSlotSpec` entries:
+Scalar integer and boolean `ESP_*_CONFIG` fields are always present in event notifications, whereas variable-length, ECP, composite, or pointer-backed value slots require explicit `IncludeInNotification = 1`. `<include-value>` configures those flags on per-event `ValueSlotSpec` entries:
 
 ```xml
 <include-value field="ImagePath" include="true" format="nt"/>
 <include-value field="ExtendedAttributes" include="true" includeEaBuffers="true"/>
-<include-value field="RemoteClient.ShareName" include="true"/>
+<include-value field="EcpList" ecpGuid="{e1777b21-847e-4837-aa4a-6433a9271001}" includeEcpContext="true"/>
+<include-value field="RemoteClient" include="true"/>
+<include-value field="OldData" include="true"/>
 ```
 
 | Attribute | Type | Default | Semantics |
 |---|---|---|---|
-| `field` | String | Required | Standalone `ValueSlotSpec` field name on the rule's `EventSchema` |
-| `include` | Boolean | `true` | Writes `IncludeInNotification` (`1` or `0`) at `+16` (`STRING`, `BINARY`, `PATH`, `SID`, `SECURITY_DESCRIPTOR`, `MEMORY_ADDRESS_BASIC`), `+8` (`EA_LIST`), or `+20` (`REG_DATA`), and propagates `1` to `parent_include_offset` (`RemoteClient`, `OldData`, `NewData`, `Data`) |
+| `field` | String | Required | Standalone `ValueSlotSpec` field name on the rule's `EventSchema` (including composite parent names `RemoteClient`, `OldData`, `NewData`, `Data`, and `EcpList`) |
+| `include` | Boolean | `true` | Writes `IncludeInNotification` (`1` or `0`) at `+16` (`STRING`, `BINARY`, `PATH`, `SID`, `SECURITY_DESCRIPTOR`, `MEMORY_ADDRESS_BASIC`), `+8` (`EA_LIST`), or `+20` (`REG_DATA`), and propagates `1` to `parent_include_offset` (`RemoteClient` `+80`, `OldData`/`NewData`/`Data` `ESP_REG_VALUE_QUERY_CONFIG +56`) — including standalone `RemoteClient` / `RegValueQuery` parent toggles |
 | `format` | Token or `1..2` | `nt` (`2`) | `ESP_PATH_FORMAT` written at `ESP_PATH_CONFIG + 20`: `1` (`dos`) or `2` (`nt`) when `include="true"`, or `0` (`NONE`) when `include="false"` |
 | `includeEaBuffers` | Boolean | `false` | Sets `ESP_EA_LIST_CONFIG.IncludeEaValueBuffers` (`+12`) and forces `IncludeInNotification = 1` (`+8`) |
+| `ecpGuid` / `ecp` | GUID | Unset | Required when `field="EcpList"`; appends a `24`-byte `ESP_ECP_DESCRIPTOR_CONFIG` (`+0 GUID Ecp`, `+16 IncludeInNotification`, `+20 IncludeEcpContext`) to `ESP_ECP_LIST_CONFIG.Descriptors[]` (multiple `<include-value field="EcpList"/>` entries accumulate on the same rule) |
+| `includeEcpContext` | Boolean | `false` | Sets `ESP_ECP_DESCRIPTOR_CONFIG.IncludeEcpContext` (`+20`) on `EcpList` entries |
 
 ## Rule-Time and Post-Notification Queries (`<query>`)
 
@@ -426,9 +444,10 @@ Scalar integer and boolean `ESP_*_CONFIG` fields are always present in event not
 | Attribute | Type | Default | Semantics |
 |---|---|---|---|
 | `kind` | String | Required | Canonical kinds: `client`, `desktop`, `disk`, `event`, `file`, `fileobject`, `filestream`, `ktm`, `mailslot`, `pipe`, `process`, `registry`, `registry-key-object`, `thread`, `token`, `volume`; aliases: `fo` (`fileobject`), `stream` (`filestream`), `registry-key` (`registry`), `reg-key-object` (`registry-key-object`), `ktm-transaction` and `transaction` (`ktm`), `process-token` (`token`), `thread-token` (`thread-token`) |
-| `scope` | String | `""` | Optional slot disambiguator (`target`, `actor`, `requestor`, `creator`, `parent`, `lock-owner`, `source`, `target-process`, `result`) |
+| `scope` | String | `""` | Optional slot disambiguator (`target`, `actor`, `actor-thread`, `requestor`, `subject`, `creator`, `parent`, `ancestors`, qualified `*-parent`/`*-ancestors`, `lock-owner`, `source`, `target-process`, `result`) |
 | `properties` | CSV | `""` | Comma-separated positive property IDs, symbolic property names, or `context:<key>` tokens (`Token:1` `DEFAULT_DACL` is supported here even though filtering returns `E_NOTIMPL`) |
 | `context` | CSV | `""` | Post-notification live context-key actions on the minted object reference: `set`, `enum`, or `set,enum` |
+| `skipIfAbsent` / `objectFlags` / `processFlags` / `parentFlags` / `parentDepth` | Bool / Mask / `1..8` | `0` / `1` | Optional object config `Flags` (`+0`) and parent-chain depth/walk flags on `<query>` (validated via `IsValidDomainObjectFlags`) |
 
 # Event Configuration Schema and Filter Attachment
 
@@ -438,16 +457,17 @@ Scalar integer and boolean `ESP_*_CONFIG` fields are always present in event not
 
 - **Scalar and pointer value configs (`15`)**: `ESP_INTEGER_CONFIG` (`16`B), `ESP_BOOL_CONFIG` (`16`B), `ESP_STRING_CONFIG` (`24`B), `ESP_BINARY_CONFIG` (`24`B), `ESP_PATH_CONFIG` (`24`B, `+20 NotificationFormat` `1=DOS, 2=NT`), `ESP_BYTE_RANGE_CONFIG` (`24`B, `+8 OffsetBindingKey`, `+16 LengthBindingKey`), `ESP_SID_CONFIG` (`24`B), `ESP_SECURITY_DESCRIPTOR_CONFIG` (`24`B), `ESP_MEMORY_ADDRESS_BASIC_CONFIG` (`24`B), `ESP_NETWORK_IP_ADDRESS_CONFIG` (`8`B), `ESP_NETWORK_PORT_CONFIG` (`8`B), `ESP_EA_LIST_CONFIG` (`16`B), `ESP_ECP_DESCRIPTOR_CONFIG` (`24`B), `ESP_ECP_LIST_CONFIG` (`24`B), and `ESP_REG_DATA_CONFIG` (`24`B, `+16 BindingKeyDataType` `1..3`).
 - **Composite sub-configs (`4`)**: `ESP_REG_VALUE_QUERY_CONFIG` (`64`B), `ESP_REMOTE_CLIENT_CONFIG` (`88`B), `ESP_ACCESS_STATE_CONFIG` (`152`B), and `ESP_IO_OPERATION_CONFIG` (`1,384`B, embedded at `+0` of `2000..3009`, `4000`, `4002`, `5000`, and `6000`).
-- **Domain object configs (`14`)**: Every `ESP_<DOMAIN>_CONFIG` begins with a `64`-byte `EspDomainObjectConfigBaseRaw` header (`+0 ModeFlags == 0`, `+8 Filter`, `+16/+24 ContextConfig`, `+32 IncludeInNotification`, `+36/+40 Bindings`, `+48/+56 Properties`): `64`B leaf configs (`Token`, `Disk`, `RegistryKey`, `Desktop`, `KtmTransaction`, `Pipe`, `Mailslot`), `128`B `ESP_VOLUME_CONFIG` (`+64 Disk`), `192`B `ESP_FILE_CONFIG` (`+64 Volume`), `192`B `ESP_REGISTRY_KEY_OBJECT_CONFIG` (`+64 RegistryKey`, `+128 KtmTransaction`), `256`B `ESP_FILE_STREAM_CONFIG` (`+64 File`), `392`B `ESP_FILE_OBJECT_CONFIG` (`+64 KtmTransaction`, `+128 TargetObjectType` `{1=FileStream, 2=Volume, 3=Pipe, 4=Mailslot}`, `+136` union), `392`B `ESP_PROCESS_CONFIG` (`+64 Token`, `+128 ImageFileStream`, `+384 ParentProcessConfig*`), and `520`B `ESP_THREAD_CONFIG` (`+64 Token`, `+128 OwningProcess`).
+- **Domain object configs (`14`)**: Every `ESP_<DOMAIN>_CONFIG` begins with a `64`-byte `EspDomainObjectConfigBaseRaw` header (`+0 Flags`, `+8 Filter`, `+16/+24 ContextConfig`, `+32 IncludeInNotification`, `+36/+40 Bindings`, `+48/+56 Properties`): `64`B leaf configs (`Token`, `Disk`, `RegistryKey`, `Desktop`, `KtmTransaction`, `Pipe`, `Mailslot`), `128`B `ESP_VOLUME_CONFIG` (`+64 Disk`), `192`B `ESP_FILE_CONFIG` (`+64 Volume`), `192`B `ESP_REGISTRY_KEY_OBJECT_CONFIG` (`+64 RegistryKey`, `+128 KtmTransaction`), `256`B `ESP_FILE_STREAM_CONFIG` (`+64 File`), `392`B `ESP_FILE_OBJECT_CONFIG` (`+64 KtmTransaction`, `+128 TargetObjectType` `{1=FileStream, 2=Volume, 3=Pipe, 4=Mailslot}`, `+136` union), `392`B `ESP_PROCESS_CONFIG` (`+64 Token`, `+128 ImageFileStream`, `+384 ParentProcessConfig*`), and `520`B `ESP_THREAD_CONFIG` (`+64 Token`, `+128 OwningProcess`). `SKIP_IF_OBJECT_ABSENT` (`0x01`) is valid on `Thread`, `Process`, `Token`, `FileStream`, `FileObject`, `Disk`, and `KtmTransaction` (`Flags == 0` required fail-closed on the other `7` configs). `ESP_PROCESS_CONFIG` additionally supports `0x02 = INCLUDE_EVENT_OBJECT_PARENT_CHAIN`, `0x04 = QUERY_PROPERTIES_PARENT_CHAIN`, `0x08 = FILTER_MATCH_ANY_PARENT`, and `0x10 = FILTER_MATCH_ALL_PARENTS` (`0x08` and `0x10` mutually exclusive; empirically confirmed on live `wesp.sys` Build `10.0.29712.1013` matching MSDN `esptypes.h`).
 
 ## Scope Routing (`scope="..."`) and Top-Level Fallback Slots
 
 `ResolveEventFilterSlot` and `ResolveEventObjectSlotByKind` (`esptool/src/esp/EspFilterAttach.h`) resolve `(eventType, ctor/kind, scope, field)` fail-closed:
 
-1. If `scope` is `actor`, `current`, or `acting` (or `actor-thread` / `current-thread` / `thread-token` for `Token`), routing binds directly to the `6` top-level `RuleDescriptor` header/actor slots (`event` at `+40`, `client` at `+104`, `thread` at `+160`, `thread-token` at `+224`, `process` at `+680`, `token` at `+744`).
-2. Otherwise, `esptool` searches the event's `EventSchemaEntry::object_slots` in order. When `scope` is empty or `"target"`, the first matching non-completion-only slot (or completion-only slot when `allow_completion` holds) is selected. When an event-specific `scope` (`requestor`, `creator`, `parent`, `lock-owner`, `source`, `target-process`, `result`) is specified, only a slot with that exact scope matches; if none exists on that event, attachment fails closed with `E_INVALIDARG` (`0x80070057`) rather than falling back to an actor slot.
-3. When `scope` is empty and the event has no domain object slot for `ctor` (for example, `Client` or `Event` on any event, or `Process` on `7000` `RegCreateKey`), routing falls back to the top-level `RuleDescriptor` actor slots. Domain-specific constructors lacking a top-level slot (`Desktop`, `Disk`, `File`, `FileObject`, `FileStream`, `RegistryKey`, `RegistryKeyObject`, `Volume`, `Pipe`, `Mailslot`, `KtmTransaction`) fail closed if the target `eventType` does not expose that domain slot.
-4. Conflicting union tags on the same rule (such as `Desktop` tag `10` and `Thread` tag `1` simultaneously at `+0` of `8000` `ObCreateHandle`, or `Pipe` tag `3` and `Mailslot` tag `4` at `+1056` of `2001` `FoOpen`) fail closed in `ApplyUnionTag`. On `4000` (`VolumeMount`), `PopulateDefaultNotificationQueries` keeps `TargetFileObject.IncludeInNotification` (`+960`) at `0` because `IRP_MJ_VOLUME_MOUNT` has no `TargetFileObject`.
+1. If `scope` is `actor`, `current`, or `acting` (or `actor-thread` / `current-thread` / `thread-token` for `Token`), routing binds directly to the `16` top-level `RuleDescriptor` header/actor slots (`event` at `+40`, `client` at `+104`, `thread` at `+160`, `thread-token` at `+224`, `CurrentThread.OwningProcess` + nested `Token`/`ImageFile` at `+288..+608`, `CurrentProcess` at `+680`, `CurrentProcess.Token` at `+744`, and `CurrentProcess.ImageFile` `FileStream`/`File`/`Volume`/`Disk` at `+808..+1000`).
+2. Otherwise, `esptool` searches the event's `EventSchemaEntry::object_slots` in order (including `scope="subject"` for `AccessState.SubjectToken` on `2000`, `2001`, `5000`, `6000` and all nested `OwningProcess`/`ImageFile`/`Token`/`ResultObject.RegistryKey`/`File.Transaction` slots). When `scope` is empty or `"target"`, the first matching non-completion-only slot (or completion-only slot when `allow_completion` holds) is selected. When an event-specific `scope` (`requestor`, `subject`, `creator`, `parent`, `lock-owner`, `source`, `target-process`, `result`) is specified, only a slot with that exact scope matches; if none exists on that event, attachment fails closed with `E_INVALIDARG` (`0x80070057`) rather than falling back to an actor slot.
+3. **Parent-chain `Process` scopes (`scope="parent"` / `"ancestors"` and qualified `*-parent` / `*-ancestors`)**: Targets `ESP_PROCESS_CONFIG.ParentProcessConfig` (`+384`) on either `FoIoConfigBlob` or `RuleDescriptor` (`CurrentProcessConfig +1064`, `CurrentThread.OwningProcess +672`), supporting `actor-parent`, `actor-thread-parent`, `requestor-parent`, `source-parent`, `target-process-parent`, `lock-owner-parent`, `creator-parent`, `target-parent`, and their `-ancestors` counterparts (including atomic union-tag `TargetObjectType = 2` on `8000`/`8001`). `scope="ancestors"` defaults `parentFlags` to `0x08` (`FILTER_MATCH_ANY_PARENT`) at depth `1`; `parentDepth="1..8"` places the filter at exact depth `N`.
+4. When `scope` is empty and the event has no domain object slot for `ctor` (for example, `Client` or `Event` on any event, or `Process` on `7000` `RegCreateKey`), routing falls back to the top-level `RuleDescriptor` actor slots. Domain-specific constructors lacking a top-level slot (`Desktop`, `Disk`, `File`, `FileObject`, `FileStream`, `RegistryKey`, `RegistryKeyObject`, `Volume`, `Pipe`, `Mailslot`, `KtmTransaction`) fail closed if the target `eventType` does not expose that domain slot.
+5. Conflicting union tags on the same rule (such as `Desktop` tag `10` and `Thread` tag `1` simultaneously at `+0` of `8000` `ObCreateHandle`, or `Pipe` tag `3` and `Mailslot` tag `4` at `+1056` of `2001` `FoOpen`) fail closed in `ApplyUnionTag`. On `4000` (`VolumeMount`), `PopulateDefaultNotificationQueries` keeps `TargetFileObject.IncludeInNotification` (`+960`) at `0` because `IRP_MJ_VOLUME_MOUNT` has no `TargetFileObject`. All `18` minifilter I/O events (`2000..3009`, `4000`, `4002`, `5000`, `6000`) automatically expose the `5` `ESP_IO_OPERATION_CONFIG` base value slots (`IoFlags +0`, `IrpFlags +1320`, `OperationFlags +1336`, `RequestorModeIsKernelMode +1352`, `IoPriorityHint +1368`).
 
 ## Complete `47`-Entry `EventSchema` Catalog (`0` + `46` Active Events)
 
@@ -462,8 +482,8 @@ Capability bitmask flags (`ESP_EVENT_CAPABILITIES`): `0x01 = MONITOR`, `0x02 = B
 | `1000` | `ESP_EVENT_TYPE_PROCESS_CREATE` (`ProcessCreate`, `process_create`) | `1,328`B | `0x03` | `0` | `process [target] @0`, `token [target] @64`, `fileobject [target] @392`, `ktm [target] @456`, `filestream/file/volume/disk [target, tag +520=1] @528..720`, `thread [creator] @808` | `OriginalCommandLine` (`+784`, `STRING`) |
 | `1001` | `ESP_EVENT_TYPE_PROCESS_TERMINATE` (`ProcessTerminate`, `process_terminate`) | `392`B | `0x01` | `0` | `process [target] @0`, `token [target] @64`, `filestream/file/volume/disk [target] @128..320` | None |
 | `1002` | `ESP_EVENT_TYPE_PROCESS_LOAD_IMAGE` (`ProcessLoadImage`, `process_load_image`, `LoadImage`, `ImageLoad`) | `880`B | `0x01` | `0` | `process [target] @0`, `token [target] @64`, `fileobject [target] @392`, `ktm [target] @456`, `filestream/file/volume/disk [target, tag +520=1] @528..720` | `ImageBase` (`+784`, `INTEGER`), `ImageBaseBasic` (`+800`, `MEMORY_ADDRESS_BASIC`), `ImageBaseMappedFilePath` / `ImagePath` (`+824`, `PATH`), `ImageSize` (`+848`, `INTEGER`), `Properties` (`+864`, `INTEGER`) |
-| `2000` | `ESP_EVENT_TYPE_FO_CREATE` (`FoCreate`, `fo_create`, `FileCreate`) | `1,760`B | `0x1B` | `3` | `IoCommon`: `thread/thread-token [requestor] @16/80`, `process/token [requestor] @536/600`, `fileobject/ktm [target] @928/992`, `filestream/file/volume/disk [target, tag +1056=1] @1064..1256` | `IoFlags` (`+0`), `DesiredAccess` (`+1384`), `CreateOptions` (`+1400`), `CreateDisposition` (`+1416`), `FileAttributes` (`+1432`), `ShareAccess` (`+1448`), `AllocationSize` (`+1464`), `EcpList` (`+1480`, `ECP_LIST`), `RemoteClient.IsPresent` (`+1504`, `BOOL`), `RemoteClient.ShareName` (`+1520`, `STRING`), `RemoteClient.UserSid` (`+1544`, `SID`), `RemoteClient.IpAddress` (`+1568`, `NETWORK_IP_ADDRESS`), `RemoteClient.Port` (`+1576`, `NETWORK_PORT`), `AccessState.SecurityDescriptor` (`+1656`, `SECURITY_DESCRIPTOR`), `CreateOutcome` (`+1744`, `INTEGER`, completion-only) |
-| `2001` | `ESP_EVENT_TYPE_FO_OPEN` (`FoOpen`, `fo_open`, `FileOpen`) | `1,728`B | `0x03` | `0` | `IoCommon` + `pipe [target, tag +1056=3] @1064`, `mailslot [target, tag +1056=4] @1064` | `DesiredAccess` (`+1384`), `CreateOptions` (`+1400`), `CreateDisposition` (`+1416`), `FileAttributes` (`+1432`), `ShareAccess` (`+1448`), `EcpList` (`+1464`), `RemoteClient.*` (`+1488..+1560`), `AccessState.SecurityDescriptor` (`+1640`) |
+| `2000` | `ESP_EVENT_TYPE_FO_CREATE` (`FoCreate`, `fo_create`, `FileCreate`) | `1,760`B | `0x1B` | `3` | `IoCommon` + `token [subject] @1680` (`AccessState.SubjectToken`) | `IoBase` (`IoFlags +0`, `IrpFlags +1320`, `OperationFlags +1336`, `RequestorModeIsKernelMode +1352`, `IoPriorityHint +1368`), `DesiredAccess` (`+1384`), `CreateOptions` (`+1400`), `CreateDisposition` (`+1416`), `FileAttributes` (`+1432`), `ShareAccess` (`+1448`), `AllocationSize` (`+1464`), `EcpList` (`+1480`, `ECP_LIST`), `RemoteClient.*` (`+1504..+1576`, plus standalone `RemoteClient`), `AccessState.{Flags,RemainingDesiredAccess,PreviouslyGrantedAccess,OriginalGrantedAccess,SecurityDescriptor}` (`+1592..+1656`), `CreateOutcome` (`+1744`, `INTEGER`, completion-only) |
+| `2001` | `ESP_EVENT_TYPE_FO_OPEN` (`FoOpen`, `fo_open`, `FileOpen`) | `1,728`B | `0x03` | `0` | `IoCommon` + `pipe [target, tag +1056=3] @1064`, `mailslot [target, tag +1056=4] @1064`, `token [subject] @1664` | `IoBase` + `DesiredAccess` (`+1384`), `CreateOptions` (`+1400`), `CreateDisposition` (`+1416`), `FileAttributes` (`+1432`), `ShareAccess` (`+1448`), `EcpList` (`+1464`), `RemoteClient.*` (`+1488..+1560`), `AccessState.*` (`+1576..+1640`) |
 | `2002` | `ESP_EVENT_TYPE_FO_READ` (`FoRead`, `fo_read`, `FileRead`) | `1,408`B | `0x0B` | `0` | `IoCommon` | `ReadRange` (`+1384`, `BYTE_RANGE`) |
 | `2003` | `ESP_EVENT_TYPE_FO_WRITE` (`FoWrite`, `fo_write`, `FileWrite`) | `1,448`B | `0x0B` | `0` | `IoCommon` | `WriteRange` (`+1384`, `BYTE_RANGE`), `WriteBufferSize` (`+1408`, `INTEGER`), `WriteBuffer` (`+1424`, `BINARY`) |
 | `2004` | `ESP_EVENT_TYPE_FO_CLEANUP` (`FoCleanup`, `fo_cleanup`, `FileCleanup`) | `1,384`B | `0x09` | `0` | `IoCommon` | `IoFlags` (`+0`), `IrpFlags` (`+1320`), `OperationFlags` (`+1336`), `RequestorModeIsKernelMode` (`+1352`, `BOOL`), `IoPriorityHint` (`+1368`) |
@@ -482,8 +502,8 @@ Capability bitmask flags (`ESP_EVENT_CAPABILITIES`): `0x01 = MONITOR`, `0x02 = B
 | `4000` | `ESP_EVENT_TYPE_VOLUME_MOUNT` (`VolumeMount`, `volume_mount`) | `1,528`B | `0x0B` | `0` | `volume [target] @1384`, `disk [target] @1448`, `thread/process [requestor] @16/536`, `fileobject/ktm [target] @928/992` | `DeviceType` (`+1512`, `INTEGER`) |
 | `4001` | `ESP_EVENT_TYPE_VOLUME_DISMOUNT` (`VolumeDismount`, `volume_dismount`) | `128`B | `0x01` | `0` | `volume [target] @0`, `disk [target] @64` | None |
 | `4002` | `ESP_EVENT_TYPE_VOLUME_FSCTL` (`VolumeFsctl`, `volume_fsctl`) | `1,568`B | `0x0B` | `0` | `volume [target] @1384`, `disk [target] @1448`, `thread/process [requestor] @16/536`, `fileobject/ktm [target] @928/992` | `ControlCode` (`+1512`), `InputBufferSize` (`+1528`), `InputBuffer` (`+1544`, `BINARY`) |
-| `5000` | `ESP_EVENT_TYPE_PIPE_CREATE` (`PipeCreate`, `pipe_create`) | `1,680`B | `0x0B` | `0` | `pipe [target] @1384` (`+1056=3`), `fileobject [target] @928`, `thread/process [requestor] @16/536`, `ktm [target] @992` | `DesiredAccess` (`+1448`), `CreateOptions` (`+1464`), `ShareAccess` (`+1480`), `NamedPipeType` (`+1496`), `ReadMode` (`+1512`) |
-| `6000` | `ESP_EVENT_TYPE_MAILSLOT_CREATE` (`MailslotCreate`, `mailslot_create`) | `1,648`B | `0x0B` | `0` | `mailslot [target] @1384` (`+1056=4`), `fileobject [target] @928`, `thread/process [requestor] @16/536`, `ktm [target] @992` | `DesiredAccess` (`+1448`), `CreateOptions` (`+1464`), `ShareAccess` (`+1480`) |
+| `5000` | `ESP_EVENT_TYPE_PIPE_CREATE` (`PipeCreate`, `pipe_create`) | `1,680`B | `0x0B` | `0` | `pipe [target] @1384` (`+1056=3`), `fileobject [target] @928`, `thread/thread-token/process/token [requestor] @16/80/536/600`, `ktm [target] @992`, `token [subject] @1616` | `IoBase` + `DesiredAccess` (`+1448`), `CreateOptions` (`+1464`), `ShareAccess` (`+1480`), `NamedPipeType` (`+1496`), `ReadMode` (`+1512`), `AccessState.*` (`+1528..+1592`) |
+| `6000` | `ESP_EVENT_TYPE_MAILSLOT_CREATE` (`MailslotCreate`, `mailslot_create`) | `1,648`B | `0x0B` | `0` | `mailslot [target] @1384` (`+1056=4`), `fileobject [target] @928`, `thread/thread-token/process/token [requestor] @16/80/536/600`, `ktm [target] @992`, `token [subject] @1584` | `IoBase` + `DesiredAccess` (`+1448`), `CreateOptions` (`+1464`), `ShareAccess` (`+1480`), `AccessState.*` (`+1496..+1560`) |
 | `7000` | `ESP_EVENT_TYPE_REG_CREATE_KEY` (`RegCreateKey`, `reg_create_key`; early-boot capable) | `384`B | `0x1B` | `0` | `registry [target] @0`, `registry-key-object [result, completion-only] @192`, `ktm [result, completion-only] @320` | `CreateOptions` (`+64`), `Class` (`+80`, `STRING`), `SecurityDescriptor` (`+104`, `SECURITY_DESCRIPTOR`), `DesiredAccess` (`+128`), `GrantedAccess` (`+144`, completion-only), `Wow64Flags` (`+160`), `Attributes` (`+176`) |
 | `7001` | `ESP_EVENT_TYPE_REG_OPEN_KEY` (`RegOpenKey`, `reg_open_key`; early-boot capable) | `336`B | `0x1B` | `0` | `registry [target] @0`, `registry-key-object [result, completion-only] @144`, `ktm [result, completion-only] @272` | `Options` (`+64`), `DesiredAccess` (`+80`), `GrantedAccess` (`+96`, completion-only), `Wow64Flags` (`+112`), `Attributes` (`+128`) |
 | `7002` | `ESP_EVENT_TYPE_REG_DELETE_KEY` (`RegDeleteKey`, `reg_delete_key`; early-boot capable) | `192`B | `0x0B` | `0` | `RegHandleCommon`: `registry-key-object [target] @0`, `registry [target] @64`, `ktm [target] @128` | None |
@@ -551,7 +571,9 @@ A `<filter>` element compiles into a single WESP ROBDD predicate leaf via `EspSe
 | Attribute | Type | Default | Semantics |
 |---|---|---|---|
 | `type` | `INT32` or Token | `0` | Filter constructor selector: `0` (`untyped`, `value`, `ffi3` calling `EspCreateFilter`) or `1..16` (`EspCreate<Family>Filter`) |
-| `scope` | String | `""` | Slot routing disambiguator (`target`, `actor`, `actor-thread`, `requestor`, `creator`, `parent`, `lock-owner`, `source`, `target-process`, `result`) |
+| `scope` | String | `""` | Slot routing disambiguator (`target`, `actor`, `actor-thread`, `requestor`, `subject`, `creator`, `parent`, `ancestors`, qualified `*-parent`/`*-ancestors`, `lock-owner`, `source`, `target-process`, `result`) |
+| `skipIfAbsent` / `objectFlags` / `processFlags` | Bool / Mask | `0` | Domain object config `Flags` (`+0`): `skipIfAbsent="true"` (`0x01` on `7` supported configs); `processFlags` accepts `0x00..0x1F` or CSV tokens (`skipIfAbsent`, `includeParentChain`, `queryPropertiesParentChain`, `any`/`matchAnyParent`, `all`/`matchAllParents`) |
+| `parentFlags` / `parentDepth` | Mask / `1..8` | `0` (`0x08` on `ancestors`) / `1` | `ESP_PROCESS_CONFIG` parent-chain walk flags (`0x00..0x1F`, `0x08` and `0x10` mutually exclusive) and ancestor depth (`1..8`); combinators propagate these attributes to child leaves |
 | `field` | String | `""` | Standalone `ValueSlotSpec` name when `type="0"` (auto-infers `comparisonType` when `comparisonType` is omitted; also optional when an event has a unique value slot for `comparisonType`) |
 | `property` | `UINT32` or Token | `0` | Property ID (`> 0` required when `type` is `1..16`; must be `0` or omitted when `type="0"`), symbolic property suffix/alias, or `context:<key>` (`0..0x7FFFFFFF`, setting `0x80000000`) |
 | `operand` | `UINT64` | `0` | Fallback numeric `property` ID when `property` is omitted or `0` |
@@ -578,6 +600,7 @@ A `<filter>` element compiles into a single WESP ROBDD predicate leaf via `EspSe
 | `ipEnd` (`endValue`), `prefixLength` | IP / `0..128` | Unset | Upper IP bound (`SPAN`) or CIDR prefix length (`SUBNET`) for `NETWORK_IP_ADDRESS` (`15`) |
 | `portStart`, `portEnd` | `0..65535` | Unset | Inclusive port bounds for `NETWORK_PORT` (`16`) `RANGE` (`3`) |
 | `mbiField` or `baseAddress`, `allocationBase`, `allocationProtect`, `partitionId`, `regionSize`, `state`, `protect`, `memType` (`mbi*` aliases) | `<op>:<val>` or Int | `""` | Per-slot `ESP_INTEGER_COMPARISON` expressions across the `8` slots of `MEMORY_ADDRESS_BASIC` (`17`) |
+| `<prefix>{Op,Collection,CaseSensitive,CaseInsensitive,BindingKey,LhsTransforms,RhsTransforms,LhsOffset,LhsLength,RhsOffset,RhsLength}` | Various | Unset | Optional composite sub-predicate overrides for `eaName`, `eaValue`, `ecpGuid`, `ecpIsFromUserMode`, `ecpContents`, `tokenSid`, `tokenLuid`, `tokenAttributes`, `sdOwner`, `sdGroup`, `sdRaw`, and `mbi<Field>` (e.g., `eaValueOp="ne"`, `ecpContentsLhsOffset="4"`, `sdOwnerOp="ne"`, `tokenAttributesOp="any_bit_set"`) |
 | `propertyName` | String | `""` | Optional human-readable annotation retained in the AST for diagnostics |
 
 ### Empty Filter Representation
@@ -691,10 +714,13 @@ Every `ESP_*_COMPARISON` structure in `esptool/src/esp/EspComparandEncode.h` is 
 | `<collection name="...">` | String | `""` | Symbolic identifier referenced by `<filter collection="...">` (filters may also pass a `32`-hex `GUID` directly in `collection="..."` to open an existing kernel collection) |
 | `<collection type="...">` | Token or `1..3` | `string` (`2`) | `ESP_COLLECTION_TYPE`: `1` (`integer`), `2` (`string`), `3` (`binary`) |
 | `<collection lifetime="...">` | Token or `1..3` | `client-session` (`1`) | `ESP_COLLECTION_LIFETIME`: `1` (`client-session`, `transient`), `2` (`boot-session`), `3` (`persisted`, `persistent`) |
-| `<collection caseSensitive="...">` | Boolean | `false` | Toggles `0x1` (`ESP_STRING_COLLECTION_FLAGS_CASE_SENSITIVE`) in `StringFlags` (`+24`, combined with default `0x2 = ESP_STRING_COLLECTION_FLAGS_SUPPORT_PATTERN_MATCH`; valid only when `type="string"`) |
-| `<collection open="...">` | Boolean | `false` | Opens an existing kernel collection via `EspOpenCollection` instead of creating a new one (`guid` required) |
+| `<collection caseSensitive="...">` | Boolean | `false` | Toggles `0x1` (`ESP_STRING_COLLECTION_FLAGS_CASE_SENSITIVE`) in `StringFlags` (`+24`; valid only when `type="string"`) |
+| `<collection supportPatternMatch="...">` | Boolean | `true` | Toggles `0x2` (`ESP_STRING_COLLECTION_FLAGS_SUPPORT_PATTERN_MATCH`) in `StringFlags` (`false` creates a literal-only string collection) |
+| `<collection stringFlags="...">` | `0..3` | `2` (or `0` non-string) | Explicit `ESP_STRING_COLLECTION_FLAGS` bitmask (`0x1 = CASE_SENSITIVE`, `0x2 = SUPPORT_PATTERN_MATCH`) |
+| `<collection removeAllExisting="...">` | Boolean | `false` | Passes `ESP_COLLECTION_UPDATE_FLAGS_REMOVE_ALL_EXISTING` (`0x1`) to `EspUpdateCollection` (atomic replace on `open="true"` or newly created collections) |
+| `<collection open="...">` | Boolean | `false` | Opens an existing kernel collection via `EspOpenCollection` instead of creating a new one (`guid` required; child `<entry>` additions/removals and `removeAllExisting` are applied) |
 | `<collection guid="...">` | GUID | `GUID_NULL` | Explicit `CollectionId` (`required` when `open="true"`) |
-| `<entry>` | Text | `""` | `integer`: decimal or `0x` hex `UINT64`; `string`: `$nt:`/`$reg:`-expanded non-empty UTF-16 (`<= 65,534` bytes); `binary`: hex byte pairs (`0x...`, `-`, `:`, or space separators) or IPv4/IPv6 literal when bound to `NETWORK_IP_ADDRESS` |
+| `<entry [op="add\|remove"] [value="..."]>` | Text | `op="add"` | `integer`: signed `INT64` decimal or `0x` hex (including negative integers and `INT64_MIN`); `string`: `$nt:`/`$reg:`-expanded non-empty UTF-16 (`<= 65,534` bytes); `binary`: hex byte pairs (`0x...`, `-`, `:`, or space separators) or IPv4/IPv6 literal; `op="remove"` (`2`) removes entries in the batch |
 
 When a `<filter>` selects `IS_IN_COLLECTION` (`comparand="4"` on `STRING`, `comparand="11"` on `INTEGER`, `comparand="3"` on `BINARY` or `NETWORK_IP_ADDRESS`, `comparand="4"` on `NETWORK_PORT`) without `collection="..."`, `EspSession::ResolveFilterCollection` automatically creates a single-entry collection of the required `ESP_COLLECTION_TYPE` from `value="..."`. `wesp.sys` enforces a `100 MiB` per-client collection memory quota and a `32,768`-entry cap per string collection.
 
@@ -966,15 +992,15 @@ Every one of the `16` families supports context-key property IDs computed as `((
 | `2` | `ESP_KTM_TRANSACTION_PROPERTY_ID_STATE` | `STATE`, `state` | `28` (`TRANSACTION_STATE`) | `3` (`INTEGER`) | Tier 1; `TRANSACTION_STATE` (`1 = Normal`, `2 = Indoubt`, `3 = CommittedNotify`; `0` never matches) |
 | `3` | `ESP_KTM_TRANSACTION_PROPERTY_ID_OUTCOME` | `OUTCOME`, `outcome` | `27` (`TRANSACTION_OUTCOME`) | `3` (`INTEGER`) | Tier 1; `TRANSACTION_OUTCOME` (`1 = Undetermined`, `2 = Committed`, `3 = Aborted`) |
 
-# Corpus Naming Grammar, Manifest Schema, and 152-Document Inventory
+# Corpus Naming Grammar, Manifest Schema, and 177-Document Inventory
 
-## `smoke/rules.manifest.json` Schema (`count = 152`)
+## `smoke/rules.manifest.json` Schema (`count = 177`)
 
 `smoke/rules.manifest.json` records a deterministic JSON inventory across `100%` of `rules/*.xml`:
 
 ```json
 {
-	"count": 152,
+	"count": 177,
 	"rules": [
 		{
 			"file": "action_allow_with_notify_queue.xml",
@@ -992,15 +1018,15 @@ Every one of the `16` families supports context-key property IDs computed as `((
 
 | Field | Type | Semantics |
 |---|---|---|
-| `count` | Integer | Total rule document count (`152`, matching `rules/*.xml` 1:1) |
+| `count` | Integer | Total rule document count (`177`, matching `rules/*.xml` 1:1) |
 | `file` | String | Sorted leaf XML filename in `rules/` |
 | `sha256` | Hex String | Lowercase `64`-character SHA-256 digest of the on-disk file bytes (enforced by `esptool_tests.exe` `*ManifestSha256*`) |
 | `event_types` | `UINT32[]` | Sorted explicit numeric `eventType` values declared in the document (empty when `event=` is used without `eventType=` or on non-numeric negative fixtures) |
 | `ctors` | `INT32[]` | Sorted filter constructor indices (`0..16`) invoked by `<filter>` leaves |
 | `comparands` | `UINT32[]` | Sorted `ESP_COMPARISON_TYPE` discriminants (`1..18`) exercised by the document |
 | `actions` | `UINT32[]` | Sorted resolved `ESP_RULE_ACTION` selectors (`1..9`) exercised by the document |
-| `tier` | String | `"tier1"` (`148` installable documents) or `"negative"` (`4` intentional parser/ABI refusal fixtures) |
-| `negative_control` | Boolean | `true` on `83` predicate, action, enforcement, modification, and refusal documents requiring non-matching negative-control stimulus verification (`neg=0`) in `smoke/Run-EsptoolSmoke.ps1` |
+| `tier` | String | `"tier1"` (`172` installable documents) or `"negative"` (`5` intentional parser/ABI refusal fixtures) |
+| `negative_control` | Boolean | `true` on `100` predicate, action, enforcement, modification, and refusal documents requiring non-matching negative-control stimulus verification (`neg=0`) in `smoke/Run-EsptoolSmoke.ps1` |
 
 Commands that verify corpus and manifest parity:
 
@@ -1008,21 +1034,21 @@ Commands that verify corpus and manifest parity:
 - Live guest enforcement verification: `powershell -ExecutionPolicy Bypass -File smoke\Run-EsptoolSmoke.ps1 -DenyOnly`
 - Live guest full E2E verification: `powershell -ExecutionPolicy Bypass -File smoke\Run-EsptoolSmoke.ps1`
 
-## File Naming Grammar and Role Breakdown (`152` Documents)
+## File Naming Grammar and Role Breakdown (`177` Documents)
 
-Single-rule documents follow `{role}_{event}_{target_or_comparand}[_{qualifier}].xml`. Multi-rule documents follow `{role}_multi_{seg1}_{seg2}...xml` or `{role}_{domain}_matrix.xml`. Across `rules/`, the `152` XML files partition into `9` role prefixes (`5 + 11 + 5 + 3 + 2 + 1 + 3 + 50 + 72 = 152`):
+Single-rule documents follow `{role}_{event}_{target_or_comparand}[_{qualifier}].xml`. Multi-rule documents follow `{role}_multi_{seg1}_{seg2}...xml` or `{role}_{domain}_matrix.xml`. Across `rules/`, the `177` XML files partition into `9` role prefixes (`5 + 12 + 5 + 3 + 2 + 1 + 4 + 70 + 75 = 177`):
 
 | Role Prefix | Count | Primary Purpose |
 |---|---|---|
 | `action` | `5` | Dedicated `ESP_RULE_ACTION` (`3, 4, 5+queue, 6+queue, 7, 8, 9`) dispatch and intra-client `OrderGroup` semantics |
-| `deny` | `11` | Native unpatched `Action = 5` (`BLOCK`) across all `33` `BLOCK`-capable events (`32` runtime `0x02` + `9000` `BootLoadDriver`), multi-event DLL load and image-section denial (`2000` + `2001` + `3000`), `Action = 4` historical registry suppress, and `8000` intentional negative `BLOCK` refusal |
+| `deny` | `12` | Native unpatched `Action = 5` (`BLOCK`) across all `33` `BLOCK`-capable events (`32` runtime `0x02` + `9000` `BootLoadDriver`, including `disposition="virus"` `0x800700E1`), multi-event DLL load and image-section denial (`2000` + `2001` + `3000`), `Action = 4` historical registry suppress, and `8000` intentional negative `BLOCK` refusal |
 | `enforce` | `5` | Scoped `FoCreate` access-mask rewrite (`EventModify = 3`), `ALLOW` (`Action = 6`), native `BLOCK` (`2000` and `1000`), and parent-only subrule chaining (`Action = 7`) |
 | `modify` | `3` | Rule-time `ESP_EVENT_MODIFY` `1` (`8000` `ob-create`), `2` (`8001` `ob-duplicate`), and `4` (`3007` `fs-query-open` `shouldVetoBinding`) |
 | `persist` | `2` | `ESP_RULE_LIFETIME_BOOT_SESSION` (`2`) and `ESP_RULE_LIFETIME_PERSISTED` (`3`) lifecycle rules with deterministic `RuleId` GUIDs |
 | `recipe` | `1` | Microsoft Defender `MpRtp` (`altitude="328000"`) `PipeCreate` (`5000`) + `FoOpen` (`2001`, `FileObject:28 == 3`) parity recipe |
-| `fixture` | `3` | Fail-closed parser and `EventSchema` negative validation fixtures (`tier = "negative"`) |
-| `filter` | `50` | Typed object predicates (`1..16`), standalone `FFI 3` value predicates (`0`), all `18` `ESP_COMPARISON_TYPE` encoders, N-ary `<and>`/`<or>`/`<xor>`/`<not>`, multi-slot siblings, `Event:2` `NOTIFY_ON_COMPLETION`, and live `STRING`/`INTEGER`/`BINARY` collections |
-| `monitor` | `72` | Event coverage across active `ESP_EVENT_TYPE` IDs (`43` single-event documents, `18` `<query>` documents, `1` `op 1..5` `<context-write>` lifecycle document, and `10` multi-event bundles) |
+| `fixture` | `4` | Fail-closed parser, `objectFlags` (`skipIfAbsent`), and `EventSchema` negative validation fixtures (`tier = "negative"`) |
+| `filter` | `70` | Typed object predicates (`1..16`), standalone `FFI 3` value predicates (`0`), all `18` `ESP_COMPARISON_TYPE` encoders + composite sub-predicate ops, parent-chain ancestry walks (`scope="parent"` / `"ancestors"`), `<bind-property>` + `bindingKey`, `IoOperationConfig` base slots, `AccessState` + `SubjectToken`, `skipIfAbsent`, bitwise flag ops, N-ary `<and>`/`<or>`/`<xor>`/`<not>`, multi-slot siblings, `Event:2` `NOTIFY_ON_COMPLETION`, and live signed `INT64` / literal `STRING` / `BINARY` collections |
+| `monitor` | `75` | Event coverage across active `ESP_EVENT_TYPE` IDs (`43` single-event documents, `18` `<query>` documents, `2` `<context-write>` lifecycle/transform documents, `2` `<include-value>` ECP/RemoteClient/RegValueQuery documents, and `10` multi-event bundles) |
 
 ## Action Family (`5` Documents)
 
@@ -1034,14 +1060,15 @@ Single-rule documents follow `{role}_{event}_{target_or_comparand}[_{qualifier}]
 | `action_ignore_process_create.xml` | `1000` | `4`, `1` | `orderGroup="1"` `action="ignore"` (`4`) short-circuiting `orderGroup="2"` `action="notify"` (`1`) on matching `Process:1` command line |
 | `action_no_notify_context_write.xml` | `2000` | `3`, `1` | `action="no-notify"` (`3`) silently writing `client` `key="42"` (`777`) verified by `orderGroup="2"` `property="context:42"` filter |
 
-## Deny Family (`11` Documents)
+## Deny Family (`12` Documents)
 
-All `10` positive `deny_*.xml` rules install and enforce natively on unpatched `espclient.dll` without `--enforce-compat`:
+All `11` positive `deny_*.xml` rules install and enforce natively on unpatched `espclient.dll` without `--enforce-compat`:
 
 | Document File | Events | Action | Predicate and Enforcement Outcome |
 |---|---|---|---|
 | `deny_boot_load_driver_9000.xml` | `9000` | `5` (`block`) | `lifetime="persisted-early-boot"`, `disposition="bad_image"` (`4`), `type="0" field="ImagePath" comparisonType="14" format="nt"`; installs into early-boot store |
 | `deny_file_create.xml` | `2000` | `5` (`deny`) | `FileObject:1` equals `$nt:C:\tools\esptool-deny\file_target.txt`; blocks file creation with `STATUS_ACCESS_DENIED` |
+| `deny_file_create_virus.xml` | `2000` | `5` (`block`) | `FileObject:1` scoped `FoCreate` `BLOCK` with `disposition="virus"` (`1`), returning `STATUS_VIRUS_INFECTED` (`0x800700E1`) |
 | `deny_fo_io_matrix.xml` | `2002`, `2003` | `5` (`block`) | Scoped `FileObject:1` `FoRead` and `FoWrite` native pre-operation `STATUS_ACCESS_DENIED` |
 | `deny_fo_open_fileobject_deny.xml` | `2001` | `5` (`deny`) | `FileObject:1` equals `$nt:C:\tools\esptool-deny\fo_open_target.txt`, `disposition="not_found"` (`3`) |
 | `deny_fs_io_matrix.xml` | `3000..3006`, `3008` | `5` (`block`) | Native `BLOCK` (`disposition="access_denied"`) across all `8` blockable `FS_*` minifilter events |
@@ -1065,7 +1092,7 @@ All `10` positive `deny_*.xml` rules install and enforce natively on unpatched `
 | `modify_ob_create_handle_strip_access.xml` | `8000` | `action="1"`, `<modify type="ob-create"/>` | `EventModify = 1` (`accessToSet="0x0" accessToClear="0x0100"`) stripping `DESKTOP_SWITCHDESKTOP` on `Desktop:1` |
 | `modify_ob_duplicate_handle_strip_access.xml` | `8001` | `action="1"`, `<modify type="ob-duplicate"/>` | `EventModify = 2` (`accessToSet="0x0" accessToClear="0x0100"`) stripping `DESKTOP_SWITCHDESKTOP` on duplicated desktop handle |
 
-## Persist, Recipe, and Negative Fixture Families (`6` Documents)
+## Persist, Recipe, and Negative Fixture Families (`7` Documents)
 
 | Document File | Event | Tier | Semantics |
 |---|---|---|---|
@@ -1075,34 +1102,52 @@ All `10` positive `deny_*.xml` rules install and enforce natively on unpatched `
 | `fixture_collection_open_missing_guid.xml` | `1000` | `negative` | Parser negative fixture: `<collection name="reopen" open="true"/>` fails with `open="true" requires guid` (exit `2`) |
 | `fixture_combinator_invalid_eventtype.xml` | `12`, `30`, `1` | `negative` | Valid XML AST with out-of-domain `eventType` values (`12`, `30`) and cross-family `<and>`, failing closed during rule validation/install |
 | `fixture_process_create_process_bad_eventtype.xml` | Invalid | `negative` | Parser negative fixture: `eventType="not-a-number"` fails with `rule eventType is not a number` (exit `2`) |
+| `fixture_skip_if_absent_pipe_rejected.xml` | `5000` | `negative` | Semantic negative fixture: `skipIfAbsent="true"` on `Pipe` (`Flags == 0` required) rejected fail-closed during rule installation (exit `1`) |
 
-## Filter Family (`50` Documents)
+## Filter Family (`70` Documents)
 
 | Document File | Event | Ctors / Comparands | Predicate Summary |
 |---|---|---|---|
+| `filter_bind_property_process_self.xml` | `1000` | `10` / `3, 4` | `<bind-property>` (`Process:6 PID`) paired with `<filter bindingKey="..."/>` self-equality predicate |
+| `filter_collection_signed_int64_and_literal_string.xml` | `1000` | `10` / `3, 4` | Signed negative `INT64` integer collection with `<entry op="remove"/>` + literal string collection (`supportPatternMatch="false"`, `removeAllExisting="true"`) |
 | `filter_comparand_binary_writebuffer.xml` | `2003` | `0, 6` / `4, 6` | `FFI 3` `WriteBuffer` (`BINARY` slice `lhsOffset="0" lhsLength="3" value="65-73-70"`) + `FileObject:1` |
 | `filter_comparand_byte_range.xml` | `2003` | `0, 6` / `4, 9` | `FFI 3` `WriteRange` (`BYTE_RANGE` `op="intersecting" rangeOffset="0" rangeLength="16"`) + `FileObject:1` |
 | `filter_comparand_ea_list.xml` | `3006` | `0, 6` / `4, 7` | `FFI 3` `ExtendedAttributes` (`EA_LIST` `listOp="contains" eaName="WespSmokeEa" eaValue="1"`) + `FileObject:1` |
+| `filter_comparand_ea_list_subop.xml` | `3006` | `0, 6` / `4, 7` | `FFI 3` `ExtendedAttributes` (`EA_LIST` with non-`EQUALS` `eaValueOp="ne"`) + `FileObject:1` |
 | `filter_comparand_ecp_list.xml` | `2000` | `0, 6` / `4, 8` | `FFI 3` `EcpList` (`ECP_LIST` `listOp="does_not_contain" ecpGuid="{...}"`) + `FileObject:1` |
+| `filter_comparand_ecp_list_subop.xml` | `2000` | `0, 6` / `4, 8` | `FFI 3` `EcpList` (`ECP_LIST` with `ecpGuidOp="ne"` + `ecpIsFromUserModeOp="ne"`) + `FileObject:1` |
 | `filter_comparand_integer_transforms.xml` | `1000` | `10` / `3, 4` | `Process:6` (`PID`) with `lhsTransforms="bitand:0,add:7" comparand="1" value="7"` + `Process:1` |
+| `filter_comparand_mbi_subops.xml` | `1002` | `0, 10` / `4, 17` | `FFI 3` `ImageBaseBasic` (`MEMORY_ADDRESS_BASIC` with `mbi*` sub-predicate operators/transforms) + `Process:20` |
 | `filter_comparand_memory_basic.xml` | `1002` | `0, 10` / `4, 14, 17` | `FFI 3` `ImageBaseBasic` (`MEMORY_ADDRESS_BASIC` `state="eq:4096"`) + `FFI 3` `ImagePath` (`PATH`) + `Process:20` |
 | `filter_comparand_network_ip.xml` | `2000` | `0, 6` / `4, 15` | Homogeneous `<or>` of `FFI 3` `RemoteClient.IpAddress` (`127.0.0.1` and `::1`) + `FileObject:1` |
 | `filter_comparand_network_port.xml` | `2000` | `0, 6` / `4, 16` | `FFI 3` `RemoteClient.Port` (`NETWORK_PORT` `op="range" portStart="1" portEnd="65535"`) + `FileObject:1` |
 | `filter_comparand_path_loadimage_1002.xml` | `1002` | `0, 10` / `4, 14` | `FFI 3` `ImagePath` (`PATH` `format="nt" op="contains" value="kernel32.dll"`) + `Process:20` |
 | `filter_comparand_reg_data.xml` | `7003` | `0, 8` / `4, 10` | `FFI 3` `NewData.Data` (`REG_DATA` `regDataType="string" op="contains"`) + `RegistryKey:1` |
+| `filter_comparand_sd_subops.xml` | `2001` | `5, 6` / `4, 18` | `File:12` (`SECURITY_DESCRIPTOR` with `sdOwnerOp="ne"`) + `FileObject:1` |
 | `filter_comparand_security_descriptor.xml` | `2001` | `5, 6` / `4, 18` | `File:12` (`SECURITY_DESCRIPTOR` `sdOwner="S-1-5-32-544"`) + `FileObject:1` |
 | `filter_comparand_sid.xml` | `1000` | `10, 12` / `4, 11` | `Token:10` (`USER_SID` `op="ne" value="S-1-1-0"`) + `Process:1` |
 | `filter_comparand_token_groups.xml` | `1000` | `10, 12` / `4, 12` | `Token:4` (`GROUPS` `listOp="contains" value="S-1-5-32-544"`) + `Process:1` |
 | `filter_comparand_token_privileges.xml` | `1000` | `10, 12` / `4, 13` | `Token:7` (`PRIVILEGES` `listOp="contains" value="SeChangeNotifyPrivilege"`) + `Process:1` |
+| `filter_comparand_token_subops.xml` | `1000` | `10, 12` / `4, 12, 13` | `Token:4`/`Token:7` with `tokenAttributesOp` and `does_not_contain` sub-predicates + `Process:1` |
+| `filter_file_attributes_bitwise_ops.xml` | `2001` | `5, 6` / `3, 4` | `File:2` (`ATTRIBUTES`) exercising all `4` integer flag ops (`all_bits_set`, `no_bits_set`, `any_bit_set`, `not_all_bits_set`) |
+| `filter_fo_create_access_state_subject_token.xml` | `2000` | `0, 6, 12` / `3, 4` | `FoCreate` `AccessState.*` value slots + `SubjectToken` (`scope="subject"`) filter & `<query>` |
 | `filter_fo_create_file.xml` | `2001` | `5, 6` / `2, 4` | `File:10` (`IS_DIRECTORY == 0`) + `FileObject:1` on `FoOpen` |
 | `filter_fo_create_file_prop17.xml` | `2001` | `5, 6` / `4, 5` | `File:17` (`ADS_NAMES`, `STRING_LIST` `listOp="contains" comparand="1"`) + `FileObject:1` |
 | `filter_fo_create_fileobject_equals.xml` | `2000` | `6` / `4` | `FileObject:1` (`NORMALIZED_NT_PATH`) exact match |
 | `filter_fo_create_filestream.xml` | `2000` | `7` / `4` | `FileStream:1` (`NAME`) wildcard match `*:esptool_ads_pos*` |
+| `filter_fo_open_io_base_slots.xml` | `2001` | `0, 6` / `2, 3, 4` | `FoOpen` `IoOperationConfig` base value slots (`IrpFlags`, `RequestorModeIsKernelMode`, `lt`/`le`) + `FileObject:1` |
+| `filter_fo_open_skip_if_absent.xml` | `2001` | `6, 16` / `3, 4` | `KtmTransaction` `skipIfAbsent="true"` (`Flags=0x01`) on non-transacted `FoOpen` + `FileObject:1` |
+| `filter_fo_write_byterange_bind_ops.xml` | `2003` | `0, 6` / `3, 4, 9` | Standalone `ByteRange` `lengthKey` binding + `WriteBufferSize bindingKey` + `subset`/`disjoint` + `<include-value field="WriteBuffer"/>` |
+| `filter_fo_write_io_base_slots.xml` | `2003` | `0, 6` / `3, 4` | `FoWrite` `IoOperationConfig` base value slots (`IoFlags`/`IrpFlags`, `no_bits_set`) + `FileObject:1` |
 | `filter_ktm_commit_ktm.xml` | `3010` | `16` / `3` | `KtmTransaction:2` (`STATE == 1`) and `KtmTransaction:3` (`OUTCOME == 2`) |
 | `filter_mailslot_create_mailslot.xml` | `6000` | `15` / `4` | `Mailslot:1` (`NT_PATH`) wildcard match `*esptool_gap*` |
 | `filter_multi_process_or_registry_key_not_process.xml` | `1000`, `7000` | `8, 10` / `4` | Multi-rule `Process:20` `contains`, `RegistryKey:1` `<or>`, and `Process:20` `<not>` + `Process:1` |
 | `filter_ob_create_desktop.xml` | `8000` | `2` / `4` | `Desktop:1` (`NAME`) wildcard match `*esptool_desk_pos*` |
+| `filter_ob_create_process_parent.xml` | `8000` | `10` / `4` | `ObCreateHandle` `Process` union tag (`+0 = 2`) + parent-chain filter and `<query kind="process" scope="parent"/>` |
+| `filter_ob_dup_process_parent.xml` | `8001` | `10` / `4` | `ObDuplicateHandle` `Process` union tag (`+0 = 2`) + parent-chain filter |
+| `filter_pipe_create_access_state_subject_token.xml` | `5000` | `0, 12, 14` / `3, 4` | `PipeCreate` `AccessState.*` value slots + `SubjectToken` (`scope="subject"`) + `Pipe:1` |
 | `filter_pipe_create_pipe.xml` | `5000` | `14` / `4` | `Pipe:1` (`NT_PATH`) wildcard match `*esptool_gap*` |
+| `filter_process_create_ancestors.xml` | `1000` | `10` / `4` | `ProcessCreate` `scope="ancestors"` (`parentFlags` default `0x08` `FILTER_MATCH_ANY_PARENT`) ancestry walk |
 | `filter_process_create_and3_process.xml` | `1000` | `10` / `2, 4` | Homogeneous `3`-child `<and>` (`Process:20`, `Process:11`, `Process:1`) |
 | `filter_process_create_and_process.xml` | `1000` | `10` / `2, 4` | Homogeneous `2`-child `<and>` (`Process:20` + `Process:11`) |
 | `filter_process_create_client_bool.xml` | `1000` | `1, 10` / `2, 4` | Multi-slot `Client:1` (`IS_CONNECTED == 1`) + `Process:20` |
@@ -1111,6 +1156,8 @@ All `10` positive `deny_*.xml` rules install and enforce natively on unpatched `
 | `filter_process_create_event_bool.xml` | `1000` | `4, 10` / `2, 4` | `Event:1` (`PREVIOUS_MODE_IS_KERNEL_MODE == 0` for user mode) + `Process:20` |
 | `filter_process_create_event_time.xml` | `1000` | `4, 10` / `3, 4` | `Event:3` (`EVENT_TIME > 0`) + `Process:20` |
 | `filter_process_create_not_process.xml` | `1000` | `10` / `4` | `<not>` on `Process:20` (`csrss.exe`) paired with scoped `Process:1` |
+| `filter_process_create_parent_chain.xml` | `1000` | `10` / `4` | `ProcessCreate` `scope="parent"` with `parentFlags="0x06"` (`INCLUDE_EVENT_OBJECT_PARENT_CHAIN \| QUERY_PROPERTIES_PARENT_CHAIN`) and parent `<query>` |
+| `filter_process_create_parent_depth2.xml` | `1000` | `10` / `4` | `<and scope="parent" parentDepth="2" parentFlags="0x01">` exact grandparent match with combinator attribute propagation |
 | `filter_process_create_process_collection.xml` | `1000` | `10` / `4` | Inline single-entry `STRING` collection (`comparand="4"`) on `Process:20` |
 | `filter_process_create_process_collection_binary.xml` | `1000` | `10` / `1, 4` | Named `BINARY` collection `esp-bytes` (`65-73-70`) bound via `Process` `context:1` (`contextOp="binary" op="in_collection"`) |
 | `filter_process_create_process_collection_integer.xml` | `1000` | `10, 12` / `3, 4` | Named `INTEGER` collection `token-levels` (`12288, 16384`) bound to `Token:11` (`INTEGRITY_LEVEL` `comparand="11"`) |
@@ -1127,15 +1174,19 @@ All `10` positive `deny_*.xml` rules install and enforce natively on unpatched `
 | `filter_reg_create_or_registry_key.xml` | `7000` | `8` / `4` | Homogeneous `2`-child `<or>` on `RegistryKey:1` (`op="contains"`) |
 | `filter_reg_create_registry_key_ntpath.xml` | `7000` | `8` / `4` | `RegistryKey:1` exact `\REGISTRY\MACHINE\SOFTWARE\esptool_gap_probe` match |
 | `filter_reg_delete_registry_key_object.xml` | `7002` | `8, 9` / `2, 4` | `RegistryKeyObject:1` (`IS_TRANSACTED == 1`) + `RegistryKey:1` |
+| `filter_reg_open_actor_parent.xml` | `7001` | `8, 10` / `4` | `RegOpenKey` `RuleDescriptor +680` `scope="actor-parent"` parent-chain filter + `RegistryKey:1` |
 | `filter_thread_create_thread.xml` | `1` | `10, 11` / `2, 4` | `Thread:3` (`IS_SYSTEM_THREAD == 0`) + `Process:20` on `ThreadCreate` |
 | `filter_vol_fsctl_disk.xml` | `4002` | `3, 10` / `4` | `Disk:1` (`NT_PATH`) + `Process:1` (`scope="requestor"`) on `VolumeFsctl` |
 | `filter_vol_fsctl_volume.xml` | `4002` | `10, 13` / `4` | `Volume:1` (`NT_PATH`) + `Process:1` (`scope="requestor"`) on `VolumeFsctl` |
 
-## Monitor Family (`72` Documents)
+## Monitor Family (`75` Documents)
 
-### Context-Key Lifecycle Monitor (`1` Document)
+### Context-Key Lifecycle & Value-Include Monitors (`4` Documents)
 
 - `monitor_context_ops_1_to_5.xml` (`2000`): `3` ordered rules exercising all `5` `ESP_CONTEXT_KEY_OPERATION` values (`1=create`, `2=create-or-replace`, `3=create-if-not-found`, `4=remove`, `5=modify` with `transform="add"`) across `client` and `process` targets, verified via `<filter type="1" comparisonType="1" property="context:55"/>` and `<query kind="client|process" properties="context:55"/>`.
+- `monitor_context_transforms_and_types.xml` (`2000`): Exercises `<context-write>` `modify` transforms (`sub`, `mul`, `div`, `mod`, `bitand`, `bitor`, `bitxor`, `bitnot`), `valueType="string"` and `"binding-key"`, and `ContextKey` `op="exists"` / `op="not_found"` predicates.
+- `monitor_include_value_ecp_remoteclient.xml` (`2000`): Exercises `<include-value field="EcpList" ecpGuid="..." includeEcpContext="true"/>` (`ESP_ECP_DESCRIPTOR_CONFIG`) and standalone `<include-value field="RemoteClient" include="true"/>` on `FoCreate`.
+- `monitor_include_value_reg_olddata.xml` (`7003`): Exercises standalone `RegValueQuery` `<include-value field="OldData"/>`, `NewData`, and `ValueName` on `RegSetValueKey`.
 
 ### Single-Event Monitor Documents (`43` Documents)
 

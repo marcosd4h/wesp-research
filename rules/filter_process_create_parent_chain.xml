@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises scope="parent" on ProcessCreate (1000) with parentFlags="0x06"
+  (INCLUDE_EVENT_OBJECT_PARENT_CHAIN | QUERY_PROPERTIES_PARENT_CHAIN) and
+  parent-chain property query.
+-->
+<esptool>
+  <client name="esptool-parent-chain" altitude="413010"/>
+  <rules>
+    <rule name="proc-create-parent-powershell" event="ProcessCreate"
+          eventType="1000" lifetime="transient" action="notify">
+      <filter type="10" property="20" op="eq"
+              value="$nt:C:\Windows\System32\cmd.exe"/>
+      <filter type="10" scope="parent" parentFlags="0x06" property="20"
+              op="match" value="*powershell.exe"/>
+      <query kind="process" scope="parent" properties="6,20"/>
+    </rule>
+  </rules>
+</esptool>

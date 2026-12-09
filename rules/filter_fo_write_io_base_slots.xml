@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises IoOperationConfig base value slots (RequestorModeIsKernelMode,
+  IrpFlags, OperationFlags, IoPriorityHint) on FoWrite (2003).
+-->
+<esptool>
+  <client name="esptool-fowrite-iobase" altitude="413140"/>
+  <rules>
+    <rule name="fowrite-io-base-slots" event="FoWrite" eventType="2003"
+          lifetime="transient" action="notify">
+      <filter type="0" field="RequestorModeIsKernelMode" op="eq" value="false"/>
+      <filter type="0" field="IrpFlags" op="no_bits_set" value="0x80000000"/>
+      <filter type="0" field="OperationFlags" op="ge" value="0"/>
+      <filter type="0" field="IoPriorityHint" op="le" value="4"/>
+      <filter type="6" comparand="1" property="1"
+              value="$nt:C:\tools\esptool_io_base_write.txt"/>
+    </rule>
+  </rules>
+</esptool>

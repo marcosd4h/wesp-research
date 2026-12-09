@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Exercises <bind-property> on actor Process IMAGE_FILE_NT_PATH (key 101)
+  paired with <filter bindingKey="101"> on the newly created child process.
+-->
+<esptool>
+  <client name="esptool-bind-proc-self" altitude="413070"/>
+  <rules>
+    <rule name="proc-create-bind-image-self" event="ProcessCreate"
+          eventType="1000" lifetime="transient" action="notify">
+      <bind-property target="process" scope="actor" property="IMAGE_FILE_NT_PATH"
+                     key="101"/>
+      <filter type="10" property="IMAGE_FILE_NT_PATH" op="eq"
+              value="$nt:C:\Windows\System32\cmd.exe"/>
+      <filter type="10" property="IMAGE_FILE_NT_PATH" op="eq"
+              bindingKey="101"/>
+    </rule>
+  </rules>
+</esptool>

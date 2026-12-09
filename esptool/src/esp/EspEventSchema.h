@@ -100,44 +100,89 @@ struct ValueSlotSpec {
   bool completion_only = false;
 };
 
+[[nodiscard]] constexpr ObjectSlotSpec MakeDomainDescriptorSlot(
+    std::int32_t ctor, std::string_view kind, std::string_view scope,
+    std::size_t base_offset) noexcept {
+  return ObjectSlotSpec{
+      SlotTarget::Descriptor,
+      ctor,
+      kind,
+      scope,
+      base_offset + kObjCfgModeFlagsRelOffset,
+      base_offset + kObjCfgFilterRelOffset,
+      base_offset + kObjCfgContextCountRelOffset,
+      base_offset + kObjCfgContextPtrRelOffset,
+      base_offset + kObjCfgIncludeRelOffset,
+      base_offset + kObjCfgBindingsCountRelOffset,
+      base_offset + kObjCfgBindingsPtrRelOffset,
+      base_offset + kObjCfgQueryCountRelOffset,
+      base_offset + kObjCfgQueryPtrRelOffset,
+      kNoSlotOffset,
+      0,
+      false,
+  };
+}
+
 // Top-level RuleDescriptor actor/header slots (+40..+1071), available on every
 // active event (and event 0 for offline schema inspection).
-inline constexpr std::array<ObjectSlotSpec, 6> kRuleDescriptorFallbackSlots{{
-    // EventConfig at RuleDescriptor + 40 (64B)
+inline constexpr std::array<ObjectSlotSpec, 16> kRuleDescriptorFallbackSlots{{
+    // [0] EventConfig at RuleDescriptor + 40 (64B)
     ObjectSlotSpec{SlotTarget::Descriptor, kFilterCtorEvent, "event", "actor",
                    kNoSlotOffset, 40, 48, 56, kNoSlotOffset, 80, 88, 64, 72},
-    // ClientConfig at RuleDescriptor + 104 (56B)
+    // [1] ClientConfig at RuleDescriptor + 104 (56B)
     ObjectSlotSpec{SlotTarget::Descriptor, kFilterCtorClient, "client", "actor",
                    kNoSlotOffset, 104, 112, 120, kNoSlotOffset, 144, 152, 128,
                    136},
-    // CurrentThreadConfig at RuleDescriptor + 160 (520B)
-    ObjectSlotSpec{SlotTarget::Descriptor, kFilterCtorThread, "thread", "actor",
-                   160, 168, 176, 184, 192, 196, 200, 208, 216},
-    // CurrentThreadConfig.TokenConfig at RuleDescriptor + 224 (64B)
-    ObjectSlotSpec{SlotTarget::Descriptor, kFilterCtorToken, "thread-token",
-                   "actor", 224, 232, 240, 248, 256, 260, 264, 272, 280},
-    // CurrentProcessConfig at RuleDescriptor + 680 (392B)
-    ObjectSlotSpec{SlotTarget::Descriptor, kFilterCtorProcess, "process",
-                   "actor", 680, 688, 696, 704, 712, 716, 720, 728, 736},
-    // CurrentProcessConfig.TokenConfig at RuleDescriptor + 744 (64B)
-    ObjectSlotSpec{SlotTarget::Descriptor, kFilterCtorToken, "token", "actor",
-                   744, 752, 760, 768, 776, 780, 784, 792, 800},
+    // [2] CurrentThreadConfig at RuleDescriptor + 160 (520B)
+    MakeDomainDescriptorSlot(kFilterCtorThread, "thread", "actor", 160),
+    // [3] CurrentThreadConfig.TokenConfig at RuleDescriptor + 224 (64B)
+    MakeDomainDescriptorSlot(kFilterCtorToken, "thread-token", "actor", 224),
+    // [4] CurrentProcessConfig at RuleDescriptor + 680 (392B)
+    MakeDomainDescriptorSlot(kFilterCtorProcess, "process", "actor", 680),
+    // [5] CurrentProcessConfig.TokenConfig at RuleDescriptor + 744 (64B)
+    MakeDomainDescriptorSlot(kFilterCtorToken, "token", "actor", 744),
+    // [6..9] CurrentProcessConfig.ImageFileConfig at RuleDescriptor + 808 (256B)
+    MakeDomainDescriptorSlot(kFilterCtorFileStream, "filestream", "actor-image",
+                             808),
+    MakeDomainDescriptorSlot(kFilterCtorFile, "file", "actor-image", 872),
+    MakeDomainDescriptorSlot(kFilterCtorVolume, "volume", "actor-image", 936),
+    MakeDomainDescriptorSlot(kFilterCtorDisk, "disk", "actor-image", 1000),
+    // [10..15] CurrentThreadConfig.OwningProcessConfig at RuleDescriptor + 288 (392B)
+    MakeDomainDescriptorSlot(kFilterCtorProcess, "process",
+                             "actor-thread-process", 288),
+    MakeDomainDescriptorSlot(kFilterCtorToken, "token", "actor-thread-process",
+                             352),
+    MakeDomainDescriptorSlot(kFilterCtorFileStream, "filestream",
+                             "actor-thread-image", 416),
+    MakeDomainDescriptorSlot(kFilterCtorFile, "file", "actor-thread-image",
+                             480),
+    MakeDomainDescriptorSlot(kFilterCtorVolume, "volume", "actor-thread-image",
+                             544),
+    MakeDomainDescriptorSlot(kFilterCtorDisk, "disk", "actor-thread-image",
+                             608),
 }};
 
 // Per-event ObjectSlotSpec arrays.
 inline constexpr std::array<ObjectSlotSpec, 0> kNoObjectSlots{};
 
-// Events 1..3: ThreadConfig at +0 (+8 Thread, +72 Token, +136 OwningProcess)
+// Events 1..3: ThreadConfig at +0 (+0 Thread, +64 Token, +128 OwningProcess,
+// +192 OwningProcess.Token, +256..+448 OwningProcess.ImageFile).
 inline constexpr std::array kThreadEventSlots{
     MakeDomainBlobSlot(kFilterCtorThread, "thread", "target", 0),
     MakeDomainBlobSlot(kFilterCtorToken, "token", "target", 64),
     MakeDomainBlobSlot(kFilterCtorProcess, "process", "target", 128),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "owning-process", 192),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "owning-process",
+                       256),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "owning-process", 320),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "owning-process", 384),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "owning-process", 448),
 };
 
 // Event 1000 (PROCESS_CREATE, 1328B):
-// +0 Child Process (+8), +64 Child Token (+72), +392 ImageFileObject (+400,
-// union tag=1 at +520 -> +536 FileStream, +600 File, +664 Volume, +728 Disk),
-// +808 CreatingThread (+816).
+// +0 Child Process (+64 Token, +128..+320 ImageFile), +392 ImageFileObject
+// (union tag=1 at +520 -> +528..+720), +808 CreatingThread (+872 Token,
+// +936 OwningProcess, +1000 Token, +1064..+1256 ImageFile).
 inline constexpr std::array kProcessCreateSlots{
     MakeDomainBlobSlot(kFilterCtorProcess, "process", "target", 0),
     MakeDomainBlobSlot(kFilterCtorToken, "token", "target", 64),
@@ -152,6 +197,19 @@ inline constexpr std::array kProcessCreateSlots{
     MakeDomainBlobSlot(kFilterCtorDisk, "disk", "target", 720, 520,
                        kFoTargetFileStream),
     MakeDomainBlobSlot(kFilterCtorThread, "thread", "creator", 808),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "process-image",
+                       128),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "process-image", 192),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "process-image", 256),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "process-image", 320),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "creator", 872),
+    MakeDomainBlobSlot(kFilterCtorProcess, "process", "creator", 936),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "creator-process", 1000),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "creator-image",
+                       1064),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "creator-image", 1128),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "creator-image", 1192),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "creator-image", 1256),
 };
 
 // Event 1001 (PROCESS_TERMINATE, 392B):
@@ -167,8 +225,8 @@ inline constexpr std::array kProcessTerminateSlots{
 };
 
 // Event 1002 (PROCESS_LOAD_IMAGE, 880B):
-// +0 Process (+8), +64 Token (+72), +392 ImageFileObject (+400, union tag=1 at
-// +520 -> +536 FileStream, +600 File, +664 Volume, +728 Disk).
+// +0 Process (+64 Token, +128..+320 ImageFile), +392 ImageFileObject (union
+// tag=1 at +520 -> +528..+720).
 inline constexpr std::array kProcessLoadImageSlots{
     MakeDomainBlobSlot(kFilterCtorProcess, "process", "target", 0),
     MakeDomainBlobSlot(kFilterCtorToken, "token", "target", 64),
@@ -182,12 +240,18 @@ inline constexpr std::array kProcessLoadImageSlots{
                        kFoTargetFileStream),
     MakeDomainBlobSlot(kFilterCtorDisk, "disk", "target", 720, 520,
                        kFoTargetFileStream),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "process-image",
+                       128),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "process-image", 192),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "process-image", 256),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "process-image", 320),
 };
 
-// Common IoOperationConfig events (2000, 2002..2004, 3000..3001, 3003..3007):
-// +16 RequestorThread (+24), +536 RequestorProcess (+544), +928 FileObject (+936),
-// +992 Ktm (+1000), union tag=1 at +1056 -> +1072 FileStream, +1136 File,
-// +1200 Volume, +1264 Disk.
+// Common IoOperationConfig events (2002..2004, 3000..3001, 3003..3007):
+// +16 RequestorThread (+80 Token, +144 OwningProcess, +208 Token, +272..+464
+// ImageFile), +536 RequestorProcess (+600 Token, +664..+856 ImageFile),
+// +928 FileObject (+992 Ktm, union at +1056: 1=FileStream, 2=Volume, 3=Pipe,
+// 4=Mailslot).
 inline constexpr std::array kIoCommonSlots{
     MakeDomainBlobSlot(kFilterCtorThread, "thread", "requestor", 16),
     MakeDomainBlobSlot(kFilterCtorToken, "thread-token", "requestor", 80),
@@ -203,9 +267,74 @@ inline constexpr std::array kIoCommonSlots{
                        kFoTargetFileStream),
     MakeDomainBlobSlot(kFilterCtorDisk, "disk", "target", 1256, 1056,
                        kFoTargetFileStream),
+    MakeDomainBlobSlot(kFilterCtorPipe, "pipe", "target", 1064, 1056,
+                       kFoTargetPipe),
+    MakeDomainBlobSlot(kFilterCtorMailslot, "mailslot", "target", 1064, 1056,
+                       kFoTargetMailslot),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "fileobject-volume", 1064,
+                       1056, kFoTargetVolume),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "fileobject-volume", 1128, 1056,
+                       kFoTargetVolume),
+    MakeDomainBlobSlot(kFilterCtorProcess, "process",
+                       "requestor-thread-process", 144),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "requestor-thread-process",
+                       208),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream",
+                       "requestor-thread-image", 272),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "requestor-thread-image", 336),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "requestor-thread-image",
+                       400),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "requestor-thread-image", 464),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "requestor-image",
+                       664),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "requestor-image", 728),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "requestor-image", 792),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "requestor-image", 856),
 };
 
-// Event 2001 (FO_OPEN, 1728B): adds union Pipe (tag=3) & Mailslot (tag=4) on FileObject.
+// Event 2000 (FO_CREATE, 1760B): IoCommon + AccessState.SubjectToken at +1680.
+inline constexpr std::array kFoCreateSlots{
+    MakeDomainBlobSlot(kFilterCtorThread, "thread", "requestor", 16),
+    MakeDomainBlobSlot(kFilterCtorToken, "thread-token", "requestor", 80),
+    MakeDomainBlobSlot(kFilterCtorProcess, "process", "requestor", 536),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "requestor", 600),
+    MakeDomainBlobSlot(kFilterCtorFileObject, "fileobject", "target", 928),
+    MakeDomainBlobSlot(kFilterCtorKtm, "ktm", "target", 992),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "target", 1064,
+                       1056, kFoTargetFileStream),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "target", 1128, 1056,
+                       kFoTargetFileStream),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "target", 1192, 1056,
+                       kFoTargetFileStream),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "target", 1256, 1056,
+                       kFoTargetFileStream),
+    MakeDomainBlobSlot(kFilterCtorPipe, "pipe", "target", 1064, 1056,
+                       kFoTargetPipe),
+    MakeDomainBlobSlot(kFilterCtorMailslot, "mailslot", "target", 1064, 1056,
+                       kFoTargetMailslot),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "fileobject-volume", 1064,
+                       1056, kFoTargetVolume),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "fileobject-volume", 1128, 1056,
+                       kFoTargetVolume),
+    MakeDomainBlobSlot(kFilterCtorProcess, "process",
+                       "requestor-thread-process", 144),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "requestor-thread-process",
+                       208),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream",
+                       "requestor-thread-image", 272),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "requestor-thread-image", 336),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "requestor-thread-image",
+                       400),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "requestor-thread-image", 464),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "requestor-image",
+                       664),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "requestor-image", 728),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "requestor-image", 792),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "requestor-image", 856),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "subject", 1680),
+};
+
+// Event 2001 (FO_OPEN, 1728B): IoCommon + AccessState.SubjectToken at +1664.
 inline constexpr std::array kFoOpenSlots{
     MakeDomainBlobSlot(kFilterCtorThread, "thread", "requestor", 16),
     MakeDomainBlobSlot(kFilterCtorToken, "thread-token", "requestor", 80),
@@ -225,6 +354,26 @@ inline constexpr std::array kFoOpenSlots{
                        kFoTargetPipe),
     MakeDomainBlobSlot(kFilterCtorMailslot, "mailslot", "target", 1064, 1056,
                        kFoTargetMailslot),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "fileobject-volume", 1064,
+                       1056, kFoTargetVolume),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "fileobject-volume", 1128, 1056,
+                       kFoTargetVolume),
+    MakeDomainBlobSlot(kFilterCtorProcess, "process",
+                       "requestor-thread-process", 144),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "requestor-thread-process",
+                       208),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream",
+                       "requestor-thread-image", 272),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "requestor-thread-image", 336),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "requestor-thread-image",
+                       400),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "requestor-thread-image", 464),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "requestor-image",
+                       664),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "requestor-image", 728),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "requestor-image", 792),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "requestor-image", 856),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "subject", 1664),
 };
 
 // Event 3002 (FS_SET_FILE_INFORMATION, 1864B): adds ParentOfTarget FileObjectConfig at +1400.
@@ -243,6 +392,23 @@ inline constexpr std::array kFsSetFileInfoSlots{
                        kFoTargetFileStream),
     MakeDomainBlobSlot(kFilterCtorDisk, "disk", "target", 1256, 1056,
                        kFoTargetFileStream),
+    MakeDomainBlobSlot(kFilterCtorPipe, "pipe", "target", 1064, 1056,
+                       kFoTargetPipe),
+    MakeDomainBlobSlot(kFilterCtorMailslot, "mailslot", "target", 1064, 1056,
+                       kFoTargetMailslot),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "fileobject-volume", 1064,
+                       1056, kFoTargetVolume),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "fileobject-volume", 1128, 1056,
+                       kFoTargetVolume),
+    MakeDomainBlobSlot(kFilterCtorProcess, "process",
+                       "requestor-thread-process", 144),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "requestor-thread-process",
+                       208),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "requestor-image",
+                       664),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "requestor-image", 728),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "requestor-image", 792),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "requestor-image", 856),
     MakeDomainBlobSlot(kFilterCtorFileObject, "fileobject", "parent", 1400),
     MakeDomainBlobSlot(kFilterCtorKtm, "ktm", "parent", 1464),
     MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "parent", 1536,
@@ -271,8 +437,30 @@ inline constexpr std::array kFsLockFileSlots{
                        kFoTargetFileStream),
     MakeDomainBlobSlot(kFilterCtorDisk, "disk", "target", 1256, 1056,
                        kFoTargetFileStream),
+    MakeDomainBlobSlot(kFilterCtorPipe, "pipe", "target", 1064, 1056,
+                       kFoTargetPipe),
+    MakeDomainBlobSlot(kFilterCtorMailslot, "mailslot", "target", 1064, 1056,
+                       kFoTargetMailslot),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "fileobject-volume", 1064,
+                       1056, kFoTargetVolume),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "fileobject-volume", 1128, 1056,
+                       kFoTargetVolume),
+    MakeDomainBlobSlot(kFilterCtorProcess, "process",
+                       "requestor-thread-process", 144),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "requestor-thread-process",
+                       208),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "requestor-image",
+                       664),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "requestor-image", 728),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "requestor-image", 792),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "requestor-image", 856),
     MakeDomainBlobSlot(kFilterCtorProcess, "process", "lock-owner", 1424),
     MakeDomainBlobSlot(kFilterCtorToken, "token", "lock-owner", 1488),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "lock-owner-image",
+                       1552),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "lock-owner-image", 1616),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "lock-owner-image", 1680),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "lock-owner-image", 1744),
 };
 
 // Event 3009 (FS_UNLOCK_FILE, 1832B): adds LockOwner ProcessConfig at +1440.
@@ -291,8 +479,30 @@ inline constexpr std::array kFsUnlockFileSlots{
                        kFoTargetFileStream),
     MakeDomainBlobSlot(kFilterCtorDisk, "disk", "target", 1256, 1056,
                        kFoTargetFileStream),
+    MakeDomainBlobSlot(kFilterCtorPipe, "pipe", "target", 1064, 1056,
+                       kFoTargetPipe),
+    MakeDomainBlobSlot(kFilterCtorMailslot, "mailslot", "target", 1064, 1056,
+                       kFoTargetMailslot),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "fileobject-volume", 1064,
+                       1056, kFoTargetVolume),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "fileobject-volume", 1128, 1056,
+                       kFoTargetVolume),
+    MakeDomainBlobSlot(kFilterCtorProcess, "process",
+                       "requestor-thread-process", 144),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "requestor-thread-process",
+                       208),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "requestor-image",
+                       664),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "requestor-image", 728),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "requestor-image", 792),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "requestor-image", 856),
     MakeDomainBlobSlot(kFilterCtorProcess, "process", "lock-owner", 1440),
     MakeDomainBlobSlot(kFilterCtorToken, "token", "lock-owner", 1504),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "lock-owner-image",
+                       1568),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "lock-owner-image", 1632),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "lock-owner-image", 1696),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "lock-owner-image", 1760),
 };
 
 // Events 3010, 3011 (KTM_TRANSACTION_COMMIT / ROLLBACK, 64B): Ktm at +0 (+8 Filter).
@@ -306,9 +516,24 @@ inline constexpr std::array kVolumeIoEventSlots{
     MakeDomainBlobSlot(kFilterCtorVolume, "volume", "target", 1384),
     MakeDomainBlobSlot(kFilterCtorDisk, "disk", "target", 1448),
     MakeDomainBlobSlot(kFilterCtorThread, "thread", "requestor", 16),
+    MakeDomainBlobSlot(kFilterCtorToken, "thread-token", "requestor", 80),
     MakeDomainBlobSlot(kFilterCtorProcess, "process", "requestor", 536),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "requestor", 600),
     MakeDomainBlobSlot(kFilterCtorFileObject, "fileobject", "target", 928),
     MakeDomainBlobSlot(kFilterCtorKtm, "ktm", "target", 992),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "fileobject-volume", 1064,
+                       1056, kFoTargetVolume),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "fileobject-volume", 1128, 1056,
+                       kFoTargetVolume),
+    MakeDomainBlobSlot(kFilterCtorProcess, "process",
+                       "requestor-thread-process", 144),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "requestor-thread-process",
+                       208),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "requestor-image",
+                       664),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "requestor-image", 728),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "requestor-image", 792),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "requestor-image", 856),
 };
 
 // Event 4001 (VOLUME_DISMOUNT, 128B): VolumeConfig at +0 (+8 Volume, +72 Disk).
@@ -319,44 +544,72 @@ inline constexpr std::array kVolumeDismountSlots{
 
 // Event 5000 (PIPE_CREATE, 1680B):
 // IoOperationConfig (+0..+1383, TargetUnionTag=3 at +1056) + PipeConfig at +1384
-// (*+1384 == 0, Pipe Filter at +1392, Include at +1416, Query at +1432/+1440).
+// + AccessStateConfig at +1528 (SubjectToken at +1616).
 inline constexpr std::array kPipeCreateSlots{
     MakeDomainBlobSlot(kFilterCtorPipe, "pipe", "target", 1384),
     MakeDomainBlobSlot(kFilterCtorFileObject, "fileobject", "target", 928),
     MakeDomainBlobSlot(kFilterCtorThread, "thread", "requestor", 16),
+    MakeDomainBlobSlot(kFilterCtorToken, "thread-token", "requestor", 80),
     MakeDomainBlobSlot(kFilterCtorProcess, "process", "requestor", 536),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "requestor", 600),
     MakeDomainBlobSlot(kFilterCtorKtm, "ktm", "target", 992),
+    MakeDomainBlobSlot(kFilterCtorProcess, "process",
+                       "requestor-thread-process", 144),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "requestor-thread-process",
+                       208),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "requestor-image",
+                       664),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "requestor-image", 728),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "requestor-image", 792),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "requestor-image", 856),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "subject", 1616),
 };
 
 // Event 6000 (MAILSLOT_CREATE, 1648B):
 // IoOperationConfig (+0..+1383, TargetUnionTag=4 at +1056) + MailslotConfig at +1384
-// (*+1384 == 0, Mailslot Filter at +1392, Include at +1416, Query at +1432/+1440).
+// + AccessStateConfig at +1496 (SubjectToken at +1584).
 inline constexpr std::array kMailslotCreateSlots{
     MakeDomainBlobSlot(kFilterCtorMailslot, "mailslot", "target", 1384),
     MakeDomainBlobSlot(kFilterCtorFileObject, "fileobject", "target", 928),
     MakeDomainBlobSlot(kFilterCtorThread, "thread", "requestor", 16),
+    MakeDomainBlobSlot(kFilterCtorToken, "thread-token", "requestor", 80),
     MakeDomainBlobSlot(kFilterCtorProcess, "process", "requestor", 536),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "requestor", 600),
     MakeDomainBlobSlot(kFilterCtorKtm, "ktm", "target", 992),
+    MakeDomainBlobSlot(kFilterCtorProcess, "process",
+                       "requestor-thread-process", 144),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "requestor-thread-process",
+                       208),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "requestor-image",
+                       664),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "requestor-image", 728),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "requestor-image", 792),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "requestor-image", 856),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "subject", 1584),
 };
 
 // Event 7000 (REG_CREATE_KEY, 384B):
 // +0 RegistryKeyConfig (+8 Filter, +48/+56 Query), +192 ResultObjectConfig
-// (completion-only: +200 RegistryKeyObject, +328 Ktm).
+// (completion-only: +192 RegistryKeyObject, +256 RegistryKey, +320 Ktm).
 inline constexpr std::array kRegCreateKeySlots{
     MakeDomainBlobSlot(kFilterCtorRegistryKey, "registry", "target", 0),
     MakeDomainBlobSlot(kFilterCtorRegistryKeyObject, "registry-key-object",
                        "result", 192, kNoSlotOffset, 0, true),
+    MakeDomainBlobSlot(kFilterCtorRegistryKey, "registry", "result", 256,
+                       kNoSlotOffset, 0, true),
     MakeDomainBlobSlot(kFilterCtorKtm, "ktm", "result", 320, kNoSlotOffset, 0,
                        true),
 };
 
 // Event 7001 (REG_OPEN_KEY, 336B):
 // +0 RegistryKeyConfig (+8 Filter, +48/+56 Query), +144 ResultObjectConfig
-// (completion-only: +152 RegistryKeyObject, +280 Ktm).
+// (completion-only: +144 RegistryKeyObject, +208 RegistryKey, +272 Ktm).
 inline constexpr std::array kRegOpenKeySlots{
     MakeDomainBlobSlot(kFilterCtorRegistryKey, "registry", "target", 0),
     MakeDomainBlobSlot(kFilterCtorRegistryKeyObject, "registry-key-object",
                        "result", 144, kNoSlotOffset, 0, true),
+    MakeDomainBlobSlot(kFilterCtorRegistryKey, "registry", "result", 208,
+                       kNoSlotOffset, 0, true),
     MakeDomainBlobSlot(kFilterCtorKtm, "ktm", "result", 272, kNoSlotOffset, 0,
                        true),
 };
@@ -373,13 +626,15 @@ inline constexpr std::array kRegHandleCommonSlots{
 };
 
 // Events 7007 (REG_RESTORE_KEY, 600B) & 7011 (REG_SAVE_KEY, 600B):
-// +0 RegistryKeyObjectConfig, +192 FileConfig (FileObject +200, union tag=1 at +320).
+// +0 RegistryKeyObjectConfig, +192 FileConfig (FileObject +192, Transaction
+// +256, union at +320: 1=FileStream +328..+520, 2=Volume +328..+392).
 inline constexpr std::array kRegHiveFileSlots{
     MakeDomainBlobSlot(kFilterCtorRegistryKeyObject, "registry-key-object",
                        "target", 0),
     MakeDomainBlobSlot(kFilterCtorRegistryKey, "registry", "target", 64),
     MakeDomainBlobSlot(kFilterCtorKtm, "ktm", "target", 128),
     MakeDomainBlobSlot(kFilterCtorFileObject, "fileobject", "target", 192),
+    MakeDomainBlobSlot(kFilterCtorKtm, "ktm", "file-ktm", 256),
     MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "target", 328, 320,
                        kFoTargetFileStream),
     MakeDomainBlobSlot(kFilterCtorFile, "file", "target", 392, 320,
@@ -388,6 +643,10 @@ inline constexpr std::array kRegHiveFileSlots{
                        kFoTargetFileStream),
     MakeDomainBlobSlot(kFilterCtorDisk, "disk", "target", 520, 320,
                        kFoTargetFileStream),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "fileobject-volume", 328,
+                       320, kFoTargetVolume),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "fileobject-volume", 392, 320,
+                       kFoTargetVolume),
 };
 
 // Event 7012 (REG_LOAD_KEY, 320B):
@@ -407,6 +666,26 @@ inline constexpr std::array kObCreateHandleSlots{
     MakeDomainBlobSlot(kFilterCtorThread, "thread", "target", 8, 0, 1),
     MakeDomainBlobSlot(kFilterCtorProcess, "process", "target", 8, 0, 2),
     MakeDomainBlobSlot(kFilterCtorDesktop, "desktop", "target", 8, 0, 10),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "target", 72, 0, 2),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "target", 136, 0,
+                       2),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "target", 200, 0, 2),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "target", 264, 0, 2),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "target", 328, 0, 2),
+    MakeDomainBlobSlot(kFilterCtorToken, "thread-token", "target-thread", 72, 0,
+                       1),
+    MakeDomainBlobSlot(kFilterCtorProcess, "process", "target-thread-process",
+                       136, 0, 1),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "target-thread-process", 200,
+                       0, 1),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream",
+                       "target-thread-image", 264, 0, 1),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "target-thread-image", 328, 0,
+                       1),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "target-thread-image", 392,
+                       0, 1),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "target-thread-image", 456, 0,
+                       1),
 };
 
 // Event 8001 (OB_DUPLICATE_HANDLE, 1360B):
@@ -417,6 +696,39 @@ inline constexpr std::array kObDuplicateHandleSlots{
     MakeDomainBlobSlot(kFilterCtorDesktop, "desktop", "target", 8, 0, 10),
     MakeDomainBlobSlot(kFilterCtorProcess, "process", "source", 528),
     MakeDomainBlobSlot(kFilterCtorProcess, "process", "target-process", 920),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "target", 72, 0, 2),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "target", 136, 0,
+                       2),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "target", 200, 0, 2),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "target", 264, 0, 2),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "target", 328, 0, 2),
+    MakeDomainBlobSlot(kFilterCtorToken, "thread-token", "target-thread", 72, 0,
+                       1),
+    MakeDomainBlobSlot(kFilterCtorProcess, "process", "target-thread-process",
+                       136, 0, 1),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "target-thread-process", 200,
+                       0, 1),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream",
+                       "target-thread-image", 264, 0, 1),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "target-thread-image", 328, 0,
+                       1),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "target-thread-image", 392,
+                       0, 1),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "target-thread-image", 456, 0,
+                       1),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "source", 592),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream", "source-image",
+                       656),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "source-image", 720),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "source-image", 784),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "source-image", 848),
+    MakeDomainBlobSlot(kFilterCtorToken, "token", "target-process", 984),
+    MakeDomainBlobSlot(kFilterCtorFileStream, "filestream",
+                       "target-process-image", 1048),
+    MakeDomainBlobSlot(kFilterCtorFile, "file", "target-process-image", 1112),
+    MakeDomainBlobSlot(kFilterCtorVolume, "volume", "target-process-image",
+                       1176),
+    MakeDomainBlobSlot(kFilterCtorDisk, "disk", "target-process-image", 1240),
 };
 
 // FFI 3 ValueSlotSpec tables for standalone ESP_*_CONFIG fields.
@@ -488,6 +800,14 @@ inline constexpr std::array kFoCreateValueSlots{
                   ValueConfigKind::NetworkIpAddress, 1584},
     ValueSlotSpec{"RemoteClient.Port", 1576, EspComparisonType::NetworkPort,
                   ValueConfigKind::NetworkPort, 1584},
+    ValueSlotSpec{"AccessState.Flags", 1592, EspComparisonType::Integer,
+                  ValueConfigKind::Integer},
+    ValueSlotSpec{"AccessState.RemainingDesiredAccess", 1608,
+                  EspComparisonType::Integer, ValueConfigKind::Integer},
+    ValueSlotSpec{"AccessState.PreviouslyGrantedAccess", 1624,
+                  EspComparisonType::Integer, ValueConfigKind::Integer},
+    ValueSlotSpec{"AccessState.OriginalGrantedAccess", 1640,
+                  EspComparisonType::Integer, ValueConfigKind::Integer},
     ValueSlotSpec{"AccessState.SecurityDescriptor", 1656,
                   EspComparisonType::SecurityDescriptor,
                   ValueConfigKind::SecurityDescriptor},
@@ -519,6 +839,14 @@ inline constexpr std::array kFoOpenValueSlots{
                   ValueConfigKind::NetworkIpAddress, 1568},
     ValueSlotSpec{"RemoteClient.Port", 1560, EspComparisonType::NetworkPort,
                   ValueConfigKind::NetworkPort, 1568},
+    ValueSlotSpec{"AccessState.Flags", 1576, EspComparisonType::Integer,
+                  ValueConfigKind::Integer},
+    ValueSlotSpec{"AccessState.RemainingDesiredAccess", 1592,
+                  EspComparisonType::Integer, ValueConfigKind::Integer},
+    ValueSlotSpec{"AccessState.PreviouslyGrantedAccess", 1608,
+                  EspComparisonType::Integer, ValueConfigKind::Integer},
+    ValueSlotSpec{"AccessState.OriginalGrantedAccess", 1624,
+                  EspComparisonType::Integer, ValueConfigKind::Integer},
     ValueSlotSpec{"AccessState.SecurityDescriptor", 1640,
                   EspComparisonType::SecurityDescriptor,
                   ValueConfigKind::SecurityDescriptor},
@@ -650,6 +978,17 @@ inline constexpr std::array kPipeCreateValueSlots{
                   ValueConfigKind::Integer},
     ValueSlotSpec{"ReadMode", 1512, EspComparisonType::Integer,
                   ValueConfigKind::Integer},
+    ValueSlotSpec{"AccessState.Flags", 1528, EspComparisonType::Integer,
+                  ValueConfigKind::Integer},
+    ValueSlotSpec{"AccessState.RemainingDesiredAccess", 1544,
+                  EspComparisonType::Integer, ValueConfigKind::Integer},
+    ValueSlotSpec{"AccessState.PreviouslyGrantedAccess", 1560,
+                  EspComparisonType::Integer, ValueConfigKind::Integer},
+    ValueSlotSpec{"AccessState.OriginalGrantedAccess", 1576,
+                  EspComparisonType::Integer, ValueConfigKind::Integer},
+    ValueSlotSpec{"AccessState.SecurityDescriptor", 1592,
+                  EspComparisonType::SecurityDescriptor,
+                  ValueConfigKind::SecurityDescriptor},
 };
 
 inline constexpr std::array kMailslotCreateValueSlots{
@@ -659,6 +998,17 @@ inline constexpr std::array kMailslotCreateValueSlots{
                   ValueConfigKind::Integer},
     ValueSlotSpec{"ShareAccess", 1480, EspComparisonType::Integer,
                   ValueConfigKind::Integer},
+    ValueSlotSpec{"AccessState.Flags", 1496, EspComparisonType::Integer,
+                  ValueConfigKind::Integer},
+    ValueSlotSpec{"AccessState.RemainingDesiredAccess", 1512,
+                  EspComparisonType::Integer, ValueConfigKind::Integer},
+    ValueSlotSpec{"AccessState.PreviouslyGrantedAccess", 1528,
+                  EspComparisonType::Integer, ValueConfigKind::Integer},
+    ValueSlotSpec{"AccessState.OriginalGrantedAccess", 1544,
+                  EspComparisonType::Integer, ValueConfigKind::Integer},
+    ValueSlotSpec{"AccessState.SecurityDescriptor", 1560,
+                  EspComparisonType::SecurityDescriptor,
+                  ValueConfigKind::SecurityDescriptor},
 };
 
 inline constexpr std::array kRegCreateKeyValueSlots{
@@ -852,7 +1202,7 @@ inline constexpr std::array<EventSchemaEntry, 47> kEventSchemas{{
      "process_load_image", 880, 0x01, 0, 0, kProcessLoadImageSlots,
      kProcessLoadImageValueSlots},
     {2000, "ESP_EVENT_TYPE_FO_CREATE", "FoCreate", "fo_create", 1760, 0x1B, 0,
-     3, kIoCommonSlots, kFoCreateValueSlots},
+     3, kFoCreateSlots, kFoCreateValueSlots},
     {2001, "ESP_EVENT_TYPE_FO_OPEN", "FoOpen", "fo_open", 1728, 0x03, 0, 0,
      kFoOpenSlots, kFoOpenValueSlots},
     {2002, "ESP_EVENT_TYPE_FO_READ", "FoRead", "fo_read", 1408, 0x0B, 0, 0,
@@ -1067,6 +1417,16 @@ static_assert(FindEventSchema(9000)->blob_size == 224);
     for (const ValueSlotSpec& slot : schema->value_slots) {
       if (EqualsIdentifierNormalized(field_name, slot.name)) {
         return &slot;
+      }
+    }
+    // G-03: All 18 minifilter I/O events embed ESP_IO_OPERATION_CONFIG at +0,
+    // exposing IoFlags (+0), IrpFlags (+1320), OperationFlags (+1336),
+    // RequestorModeIsKernelMode (+1352), and IoPriorityHint (+1368).
+    if (NeedsTypedIoConfig(event_type)) {
+      for (const ValueSlotSpec& slot : kIoBaseValueSlots) {
+        if (EqualsIdentifierNormalized(field_name, slot.name)) {
+          return &slot;
+        }
       }
     }
     return nullptr;
