@@ -386,3 +386,36 @@ TEST_CASE("EnablePrivilege rejects a nonsense privilege name") {
   CHECK_FALSE(EnablePrivilege(L"SeNotARealPrivilegeNameForEsptool", error));
   CHECK(error.find("LookupPrivilegeValue failed") == 0);
 }
+
+TEST_CASE("CA-L13: DecodeWespPermissionBlob accepts extended >=16B v1 claims while rejecting <16B") {
+  ScopedHighOnePage page;
+  REQUIRE(page.data() != nullptr);
+
+  // Extended 24-byte v1 claim payload (16B WespClaimsV1 + 8B trailing extension)
+  // must decode cleanly.
+  SyntheticAttrSpec ext_claim;
+  ext_claim.name = kWespPermissionAttributeName;
+  ext_claim.flags = kWespClaimFlagsDefault;
+  ext_claim.octet_bytes = MakeClaimsBytes(kWespPermissionRestricted, 1, 1, 0);
+  ext_claim.octet_bytes.resize(24, std::byte{0xAA});
+
+  const SyntheticAttrSpec specs[] = {ext_claim};
+  const std::size_t used = WriteTokenAttributesBuffer(page.data(), specs);
+  TokenAttributeState out;
+  REQUIRE(DecodeWespPermissionBlob(std::span<const std::byte>(page.data(), used),
+                                   out));
+  CHECK(out.present);
+  CHECK(out.version == 1u);
+  CHECK(out.permission == kWespPermissionRestricted);
+  CHECK(out.debug_attributes == 1u);
+
+  // Truncated 15-byte claim payload is still rejected.
+  SyntheticAttrSpec short_claim;
+  short_claim.name = kWespPermissionAttributeName;
+  short_claim.octet_bytes.assign(15, std::byte{1});
+  const SyntheticAttrSpec short_specs[] = {short_claim};
+  const std::size_t short_used =
+      WriteTokenAttributesBuffer(page.data(), short_specs);
+  CHECK_FALSE(DecodeWespPermissionBlob(
+      std::span<const std::byte>(page.data(), short_used), out));
+}

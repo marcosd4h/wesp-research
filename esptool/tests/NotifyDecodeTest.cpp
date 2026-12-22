@@ -328,7 +328,7 @@ TEST_CASE("G-09: DecodeEventParameters decodes all extended parameter fields saf
     p.ecp_list = {1u, 0u, &ecp};
     p.remote_client.is_present = 1u;
     p.remote_client.user_sid = owner_sid;
-    p.remote_client.ip_address.address_family = 2u;  // AF_INET
+    p.remote_client.ip_address.address_family = 1u;  // WESP IPv4
     p.remote_client.ip_address.address[0] = 10;
     p.remote_client.ip_address.address[1] = 20;
     p.remote_client.ip_address.address[2] = 30;
@@ -366,7 +366,7 @@ TEST_CASE("G-09: DecodeEventParameters decodes all extended parameter fields saf
     p.file_attributes = 0x80u;
     p.share_access = 0x03u;
     p.remote_client.is_present = 1u;
-    p.remote_client.ip_address.address_family = 23u;  // AF_INET6 ::1
+    p.remote_client.ip_address.address_family = 2u;  // WESP IPv6 ::1
     p.remote_client.ip_address.address[15] = 1u;
     p.remote_client.port = 54321u;
     p.access_state.original_granted_access = 0x120089u;
@@ -378,6 +378,27 @@ TEST_CASE("G-09: DecodeEventParameters decodes all extended parameter fields saf
     CHECK(find_param(out, "RemoteClient.IpAddress") == "::1");
     CHECK(find_param(out, "RemoteClient.Port") == "54321");
     CHECK(find_param(out, "AccessState.OriginalGrantedAccess") == "0x120089");
+
+    // Unknown address families (0u, Winsock 23u) fall back cleanly.
+    EspRemoteIpAddressRaw unk0{};
+    unk0.address_family = 0u;
+    CHECK(FormatRemoteIpAddressParam(unk0).starts_with("family=0 hex="));
+    EspRemoteIpAddressRaw unk23{};
+    unk23.address_family = 23u;
+    unk23.address[15] = 1u;
+    CHECK(FormatRemoteIpAddressParam(unk23).starts_with("family=23 hex="));
+  }
+
+  // CA-L07: WalkProcessInfo seeds root_ptr so direct self-loop emits zero parent[1] duplicates.
+  {
+    EspProcessTerminateParametersRaw p{};
+    p.process.object_info.object = reinterpret_cast<void*>(0x1234);
+    p.process.parent_process_info = &p.process;
+    DecodedNotificationRaw out{};
+    REQUIRE(DecodeEventParameters(
+        kEventProcessTerminate, reinterpret_cast<const std::byte*>(&p), out));
+    REQUIRE(out.object_slots.size() == 1);
+    CHECK(out.object_slots[0].role == "target_process");
   }
 
   // 5000 PipeCreate & 6000 MailslotCreate: CreateOptions, ShareAccess, AccessState

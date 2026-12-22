@@ -100,6 +100,65 @@ TEST_CASE("ValidateHomogeneousFilterCtor accepts homogeneous trees and rejects c
   // Empty combinator is rejected fail-closed.
   CHECK_FALSE(
       ValidateHomogeneousFilterCtor(MakeCombo(FilterKind::And, {})).has_value());
+
+  // CA-H16: Child 0 omits scope/field/untyped_cmp, child 1 supplies them -> adopted.
+  {
+    const auto adopt_scope = MakeCombo(
+        FilterKind::And,
+        {MakeLeaf(kFilterCtorProcess), MakeLeaf(kFilterCtorProcess, "actor")});
+    const auto res = ValidateHomogeneousFilterCtor(adopt_scope);
+    REQUIRE(res.has_value());
+    CHECK(res->scope == "actor");
+
+    // Child 0 omits scope, child 1 and child 2 conflict -> rejected fail-closed.
+    const auto conflict_scope = MakeCombo(
+        FilterKind::And,
+        {MakeLeaf(kFilterCtorProcess), MakeLeaf(kFilterCtorProcess, "source"),
+         MakeLeaf(kFilterCtorProcess, "target-process")});
+    CHECK_FALSE(ValidateHomogeneousFilterCtor(conflict_scope).has_value());
+
+    // Untyped field/comparand adoption & conflict check.
+    auto u0 = MakeLeaf(kFilterCtorUntyped);
+    u0.comparandType = static_cast<std::uint32_t>(EspComparisonType::Integer);
+    auto u1 = MakeLeaf(kFilterCtorUntyped);
+    u1.field = "DesiredAccess";
+    auto u2 = MakeLeaf(kFilterCtorUntyped);
+    u2.field = "CreateOptions";
+    const auto adopt_u = MakeCombo(FilterKind::And, {u0, u1});
+    const auto res_u = ValidateHomogeneousFilterCtor(adopt_u);
+    REQUIRE(res_u.has_value());
+    CHECK(res_u->field == "DesiredAccess");
+    CHECK(res_u->untyped_cmp == EspComparisonType::Integer);
+
+    const auto conflict_u = MakeCombo(FilterKind::And, {u0, u1, u2});
+    CHECK_FALSE(ValidateHomogeneousFilterCtor(conflict_u).has_value());
+  }
+
+  // CA-L04: ResolveEventObjectSlotByKind supports kind="token" thread-token aliases.
+  {
+    const ObjectSlotSpec* req_tt =
+        ResolveEventObjectSlotByKind(kEventFoCreate, "token", "requestor-thread");
+    REQUIRE(req_tt != nullptr);
+    CHECK(req_tt->kind == "thread-token");
+    CHECK(req_tt->mode_flags_offset == 80u);
+
+    const ObjectSlotSpec* tgt_tt =
+        ResolveEventObjectSlotByKind(kEventObCreateHandle, "token", "target-thread");
+    REQUIRE(tgt_tt != nullptr);
+    CHECK(tgt_tt->kind == "thread-token");
+    CHECK(tgt_tt->mode_flags_offset == 72u);
+  }
+
+  // CA-M21: CollectTreeConfigAttrs rejects conflicting child flags/depths.
+  {
+    auto c0 = MakeLeaf(kFilterCtorProcess, "parent");
+    c0.parentFlags = 0x08u;
+    auto c1 = MakeLeaf(kFilterCtorProcess, "parent");
+    c1.parentFlags = 0x10u;
+    const auto conflict_tree = MakeCombo(FilterKind::And, {c0, c1});
+    std::optional<std::uint32_t> of, pf, pd;
+    CHECK_FALSE(CollectTreeConfigAttrs(conflict_tree, of, pf, pd));
+  }
 }
 
 TEST_CASE("ResolveEventFilterSlot routes 7000/7001 vs 7002..7014, 8000/8001 TargetObjectTag, 5000/6000, and fails closed on invalid pairs") {

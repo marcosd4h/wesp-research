@@ -2,37 +2,31 @@
 
 #include "esp/EspStatus.h"
 
-TEST_CASE("NtStatusToResult leaves error-mask statuses unchanged") {
+TEST_CASE("NtStatusToResult implements HRESULT_FROM_NT") {
   using esptool::esp::EspResult;
+  using esptool::esp::Failed;
   using esptool::esp::NtStatusToResult;
+  using esptool::esp::Succeeded;
   using esptool::esp::kNtStatusErrorMask;
-  using esptool::esp::kStatusAccessViolation;
+  using esptool::esp::kOk;
 
-  CHECK(NtStatusToResult(0xC0000005u) ==
-        static_cast<EspResult>(0xC0000005));
-  CHECK(NtStatusToResult(0xC0000005u) == kStatusAccessViolation);
+  CHECK(NtStatusToResult(0u) == kOk);
+  CHECK(Succeeded(NtStatusToResult(0u)));
+  CHECK(NtStatusToResult(0x00000103u) == static_cast<EspResult>(0x10000103u));
+  CHECK(NtStatusToResult(0xC0000005u) == static_cast<EspResult>(0xD0000005u));
+  CHECK(NtStatusToResult(0xC0000022u) == static_cast<EspResult>(0xD0000022u));
+  CHECK(Failed(NtStatusToResult(0xC0000022u)));
   CHECK(NtStatusToResult(kNtStatusErrorMask) ==
-        static_cast<EspResult>(kNtStatusErrorMask));
+        static_cast<EspResult>(kNtStatusErrorMask | 0x10000000u));
 }
 
-TEST_CASE("NtStatusToResult stamps facility bits on success NTSTATUS 0") {
-  using esptool::esp::EspResult;
-  using esptool::esp::NtStatusToResult;
-
-  constexpr EspResult kExpected = static_cast<EspResult>(
-      0x10000000u | 0x20000000u | 0x40000000u);
-  CHECK(NtStatusToResult(0) == kExpected);
-
-  constexpr EspResult kStamped = static_cast<EspResult>(
-      0x103u | 0x10000000u | 0x20000000u | 0x40000000u);
-  CHECK(NtStatusToResult(0x103) == kStamped);
-}
-
-TEST_CASE("DescribeResult returns HRESULT for unknown codes") {
+TEST_CASE("DescribeResult maps E_NOTIMPL and returns HRESULT for unknown codes") {
   using esptool::esp::DescribeResult;
   using esptool::esp::EspResult;
+  using esptool::esp::kNotImplemented;
 
-  CHECK(DescribeResult(static_cast<EspResult>(0x80004001)) == "HRESULT");
+  CHECK(DescribeResult(kNotImplemented) == "E_NOTIMPL");
+  CHECK(DescribeResult(static_cast<EspResult>(0x8000FFFFu)) == "HRESULT");
   CHECK(DescribeResult(1) == "HRESULT");
 }
 

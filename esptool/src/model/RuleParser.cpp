@@ -72,6 +72,7 @@ class AttributeReader {
 
   void Collect() {
     items_.clear();
+    used_.clear();
     if (reader_.MoveToFirstAttribute() != S_OK) {
       return;
     }
@@ -83,15 +84,20 @@ class AttributeReader {
           value != nullptr) {
         items_.emplace_back(text::ToLowerAscii(text::ToUtf8(name)),
                             text::ToUtf8(value));
+        used_.push_back(false);
       }
     } while (reader_.MoveToNextAttribute() == S_OK);
     reader_.MoveToElement();
   }
 
   [[nodiscard]] const std::string* Find(std::string_view name) const noexcept {
-    const auto found = std::ranges::find_if(
-        items_, [&](const auto& item) { return item.first == name; });
-    return found == items_.end() ? nullptr : &found->second;
+    for (std::size_t i = 0; i < items_.size(); ++i) {
+      if (items_[i].first == name) {
+        used_[i] = true;
+        return &items_[i].second;
+      }
+    }
+    return nullptr;
   }
 
   [[nodiscard]] std::string Get(std::string_view name,
@@ -100,9 +106,25 @@ class AttributeReader {
     return value != nullptr ? *value : std::string(fallback);
   }
 
+  [[nodiscard]] bool VerifyAllKnown(std::string_view element_name,
+                                    std::string& error,
+                                    std::uint32_t line) const {
+    for (std::size_t i = 0; i < items_.size(); ++i) {
+      if (!used_[i]) {
+        error = MakeError(
+            std::format("unknown attribute '{}' on <{}>", items_[i].first,
+                        element_name),
+            line);
+        return false;
+      }
+    }
+    return true;
+  }
+
  private:
   IXmlReader& reader_;
   std::vector<std::pair<std::string, std::string>> items_;
+  mutable std::vector<bool> used_;
 };
 
 [[nodiscard]] bool ParseSigned32(std::string_view raw,
@@ -172,11 +194,6 @@ class AttributeReader {
     return true;
   }
   if (ParseUnsigned32(t, out_id)) {
-    return true;
-  }
-  std::int32_t signed_id = 0;
-  if (t.front() == '-' && ParseSigned32(t, signed_id)) {
-    out_id = static_cast<std::uint32_t>(signed_id);
     return true;
   }
   if (ctor > 0) {
@@ -367,8 +384,13 @@ class DocumentParser {
     std::vector<FilterNode> roots;
     RuleSpec* current_rule = nullptr;
     CollectionSpec* current_collection = nullptr;
+    bool in_rules_wrapper = false;
+    bool in_collections_wrapper = false;
+    std::string active_leaf_tag;
     bool in_entry = false;
-    std::string entry_text;
+    bool entry_has_value_attr = false;
+    std::string entry_attr_value;
+    std::string entry_inner_text;
     std::uint32_t entry_op = esp::kCollectionUpdateAdd;
     bool saw_root = false;
     bool root_closed = false;
@@ -387,35 +409,91 @@ class DocumentParser {
         attributes.Collect();
         std::uint32_t line = 0;
         reader->GetLineNumber(&line);
+        const bool is_empty_element = reader->IsEmptyElement() == TRUE;
 
         if (!saw_root) {
           if (name != kDocumentRoot) {
             outcome.error = MakeError("root element must be <esptool>", line);
             return outcome;
           }
+          if (!attributes.VerifyAllKnown(name, outcome.error, line)) {
+            return outcome;
+          }
           saw_root = true;
           continue;
         }
 
+        if (root_closed) {
+          outcome.error = MakeError(
+              std::format("unexpected element <{}> after </esptool>", name),
+              line);
+          return outcome;
+        }
+
+        if (!active_leaf_tag.empty()) {
+          outcome.error = MakeError(
+              std::format("<{}> cannot contain child element <{}>",
+                          active_leaf_tag, name),
+              line);
+          return outcome;
+        }
+
+        if (in_entry) {
+          outcome.error = MakeError(
+              std::format("<entry> cannot contain child element <{}>", name),
+              line);
+          return outcome;
+        }
+
         if (name == "client") {
-          if (!ParseClient(attributes, outcome.document.client, outcome.error,
-                           line)) {
+          if (current_rule != nullptr || current_collection != nullptr ||
+              in_rules_wrapper || in_collections_wrapper) {
+            outcome.error = MakeError(
+                "<client> must be a direct child of <esptool>", line);
             return outcome;
+          }
+          if (!ParseClient(attributes, outcome.document.client, outcome.error,
+                           line) ||
+              !attributes.VerifyAllKnown(name, outcome.error, line)) {
+            return outcome;
+          }
+          if (!is_empty_element) {
+            active_leaf_tag = name;
+          }
+        } else if (name == "rules") {
+          if (current_rule != nullptr || current_collection != nullptr ||
+              in_rules_wrapper || in_collections_wrapper) {
+            outcome.error = MakeError(
+                "<rules> must be a direct child of <esptool>", line);
+            return outcome;
+          }
+          if (!attributes.VerifyAllKnown(name, outcome.error, line)) {
+            return outcome;
+          }
+          if (!is_empty_element) {
+            in_rules_wrapper = true;
           }
         } else if (name == "rule") {
           if (current_rule != nullptr) {
             outcome.error = MakeError("<rule> cannot be nested", line);
             return outcome;
           }
+          if (current_collection != nullptr || in_collections_wrapper) {
+            outcome.error = MakeError(
+                "<rule> cannot appear inside <collections> or <collection>",
+                line);
+            return outcome;
+          }
           outcome.document.rules.emplace_back();
           current_rule = &outcome.document.rules.back();
           if (!ParseRuleAttributes(attributes, *current_rule, outcome.error,
-                                   line)) {
+                                   line) ||
+              !attributes.VerifyAllKnown(name, outcome.error, line)) {
             return outcome;
           }
           stack.clear();
           roots.clear();
-          if (reader->IsEmptyElement()) {
+          if (is_empty_element) {
             FinalizeRule(*current_rule, roots);
             current_rule = nullptr;
           }
@@ -425,19 +503,41 @@ class DocumentParser {
                 MakeError("<collections> cannot appear inside <rule>", line);
             return outcome;
           }
+          if (current_collection != nullptr || in_collections_wrapper ||
+              in_rules_wrapper) {
+            outcome.error = MakeError(
+                "<collections> must be a direct child of <esptool>", line);
+            return outcome;
+          }
+          if (!attributes.VerifyAllKnown(name, outcome.error, line)) {
+            return outcome;
+          }
+          if (!is_empty_element) {
+            in_collections_wrapper = true;
+          }
         } else if (name == "collection") {
           if (current_rule != nullptr) {
             outcome.error =
                 MakeError("<collection> cannot appear inside <rule>", line);
             return outcome;
           }
+          if (current_collection != nullptr) {
+            outcome.error = MakeError("<collection> cannot be nested", line);
+            return outcome;
+          }
+          if (in_rules_wrapper) {
+            outcome.error = MakeError(
+                "<collection> cannot appear inside <rules>", line);
+            return outcome;
+          }
           outcome.document.collections.emplace_back();
           current_collection = &outcome.document.collections.back();
           if (!ParseCollectionAttributes(attributes, *current_collection,
-                                         outcome.error, line)) {
+                                         outcome.error, line) ||
+              !attributes.VerifyAllKnown(name, outcome.error, line)) {
             return outcome;
           }
-          if (reader->IsEmptyElement()) {
+          if (is_empty_element) {
             current_collection = nullptr;
           }
         } else if (name == "entry") {
@@ -461,30 +561,42 @@ class DocumentParser {
               return outcome;
             }
           }
+          const std::string* val_attr = attributes.Find("value");
+          if (!attributes.VerifyAllKnown(name, outcome.error, line)) {
+            return outcome;
+          }
           in_entry = true;
-          entry_text = attributes.Get("value");
-          if (reader->IsEmptyElement()) {
+          entry_has_value_attr = (val_attr != nullptr);
+          entry_attr_value = val_attr != nullptr ? *val_attr : std::string{};
+          entry_inner_text.clear();
+          if (is_empty_element) {
             current_collection->entryUpdates.push_back(
-                CollectionEntrySpec{entry_text, entry_op});
+                CollectionEntrySpec{entry_attr_value, entry_op});
             if (entry_op == esp::kCollectionUpdateAdd) {
-              current_collection->entries.push_back(entry_text);
+              current_collection->entries.push_back(entry_attr_value);
             }
             in_entry = false;
-            entry_text.clear();
+            entry_has_value_attr = false;
+            entry_attr_value.clear();
+            entry_inner_text.clear();
           }
         } else if (name == "query") {
-          if (current_rule == nullptr) {
+          if (current_rule == nullptr || !stack.empty()) {
             outcome.error =
                 MakeError("<query> must appear inside <rule>", line);
             return outcome;
           }
           QueryRecipe recipe;
-          if (!ParseQueryAttributes(attributes, recipe, outcome.error, line)) {
+          if (!ParseQueryAttributes(attributes, recipe, outcome.error, line) ||
+              !attributes.VerifyAllKnown(name, outcome.error, line)) {
             return outcome;
           }
           current_rule->queries.push_back(std::move(recipe));
+          if (!is_empty_element) {
+            active_leaf_tag = name;
+          }
         } else if (name == "subrule") {
-          if (current_rule == nullptr) {
+          if (current_rule == nullptr || !stack.empty()) {
             outcome.error =
                 MakeError("<subrule> must appear inside <rule>", line);
             return outcome;
@@ -495,54 +607,76 @@ class DocumentParser {
             outcome.error = MakeError("<subrule> requires ref", line);
             return outcome;
           }
+          if (!attributes.VerifyAllKnown(name, outcome.error, line)) {
+            return outcome;
+          }
           current_rule->subruleRefs.push_back(ref);
+          if (!is_empty_element) {
+            active_leaf_tag = name;
+          }
         } else if (name == "modify") {
-          if (current_rule == nullptr) {
+          if (current_rule == nullptr || !stack.empty()) {
             outcome.error =
                 MakeError("<modify> must appear inside <rule>", line);
             return outcome;
           }
           EventModifySpec mod;
-          if (!ParseModifyAttributes(attributes, mod, outcome.error, line)) {
+          if (!ParseModifyAttributes(attributes, mod, outcome.error, line) ||
+              !attributes.VerifyAllKnown(name, outcome.error, line)) {
             return outcome;
           }
           current_rule->modifications.push_back(mod);
+          if (!is_empty_element) {
+            active_leaf_tag = name;
+          }
         } else if (name == "bind-property") {
-          if (current_rule == nullptr) {
+          if (current_rule == nullptr || !stack.empty()) {
             outcome.error =
                 MakeError("<bind-property> must appear inside <rule>", line);
             return outcome;
           }
           PropertyBindingSpec bind;
           if (!ParseBindPropertyAttributes(attributes, bind, outcome.error,
-                                           line)) {
+                                           line) ||
+              !attributes.VerifyAllKnown(name, outcome.error, line)) {
             return outcome;
           }
           current_rule->bindings.push_back(std::move(bind));
+          if (!is_empty_element) {
+            active_leaf_tag = name;
+          }
         } else if (name == "context-write") {
-          if (current_rule == nullptr) {
+          if (current_rule == nullptr || !stack.empty()) {
             outcome.error =
                 MakeError("<context-write> must appear inside <rule>", line);
             return outcome;
           }
           ContextWriteSpec cw;
           if (!ParseContextWriteAttributes(attributes, cw, outcome.error,
-                                           line)) {
+                                           line) ||
+              !attributes.VerifyAllKnown(name, outcome.error, line)) {
             return outcome;
           }
           current_rule->contextWrites.push_back(std::move(cw));
+          if (!is_empty_element) {
+            active_leaf_tag = name;
+          }
         } else if (name == "include-value") {
-          if (current_rule == nullptr) {
+          if (current_rule == nullptr || !stack.empty()) {
             outcome.error =
                 MakeError("<include-value> must appear inside <rule>", line);
             return outcome;
           }
           ValueIncludeSpec vi;
           if (!ParseValueIncludeAttributes(attributes, vi, outcome.error,
-                                           line)) {
+                                           line) ||
+              !attributes.VerifyAllKnown(name, outcome.error, line)) {
             return outcome;
           }
           current_rule->valueIncludes.push_back(std::move(vi));
+          if (!is_empty_element) {
+            active_leaf_tag = name;
+          }
         } else if (name == "filter") {
           if (current_rule == nullptr) {
             outcome.error =
@@ -551,10 +685,14 @@ class DocumentParser {
           }
           FilterNode leaf;
           leaf.kind = FilterKind::Leaf;
-          if (!ParseLeafAttributes(attributes, leaf, outcome.error, line)) {
+          if (!ParseLeafAttributes(attributes, leaf, outcome.error, line) ||
+              !attributes.VerifyAllKnown(name, outcome.error, line)) {
             return outcome;
           }
           Append(stack, roots, std::move(leaf));
+          if (!is_empty_element) {
+            active_leaf_tag = name;
+          }
         } else if (const std::optional<FilterKind> kind =
                        FilterKindFromTag(name)) {
           if (current_rule == nullptr) {
@@ -571,16 +709,22 @@ class DocumentParser {
           node.scope = attributes.Get("scope");
           node.field = attributes.Get("field");
           if (!ParseObjectAndParentFlagAttrs(attributes, node.objectFlags,
+                                             &node.processFlags,
                                              node.parentFlags, node.parentDepth,
-                                             outcome.error, line)) {
+                                             outcome.error, line) ||
+              !attributes.VerifyAllKnown(name, outcome.error, line)) {
             return outcome;
           }
           stack.push_back(std::move(node));
-          if (reader->IsEmptyElement()) {
+          if (is_empty_element) {
             FilterNode empty = std::move(stack.back());
             stack.pop_back();
             Append(stack, roots, std::move(empty));
           }
+        } else {
+          outcome.error =
+              MakeError(std::format("unknown XML element <{}>", name), line);
+          return outcome;
         }
       } else if (node_type == XmlNodeType_EndElement) {
         const std::optional<std::string> decoded =
@@ -589,6 +733,10 @@ class DocumentParser {
           continue;
         }
         const std::string& name = *decoded;
+        if (!active_leaf_tag.empty() && name == active_leaf_tag) {
+          active_leaf_tag.clear();
+          continue;
+        }
         if (FilterKindFromTag(name)) {
           if (stack.empty()) {
             std::uint32_t line = 0;
@@ -605,16 +753,34 @@ class DocumentParser {
             roots.clear();
             current_rule = nullptr;
           }
+        } else if (name == "rules") {
+          in_rules_wrapper = false;
+        } else if (name == "collections") {
+          in_collections_wrapper = false;
         } else if (name == "entry") {
           if (current_collection != nullptr && in_entry) {
+            if (entry_has_value_attr && !text::Trim(entry_inner_text).empty()) {
+              std::uint32_t line = 0;
+              reader->GetLineNumber(&line);
+              outcome.error = MakeError(
+                  "<entry> cannot specify both value attribute and element "
+                  "text",
+                  line);
+              return outcome;
+            }
+            std::string final_val = entry_has_value_attr
+                                        ? std::move(entry_attr_value)
+                                        : std::move(entry_inner_text);
             current_collection->entryUpdates.push_back(
-                CollectionEntrySpec{entry_text, entry_op});
+                CollectionEntrySpec{final_val, entry_op});
             if (entry_op == esp::kCollectionUpdateAdd) {
-              current_collection->entries.push_back(std::move(entry_text));
+              current_collection->entries.push_back(std::move(final_val));
             }
           }
           in_entry = false;
-          entry_text.clear();
+          entry_has_value_attr = false;
+          entry_attr_value.clear();
+          entry_inner_text.clear();
           entry_op = esp::kCollectionUpdateAdd;
         } else if (name == "collection") {
           current_collection = nullptr;
@@ -626,7 +792,7 @@ class DocumentParser {
         if (in_entry) {
           const wchar_t* value = nullptr;
           if (reader->GetValue(&value, nullptr) == S_OK && value != nullptr) {
-            entry_text.append(text::ToUtf8(value));
+            entry_inner_text.append(text::ToUtf8(value));
           }
         }
       }
@@ -637,7 +803,9 @@ class DocumentParser {
       return outcome;
     }
     if (read_result != S_FALSE) {
-      outcome.error = "the XML document is not well formed";
+      std::uint32_t err_line = 0;
+      reader->GetLineNumber(&err_line);
+      outcome.error = MakeError("the XML document is not well formed", err_line);
       return outcome;
     }
     if (!root_closed) {
@@ -929,6 +1097,7 @@ class DocumentParser {
   static bool ParseObjectAndParentFlagAttrs(
       const AttributeReader& attributes,
       std::optional<std::uint32_t>& object_flags,
+      std::optional<std::uint32_t>* process_flags,
       std::optional<std::uint32_t>& parent_flags,
       std::optional<std::uint32_t>& parent_depth, std::string& error,
       std::uint32_t line) {
@@ -936,6 +1105,12 @@ class DocumentParser {
       std::uint32_t flags = 0;
       if (!ParseFlagMaskText(*v, flags)) {
         error = MakeError("objectFlags is not a valid flag mask", line);
+        return false;
+      }
+      if (!esp::IsValidDomainObjectFlags(esp::kFilterCtorProcess, flags)) {
+        error = MakeError(
+            "objectFlags must be < 0x20 and cannot set both 0x08 and 0x10",
+            line);
         return false;
       }
       object_flags = flags;
@@ -946,7 +1121,25 @@ class DocumentParser {
         error = MakeError("processFlags is not a valid flag mask", line);
         return false;
       }
-      object_flags = object_flags.value_or(0u) | flags;
+      if (!esp::IsValidDomainObjectFlags(esp::kFilterCtorProcess, flags)) {
+        error = MakeError(
+            "processFlags must be < 0x20 and cannot set both 0x08 and 0x10",
+            line);
+        return false;
+      }
+      if (process_flags != nullptr) {
+        *process_flags = flags;
+      } else {
+        const std::uint32_t merged = object_flags.value_or(0u) | flags;
+        if (!esp::IsValidDomainObjectFlags(esp::kFilterCtorProcess, merged)) {
+          error = MakeError(
+              "processFlags combined with objectFlags cannot set both 0x08 "
+              "and 0x10",
+              line);
+          return false;
+        }
+        object_flags = merged;
+      }
     }
     if (const std::string* v = attributes.Find("skipifabsent"); v != nullptr) {
       bool b = false;
@@ -1065,71 +1258,7 @@ class DocumentParser {
 
   static bool ParseNumericalTransformOpOnly(std::string_view raw,
                                             std::uint32_t& out_op) noexcept {
-    const std::string_view tok = text::Trim(raw);
-    if (tok.empty()) {
-      return false;
-    }
-    std::uint32_t num = 0;
-    if (ParseUnsigned32(tok, num)) {
-      if (num >= esp::kEspTransformAdd && num <= esp::kEspTransformBitwiseNot) {
-        out_op = num;
-        return true;
-      }
-      return false;
-    }
-    if (text::EqualsIgnoreCase(tok, "add")) {
-      out_op = esp::kEspTransformAdd;
-      return true;
-    }
-    if (text::EqualsIgnoreCase(tok, "sub") ||
-        text::EqualsIgnoreCase(tok, "subtract")) {
-      out_op = esp::kEspTransformSubtract;
-      return true;
-    }
-    if (text::EqualsIgnoreCase(tok, "mul") ||
-        text::EqualsIgnoreCase(tok, "multiply")) {
-      out_op = esp::kEspTransformMultiply;
-      return true;
-    }
-    if (text::EqualsIgnoreCase(tok, "div") ||
-        text::EqualsIgnoreCase(tok, "divide")) {
-      out_op = esp::kEspTransformDivide;
-      return true;
-    }
-    if (text::EqualsIgnoreCase(tok, "mod") ||
-        text::EqualsIgnoreCase(tok, "modulo")) {
-      out_op = esp::kEspTransformModulo;
-      return true;
-    }
-    if (text::EqualsIgnoreCase(tok, "and") ||
-        text::EqualsIgnoreCase(tok, "bitand") ||
-        text::EqualsIgnoreCase(tok, "bitwise_and") ||
-        text::EqualsIgnoreCase(tok, "bitwise-and")) {
-      out_op = esp::kEspTransformBitwiseAnd;
-      return true;
-    }
-    if (text::EqualsIgnoreCase(tok, "or") ||
-        text::EqualsIgnoreCase(tok, "bitor") ||
-        text::EqualsIgnoreCase(tok, "bitwise_or") ||
-        text::EqualsIgnoreCase(tok, "bitwise-or")) {
-      out_op = esp::kEspTransformBitwiseOr;
-      return true;
-    }
-    if (text::EqualsIgnoreCase(tok, "xor") ||
-        text::EqualsIgnoreCase(tok, "bitxor") ||
-        text::EqualsIgnoreCase(tok, "bitwise_xor") ||
-        text::EqualsIgnoreCase(tok, "bitwise-xor")) {
-      out_op = esp::kEspTransformBitwiseXor;
-      return true;
-    }
-    if (text::EqualsIgnoreCase(tok, "not") ||
-        text::EqualsIgnoreCase(tok, "bitnot") ||
-        text::EqualsIgnoreCase(tok, "bitwise_not") ||
-        text::EqualsIgnoreCase(tok, "bitwise-not")) {
-      out_op = esp::kEspTransformBitwiseNot;
-      return true;
-    }
-    return false;
+    return esp::ParseNumericalTransformOpName(raw, out_op);
   }
 
   static bool ParseLeafAttributes(const AttributeReader& attributes,
@@ -1289,8 +1418,8 @@ class DocumentParser {
     }
 
     if (!ParseObjectAndParentFlagAttrs(attributes, leaf.objectFlags,
-                                       leaf.parentFlags, leaf.parentDepth,
-                                       error, line)) {
+                                       &leaf.processFlags, leaf.parentFlags,
+                                       leaf.parentDepth, error, line)) {
       return false;
     }
 
@@ -1508,6 +1637,25 @@ class DocumentParser {
       }
     }
 
+    if (!leaf.ecpGuid.empty() && leaf.ecpGuidOpts.collectionName.empty() &&
+        !leaf.ecpGuidOpts.hasBindingKey) {
+      std::uint32_t ecp_op = 1;
+      bool wrap = false;
+      const bool is_collection_op =
+          !leaf.ecpGuidOpts.opName.empty() &&
+          esp::ResolveComparandOperator(esp::EspComparisonType::Binary,
+                                        leaf.ecpGuidOpts.opName, ecp_op,
+                                        wrap) &&
+          ecp_op == 3u;
+      if (!is_collection_op) {
+        std::array<std::uint8_t, text::kGuidOctets> guid_bytes{};
+        if (!text::ParseGuid(leaf.ecpGuid, guid_bytes)) {
+          error = MakeError("filter ecpGuid is not a valid GUID", line);
+          return false;
+        }
+      }
+    }
+
     return true;
   }
 
@@ -1557,7 +1705,7 @@ class DocumentParser {
         return false;
       }
     }
-    if (!ParseObjectAndParentFlagAttrs(attributes, recipe.objectFlags,
+    if (!ParseObjectAndParentFlagAttrs(attributes, recipe.objectFlags, nullptr,
                                        recipe.parentFlags, recipe.parentDepth,
                                        error, line)) {
       return false;
@@ -1631,7 +1779,11 @@ class DocumentParser {
       error = MakeError("bind-property requires a numeric key", line);
       return false;
     }
-    if (!ParseObjectAndParentFlagAttrs(attributes, bind.objectFlags,
+    if (bind.lengthBindingKey != 0 && bind.field.empty()) {
+      error = MakeError("bind-property lengthKey requires field", line);
+      return false;
+    }
+    if (!ParseObjectAndParentFlagAttrs(attributes, bind.objectFlags, nullptr,
                                        bind.parentFlags, bind.parentDepth,
                                        error, line)) {
       return false;
@@ -1651,6 +1803,11 @@ class DocumentParser {
     }
     if (const std::string* prop = attributes.Find("property");
         prop != nullptr) {
+      if (!bind.field.empty()) {
+        error = MakeError(
+            "bind-property cannot specify both field and property", line);
+        return false;
+      }
       const std::int32_t ctor = CtorForQueryKind(bind.target);
       if (!ParsePropertyToken(ctor, *prop, bind.propertyId) ||
           bind.propertyId == 0) {
@@ -1678,18 +1835,17 @@ class DocumentParser {
       return false;
     }
     if (const std::string* lt = attributes.Find("lifetime"); lt != nullptr) {
-      if (*lt == "1" || text::EqualsIgnoreCase(*lt, "client-session") ||
-          text::EqualsIgnoreCase(*lt, "transient")) {
-        cw.lifetime = 1;
-      } else if (*lt == "2" || text::EqualsIgnoreCase(*lt, "boot-session")) {
-        cw.lifetime = 2;
-      } else {
+      RuleLifetime parsed_lt = RuleLifetime::ClientSession;
+      if (!ParseRuleLifetimeText(*lt, parsed_lt) ||
+          (parsed_lt != RuleLifetime::ClientSession &&
+           parsed_lt != RuleLifetime::BootSession)) {
         error = MakeError(
             "context-write lifetime must be client-session (1) or "
             "boot-session (2)",
             line);
         return false;
       }
+      cw.lifetime = static_cast<std::uint32_t>(parsed_lt);
     }
     if (const std::string* op = attributes.Find("op"); op != nullptr) {
       if (*op == "1" || text::EqualsIgnoreCase(*op, "create")) {
@@ -1733,7 +1889,7 @@ class DocumentParser {
       }
     }
     cw.value = attributes.Get("value");
-    if (!ParseObjectAndParentFlagAttrs(attributes, cw.objectFlags,
+    if (!ParseObjectAndParentFlagAttrs(attributes, cw.objectFlags, nullptr,
                                        cw.parentFlags, cw.parentDepth, error,
                                        line)) {
       return false;
@@ -1773,6 +1929,13 @@ class DocumentParser {
       return false;
     }
     vi.ecpGuid = attributes.Get("ecpguid", attributes.Get("ecp"));
+    if (!vi.ecpGuid.empty()) {
+      std::array<std::uint8_t, text::kGuidOctets> guid_bytes{};
+      if (!text::ParseGuid(vi.ecpGuid, guid_bytes)) {
+        error = MakeError("include-value ecpGuid is not a valid GUID", line);
+        return false;
+      }
+    }
     if (const std::string* ec = attributes.Find("includeecpcontext");
         ec != nullptr && !ParseBoolAttr(*ec, vi.includeEcpContext)) {
       error = MakeError("include-value includeEcpContext must be true or false",
@@ -1814,18 +1977,13 @@ class DocumentParser {
       return false;
     }
     if (const std::string* lt = attributes.Find("lifetime"); lt != nullptr) {
-      if (*lt == "1" || text::EqualsIgnoreCase(*lt, "client-session") ||
-          text::EqualsIgnoreCase(*lt, "transient")) {
-        spec.lifetime = 1;
-      } else if (*lt == "2" || text::EqualsIgnoreCase(*lt, "boot-session")) {
-        spec.lifetime = 2;
-      } else if (*lt == "3" || text::EqualsIgnoreCase(*lt, "persisted") ||
-                 text::EqualsIgnoreCase(*lt, "persistent")) {
-        spec.lifetime = 3;
-      } else {
+      RuleLifetime parsed_lt = RuleLifetime::ClientSession;
+      if (!ParseRuleLifetimeText(*lt, parsed_lt) ||
+          parsed_lt == RuleLifetime::PersistedEarlyBoot) {
         error = MakeError("collection lifetime must be 1..3", line);
         return false;
       }
+      spec.lifetime = static_cast<std::uint32_t>(parsed_lt);
     }
     if (const std::string* cs = attributes.Find("casesensitive");
         cs != nullptr) {
@@ -1877,8 +2035,13 @@ class DocumentParser {
         return false;
       }
     }
-    const std::string open = text::ToLowerAscii(attributes.Get("open"));
-    spec.open = open == "true" || open == "1";
+    if (const std::string* open_attr = attributes.Find("open");
+        open_attr != nullptr) {
+      if (!ParseBoolAttr(*open_attr, spec.open)) {
+        error = MakeError("collection open must be true or false", line);
+        return false;
+      }
+    }
     const std::string guid = attributes.Get("guid");
     if (!guid.empty()) {
       std::array<std::uint8_t, text::kGuidOctets> bytes{};

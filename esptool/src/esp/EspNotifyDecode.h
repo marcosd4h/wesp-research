@@ -228,17 +228,23 @@ inline void WalkKtmInfoPtr(std::vector<NotificationObjectSlot>& out,
 
 inline void WalkProcessInfo(std::vector<NotificationObjectSlot>& out,
                             const EspProcessInfoRaw& proc, std::string prefix,
-                            NotifyReadableFn readable) {
+                            NotifyReadableFn readable,
+                            const EspProcessInfoRaw* root_ptr = nullptr) {
   AppendObjectInfo(out, EspEventObjectType::Process, prefix, proc.object_info);
   WalkTokenInfoPtr(out, proc.token_info, prefix, readable);
   WalkFileStreamInfoPtr(out, proc.image_file_info, prefix, readable);
 
-  std::array<const EspProcessInfoRaw*, kMaxParentProcessChainDepth> visited{};
+  std::array<const EspProcessInfoRaw*, kMaxParentProcessChainDepth + 1>
+      visited{};
+  std::size_t visited_count = 0;
+  if (root_ptr != nullptr) {
+    visited[visited_count++] = root_ptr;
+  }
   std::size_t depth = 0;
   const EspProcessInfoRaw* cursor = proc.parent_process_info;
   while (cursor != nullptr && depth < kMaxParentProcessChainDepth) {
     bool cycle = false;
-    for (std::size_t i = 0; i < depth; ++i) {
+    for (std::size_t i = 0; i < visited_count; ++i) {
       if (visited[i] == cursor) {
         cycle = true;
         break;
@@ -252,7 +258,7 @@ inline void WalkProcessInfo(std::vector<NotificationObjectSlot>& out,
                  readable)) {
       break;
     }
-    visited[depth] = cursor;
+    visited[visited_count++] = cursor;
     ++depth;
     const std::string parent_role = std::format("{}.parent[{}]", prefix, depth);
     AppendObjectInfo(out, EspEventObjectType::Process, parent_role,
@@ -269,7 +275,7 @@ inline void WalkProcessInfoPtr(std::vector<NotificationObjectSlot>& out,
   EspProcessInfoRaw info{};
   if (ptr != nullptr &&
       ReadPod(reinterpret_cast<const std::byte*>(ptr), 0, &info, readable)) {
-    WalkProcessInfo(out, info, std::move(prefix), readable);
+    WalkProcessInfo(out, info, std::move(prefix), readable, ptr);
   }
 }
 
@@ -541,11 +547,13 @@ inline void AppendByteRangeParam(DecodedNotificationRaw& out, std::string name,
 inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
                                std::uint32_t target_type,
                                const EspObTargetObjectUnionRaw& target,
-                               NotifyReadableFn readable) {
+                               NotifyReadableFn readable,
+                               const std::byte* target_addr = nullptr) {
   if (target_type == 1) {
     WalkThreadInfo(out, target.thread, "target_thread", readable);
   } else if (target_type == 2) {
-    WalkProcessInfo(out, target.process, "target_process", readable);
+    WalkProcessInfo(out, target.process, "target_process", readable,
+                    reinterpret_cast<const EspProcessInfoRaw*>(target_addr));
   } else if (target_type == 10) {
     AppendObjectInfo(out, EspEventObjectType::Desktop, "target_desktop",
                      target.desktop.object_info);
@@ -589,8 +597,10 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
     case kEventProcessCreate: {
       EspProcessCreateParametersRaw p{};
       if (!ReadPod(params, 0, &p, readable)) return false;
-      detail::WalkProcessInfo(out.object_slots, p.process, "target_process",
-                              readable);
+      detail::WalkProcessInfo(
+          out.object_slots, p.process, "target_process", readable,
+          reinterpret_cast<const EspProcessInfoRaw*>(
+              params + offsetof(EspProcessCreateParametersRaw, process)));
       detail::WalkFileObjectInfo(out.object_slots, p.file_object,
                                  "image_file_object", readable);
       detail::AppendUnicodeParam(out, "OriginalCommandLine",
@@ -602,15 +612,19 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
     case kEventProcessTerminate: {
       EspProcessTerminateParametersRaw p{};
       if (!ReadPod(params, 0, &p, readable)) return false;
-      detail::WalkProcessInfo(out.object_slots, p.process, "target_process",
-                              readable);
+      detail::WalkProcessInfo(
+          out.object_slots, p.process, "target_process", readable,
+          reinterpret_cast<const EspProcessInfoRaw*>(
+              params + offsetof(EspProcessTerminateParametersRaw, process)));
       return true;
     }
     case kEventProcessLoadImage: {
       EspProcessLoadImageParametersRaw p{};
       if (!ReadPod(params, 0, &p, readable)) return false;
-      detail::WalkProcessInfo(out.object_slots, p.process, "target_process",
-                              readable);
+      detail::WalkProcessInfo(
+          out.object_slots, p.process, "target_process", readable,
+          reinterpret_cast<const EspProcessInfoRaw*>(
+              params + offsetof(EspProcessLoadImageParametersRaw, process)));
       detail::WalkFileObjectInfo(out.object_slots, p.image_file, "image_file",
                                  readable);
       detail::AppendPathParam(out, "ImageBaseMappedFilePath",
@@ -1126,8 +1140,9 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
     case kEventObCreateHandle: {
       EspObCreateHandleParametersRaw p{};
       if (!ReadPod(params, 0, &p, readable)) return false;
-      detail::WalkObTargetObject(out.object_slots, p.target_object_type,
-                                 p.target_object, readable);
+      detail::WalkObTargetObject(
+          out.object_slots, p.target_object_type, p.target_object, readable,
+          params + offsetof(EspObCreateHandleParametersRaw, target_object));
       out.param_fields.push_back(
           {"TargetObjectType", std::format("{}", p.target_object_type), false});
       out.param_fields.push_back(
@@ -1142,12 +1157,19 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
     case kEventObDuplicateHandle: {
       EspObDuplicateHandleParametersRaw p{};
       if (!ReadPod(params, 0, &p, readable)) return false;
-      detail::WalkObTargetObject(out.object_slots, p.target_object_type,
-                                 p.target_object, readable);
-      detail::WalkProcessInfo(out.object_slots, p.source_process,
-                              "source_process", readable);
-      detail::WalkProcessInfo(out.object_slots, p.target_process,
-                              "target_process_dest", readable);
+      detail::WalkObTargetObject(
+          out.object_slots, p.target_object_type, p.target_object, readable,
+          params + offsetof(EspObDuplicateHandleParametersRaw, target_object));
+      detail::WalkProcessInfo(
+          out.object_slots, p.source_process, "source_process", readable,
+          reinterpret_cast<const EspProcessInfoRaw*>(
+              params + offsetof(EspObDuplicateHandleParametersRaw,
+                                source_process)));
+      detail::WalkProcessInfo(
+          out.object_slots, p.target_process, "target_process_dest", readable,
+          reinterpret_cast<const EspProcessInfoRaw*>(
+              params + offsetof(EspObDuplicateHandleParametersRaw,
+                                target_process)));
       out.param_fields.push_back(
           {"TargetObjectType", std::format("{}", p.target_object_type), false});
       out.param_fields.push_back(
@@ -1243,8 +1265,10 @@ inline void WalkObTargetObject(std::vector<NotificationObjectSlot>& out,
 
   detail::WalkThreadInfo(out.object_slots, data.current_thread,
                          "current_thread", readable);
-  detail::WalkProcessInfo(out.object_slots, data.current_process,
-                          "current_process", readable);
+  detail::WalkProcessInfo(
+      out.object_slots, data.current_process, "current_process", readable,
+      reinterpret_cast<const EspProcessInfoRaw*>(
+          data_bytes + offsetof(EspNotificationDataV1Raw, current_process)));
 
   if (data.event_parameters != nullptr) {
     const auto* param_bytes =

@@ -29,7 +29,10 @@ namespace {
   }
   __try {
     const volatile char* p = static_cast<const volatile char*>(ptr);
-    volatile char dummy = p[0];
+    volatile char dummy = 0;
+    for (std::size_t offset = 0; offset < size; offset += 4096u) {
+      dummy = p[offset];
+    }
     dummy = p[size - 1];
     (void)dummy;
     return true;
@@ -38,8 +41,9 @@ namespace {
   }
 }
 
-[[nodiscard]] bool IsCommittedReadable(const std::byte* pointer,
-                                       std::size_t size) noexcept {
+}  // namespace
+
+bool IsCommittedReadable(const std::byte* pointer, std::size_t size) noexcept {
   if (pointer == nullptr || size == 0) {
     return false;
   }
@@ -79,6 +83,8 @@ namespace {
   }
   return SafeProbeRead(pointer, size);
 }
+
+namespace {
 
 [[nodiscard]] std::string CapitalizeCamelAlias(std::string_view alias) {
   if (alias.empty()) {
@@ -226,8 +232,7 @@ bool DecodeNotificationKeys(const std::byte* bytes, NotificationKeys& out) {
       static_cast<std::uint32_t>(EspVariantType::Uint32);
   for (const DecodedProperty& prop : out.properties) {
     if (prop.family == "Process" && prop.id == 6 &&
-        prop.type == kVariantUint32 &&
-        prop.role.starts_with("target_process")) {
+        prop.type == kVariantUint32 && prop.role == "target_process") {
       out.pid = static_cast<std::uint32_t>(prop.raw_value & 0xFFFFFFFFu);
       break;
     }
@@ -235,8 +240,7 @@ bool DecodeNotificationKeys(const std::byte* bytes, NotificationKeys& out) {
   if (out.pid == 0) {
     for (const DecodedProperty& prop : out.properties) {
       if (prop.family == "Process" && prop.id == 6 &&
-          prop.type == kVariantUint32 &&
-          prop.role.starts_with("requestor_process")) {
+          prop.type == kVariantUint32 && prop.role == "requestor_process") {
         out.pid = static_cast<std::uint32_t>(prop.raw_value & 0xFFFFFFFFu);
         break;
       }
@@ -254,8 +258,7 @@ bool DecodeNotificationKeys(const std::byte* bytes, NotificationKeys& out) {
 
   for (const DecodedProperty& prop : out.properties) {
     if (prop.family == "Thread" && prop.id == 1 &&
-        prop.type == kVariantUint32 &&
-        prop.role.starts_with("target_thread")) {
+        prop.type == kVariantUint32 && prop.role == "target_thread") {
       out.tid = static_cast<std::uint32_t>(prop.raw_value & 0xFFFFFFFFu);
       break;
     }
@@ -263,8 +266,7 @@ bool DecodeNotificationKeys(const std::byte* bytes, NotificationKeys& out) {
   if (out.tid == 0) {
     for (const DecodedProperty& prop : out.properties) {
       if (prop.family == "Thread" && prop.id == 1 &&
-          prop.type == kVariantUint32 &&
-          prop.role.starts_with("requestor_thread")) {
+          prop.type == kVariantUint32 && prop.role == "requestor_thread") {
         out.tid = static_cast<std::uint32_t>(prop.raw_value & 0xFFFFFFFFu);
         break;
       }
@@ -396,11 +398,7 @@ std::string FormatQueueNotificationJson(const std::byte* bytes,
                                         unsigned index) {
   NotificationKeys keys;
   if (!DecodeNotificationKeys(bytes, keys)) {
-    return std::format(
-        "{{\"index\":{},\"event_id\":0,\"version\":0,\"action\":0,\"flags\":0,"
-        "\"event_type\":0,\"event_name\":\"None\",\"pid\":0,\"tid\":0,"
-        "\"name\":\"\",\"params\":{{}},\"properties\":[]}}",
-        index);
+    return FormatNotificationKeysJson(NotificationKeys{}, index);
   }
   return FormatNotificationKeysJson(keys, index);
 }

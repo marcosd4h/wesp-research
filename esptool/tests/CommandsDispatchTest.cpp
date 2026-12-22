@@ -1893,3 +1893,443 @@ TEST_CASE("G-16/G-17/G-18/G-20: DispatchCommand wires custom context ops, collec
     CHECK(g_last_desk_ref == L"WinSta0\\Default");
   }
 }
+
+TEST_CASE("ET-03 & NEW-ET-07: service foreground forwards --duration and --state-callback enforces 1..99 with recovery < memory") {
+  CommandEnvironment env = MakeHostMockEnv();
+
+  // ET-03: `service foreground --duration 150` forwards duration_ms = 150,
+  // and omitted --duration forwards duration_ms = 0 (infinite).
+  {
+    DWORD seen_duration = 0xFFFFFFFFu;
+    std::wstring seen_pipe;
+    env.service_foreground_timed = [&](const std::wstring& pipe,
+                                       const std::wstring&, bool,
+                                       DWORD duration_ms) -> int {
+      seen_pipe = pipe;
+      seen_duration = duration_ms;
+      return 0;
+    };
+
+    Options fg_inf;
+    fg_inf.command = "service";
+    fg_inf.positional = {"foreground"};
+    fg_inf.pipe_name = "ut_fg_pipe";
+    CHECK(DispatchCommand(fg_inf, env) == 0);
+    CHECK(seen_pipe == L"ut_fg_pipe");
+    CHECK(seen_duration == 0u);
+
+    Options fg_timed = fg_inf;
+    fg_timed.duration_ms = 150u;
+    fg_timed.duration_set = true;
+    CHECK(DispatchCommand(fg_timed, env) == 0);
+    CHECK(seen_duration == 150u);
+  }
+
+  // NEW-ET-07: `--state-callback` enforces wesp.sys Opcode 6 bounds:
+  // both memory and recovery thresholds in 1..99 and recovery < memory.
+  {
+    const std::filesystem::path rule_path =
+        esptool::test::UniqueTempPath(L"esptool_sc_valid", L".xml");
+    esptool::test::ScopedTempFile rule_xml(
+        rule_path,
+        "<esptool><rule name=\"sc\" event=\"ProcessCreate\" action=\"notify\"/></esptool>");
+
+    for (const char* bad_spec :
+         {"0:0", "100:50", "50:0", "1", "50:50", "50:80", "abc"}) {
+      Options opt;
+      opt.command = "rules";
+      opt.rules_path = rule_xml.utf8();
+      opt.state_callback = bad_spec;
+      CHECK(DispatchCommand(opt, env) == 2);
+    }
+
+    for (const char* good_spec : {"80:40", "60", "2"}) {
+      Options opt;
+      opt.command = "rules";
+      opt.rules_path = rule_xml.utf8();
+      opt.state_callback = good_spec;
+      CHECK(DispatchCommand(opt, env) == 0);
+    }
+  }
+}
+
+TEST_CASE("CA-H19 / BUG-02..10 / CA-M01..M10 / CA-L14: CLI & IPC regression suite") {
+  using namespace esptool::esp;
+
+  // 1. CA-M01 / BUG-08 / BUG-CLI-05: --json on usage errors, unknown command,
+  //    inapplicable flags, bad --dll, and TCB denial emits valid JSON on stdout.
+  {
+    CommandEnvironment env = MakeHostMockEnv();
+
+    Options unk;
+    unk.command = "not-a-command";
+    unk.json = true;
+    const auto [unk_rc, unk_out] = CaptureDispatchStdout(unk, env);
+    CHECK(unk_rc == 2);
+    CHECK(unk_out.starts_with("{\"ok\":false,\"command\":\"not-a-command\""));
+
+    Options bad_ref;
+    bad_ref.command = "refs";
+    bad_ref.kind = "section";
+    bad_ref.json = true;
+    const auto [br_rc, br_out] = CaptureDispatchStdout(bad_ref, env);
+    CHECK(br_rc == 2);
+    CHECK(br_out.starts_with("{\"ok\":false,\"command\":\"refs\""));
+
+    Options bad_vol;
+    bad_vol.command = "refs";
+    bad_vol.kind = "volume";
+    bad_vol.path = "C:";
+    bad_vol.json = true;
+    CHECK(DispatchCommand(bad_vol, env) == 2);
+
+    Options bad_er;
+    bad_er.command = "enum-rules";
+    bad_er.descriptor = true;
+    bad_er.json = true;
+    CHECK(DispatchCommand(bad_er, env) == 2);
+
+    Options bad_ctx;
+    bad_ctx.command = "context";
+    bad_ctx.from_notify = true;
+    bad_ctx.json = true;
+    CHECK(DispatchCommand(bad_ctx, env) == 2);
+
+    Options bad_col;
+    bad_col.command = "collections";
+    bad_col.open_collection = true;
+    bad_col.collection_add = {"x"};
+    bad_col.json = true;
+    CHECK(DispatchCommand(bad_col, env) == 2);
+
+    // BUG-CLI-10: ipc call-one <nonexistent> exits 2 pre-pipe with JSON envelope.
+    Options bad_ipc_call;
+    bad_ipc_call.command = "ipc";
+    bad_ipc_call.positional = {"call-one", "EspDoesNotExist123"};
+    bad_ipc_call.json = true;
+    const auto [ic_rc, ic_out] = CaptureDispatchStdout(bad_ipc_call, env);
+    CHECK(ic_rc == 2);
+    CHECK(ic_out.starts_with("{\"ok\":false,\"command\":\"ipc\""));
+
+    // CA-L14: status --json includes "valid_dword" inside ifeo_wesp object.
+    Options st;
+    st.command = "status";
+    st.json = true;
+    const auto [st_rc, st_out] = CaptureDispatchStdout(st, env);
+    CHECK(st_rc == 0);
+    CHECK(st_out.find("\"valid_dword\"") != std::string::npos);
+  }
+
+  // 2. CA-M02: RunIpc --json wraps a non-JSON payload that happens to begin with '{'
+  //    and end with '}' (e.g. two GUIDs) into a valid JSON envelope.
+  {
+    const std::string pipe_short =
+        "esptool_cam02_ipc_" + std::to_string(GetCurrentProcessId());
+    const std::wstring pipe_wide(pipe_short.begin(), pipe_short.end());
+    esptool::ipc::PipeServer server;
+    server.SetTimeouts(5000, 5000);
+    std::string start_err;
+    REQUIRE(server.Start(pipe_wide, start_err));
+
+    std::thread srv_thread([&]() {
+      std::string serve_err;
+      (void)server.ServeOne(
+          [](const esptool::ipc::Request&, esptool::ipc::Response& resp) {
+            resp.status = static_cast<std::int32_t>(esptool::esp::kFail);
+            resp.payload = "{11111111-2222-3333-4444-555555555555} -> "
+                           "{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}";
+          },
+          serve_err);
+    });
+    struct Guard {
+      esptool::ipc::PipeServer& srv;
+      std::thread& th;
+      ~Guard() {
+        srv.Stop();
+        if (th.joinable()) {
+          th.join();
+        }
+      }
+    } guard{server, srv_thread};
+
+    CommandEnvironment env = MakeHostMockEnv();
+    Options ipc_opt;
+    ipc_opt.command = "ipc";
+    ipc_opt.pipe_name = pipe_short;
+    ipc_opt.positional = {"status"};
+    ipc_opt.json = true;
+    const auto [rc, out] = CaptureDispatchStdout(ipc_opt, env);
+    CHECK(rc == 1);
+    CHECK(out.starts_with(
+        "{\"ok\":false,\"command\":\"status\",\"hresult\":\"0x80004005\",\"data\":{\"error\":"));
+  }
+
+  // 3. BUG-02 / BUG-03 / BUG-04 / BUG-05 / BUG-07 / BUG-10 / CA-M07 / CA-M10:
+  {
+    static int g_reg_calls = 0;
+    static int g_conn_calls = 0;
+    static int g_open_q_calls = 0;
+    static int g_create_q_calls = 0;
+    static int g_clear_q_calls = 0;
+    static int g_file_ref_calls = 0;
+    static int g_obj_ctx_calls = 0;
+    static std::wstring g_last_reg_path;
+    static EspResult g_open_q_result = kOk;
+
+    g_reg_calls = 0;
+    g_conn_calls = 0;
+    g_open_q_calls = 0;
+    g_create_q_calls = 0;
+    g_clear_q_calls = 0;
+    g_file_ref_calls = 0;
+    g_obj_ctx_calls = 0;
+    g_last_reg_path.clear();
+    g_open_q_result = kOk;
+
+    CommandEnvironment env = MakeHostMockEnv();
+    env.esp_api_factory = [](const std::wstring& p) {
+      auto api = MakeBoundApi(p);
+      (void)api->BindExport(
+          "EspRegisterClient",
+          reinterpret_cast<FARPROC>(+[](ClientRegisterDescriptor*) -> EspResult {
+            ++g_reg_calls;
+            return kOk;
+          }));
+      (void)api->BindExport(
+          "EspConnectClient",
+          reinterpret_cast<FARPROC>(+[](Guid*, void** out) -> EspResult {
+            ++g_conn_calls;
+            *out = NextMockPtr();
+            return kOk;
+          }));
+      (void)api->BindExport(
+          "EspOpenEventQueue",
+          reinterpret_cast<FARPROC>(+[](void**, Guid*, void** out) -> EspResult {
+            ++g_open_q_calls;
+            if (g_open_q_result != kOk) {
+              return g_open_q_result;
+            }
+            *out = NextMockPtr();
+            return kOk;
+          }));
+      (void)api->BindExport(
+          "EspCreateEventQueue",
+          reinterpret_cast<FARPROC>(
+              +[](void**, void*, void** out) -> EspResult {
+                ++g_create_q_calls;
+                *out = NextMockPtr();
+                return kOk;
+              }));
+      (void)api->BindExport(
+          "EspClearEventQueue",
+          reinterpret_cast<FARPROC>(+[](void**) -> EspResult {
+            ++g_clear_q_calls;
+            return kOk;
+          }));
+      (void)api->BindExport(
+          "EspCreateFileReferenceByPath",
+          reinterpret_cast<FARPROC>(
+              +[](void**, const PathDescriptorRaw*, void** out) -> EspResult {
+                ++g_file_ref_calls;
+                *out = NextMockPtr();
+                return kOk;
+              }));
+      (void)api->BindExport(
+          "EspCreateRegistryKeyReference",
+          reinterpret_cast<FARPROC>(
+              +[](void**, const PathDescriptorRaw* desc,
+                  void** out) -> EspResult {
+                if (desc != nullptr && desc->buffer != nullptr) {
+                  g_last_reg_path.assign(
+                      desc->buffer,
+                      static_cast<std::size_t>(desc->byte_length /
+                                               sizeof(wchar_t)));
+                } else {
+                  g_last_reg_path.clear();
+                }
+                *out = NextMockPtr();
+                return kOk;
+              }));
+      (void)api->BindExport(
+          "EspSetEventObjectContextKey",
+          reinterpret_cast<FARPROC>(+[](const void*, const void*) -> EspResult {
+            ++g_obj_ctx_calls;
+            return kOk;
+          }));
+      (void)api->BindExport(
+          "EspIsFilePropertySupported",
+          reinterpret_cast<FARPROC>(
+              +[](void**, unsigned, std::uint32_t* out) -> EspResult {
+                *out = 1u;
+                return kOk;
+              }));
+      (void)api->BindExport(
+          "EspIsProcessPropertySupported",
+          reinterpret_cast<FARPROC>(
+              +[](void**, unsigned, std::uint32_t* out) -> EspResult {
+                *out = 1u;
+                return kOk;
+              }));
+      (void)api->BindExport(
+          "EspQueryClientProperties",
+          reinterpret_cast<FARPROC>(
+              +[](void**, int count, const unsigned* ids,
+                  void** out) -> EspResult {
+                auto* arr = static_cast<esptool::esp::EspPropertyRaw*>(
+                    std::calloc(static_cast<std::size_t>(count),
+                                sizeof(esptool::esp::EspPropertyRaw)));
+                for (int i = 0; i < count; ++i) {
+                  arr[i].property_id = ids[i];
+                  arr[i].type = 5;
+                  arr[i].raw_value = 7u;
+                }
+                *out = arr;
+                return kOk;
+              }));
+      (void)api->BindExport(
+          "EspEnumerateRegisteredClients",
+          reinterpret_cast<FARPROC>(+[](int* count, void** list) -> EspResult {
+            *count = 2;
+            auto* arr = static_cast<Guid*>(std::calloc(2, sizeof(Guid)));
+            arr[0].data1 = 0x11111111u;
+            arr[1].data1 = 0x22222222u;
+            *list = arr;
+            return kOk;
+          }));
+      (void)api->BindExport(
+          "EspQueryClientDescriptor",
+          reinterpret_cast<FARPROC>(+[](Guid* g, void** out) -> EspResult {
+            if (g == nullptr || g->data1 == 0x11111111u) {
+              return esptool::esp::kAccessDenied;
+            }
+            auto* raw = static_cast<std::byte*>(
+                std::calloc(1, sizeof(ClientRegisterDescriptor) + 64));
+            auto* desc = reinterpret_cast<ClientRegisterDescriptor*>(raw);
+            desc->id = *g;
+            auto* nbuf = reinterpret_cast<wchar_t*>(
+                raw + sizeof(ClientRegisterDescriptor));
+            std::memcpy(nbuf, L"aligned-second", 15 * sizeof(wchar_t));
+            desc->name = nbuf;
+            *out = raw;
+            return kOk;
+          }));
+      return api;
+    };
+
+    // BUG-02: monitor --guid <cid> --queue-guid <qid> tries OpenQueue first.
+    {
+      const std::filesystem::path rp =
+          esptool::test::UniqueTempPath(L"esptool_bug02", L".xml");
+      esptool::test::ScopedTempFile rf(
+          rp,
+          "<esptool><rule name=\"m\" event=\"ProcessCreate\" action=\"notify\"/></esptool>");
+      Options m;
+      m.command = "monitor";
+      m.rules_path = rf.utf8();
+      m.guid = "{11223344-5566-7788-99AA-BBCCDDEEFF00}";
+      m.queue_guid = "{AABBCCDD-0000-0000-0000-000000000001}";
+      m.duration_ms = 10;
+      m.duration_set = true;
+      m.allow_zero = true;
+      m.json = true;
+      CHECK(DispatchCommand(m, env) == 0);
+      CHECK(g_open_q_calls == 1);
+      CHECK(g_create_q_calls == 0);
+
+      // Fallback to CreateQueue when OpenQueue returns ERROR_NOT_FOUND (0x80070490).
+      g_open_q_calls = 0;
+      g_create_q_calls = 0;
+      g_open_q_result = kNotFound;
+      CHECK(DispatchCommand(m, env) == 0);
+      CHECK(g_open_q_calls == 1);
+      CHECK(g_create_q_calls == 1);
+      g_open_q_result = kOk;
+    }
+
+    // BUG-03: query --kind file --supported all succeeds without --path!
+    {
+      g_file_ref_calls = 0;
+      Options q;
+      q.command = "query";
+      q.kind = "file";
+      q.supported = "all";
+      q.json = true;
+      CHECK(DispatchCommand(q, env) == 0);
+      CHECK(g_file_ref_calls == 0);
+    }
+
+    // BUG-04: query --kind client --guid <cid> reattaches via ConnectClient (no RegisterClient).
+    {
+      g_reg_calls = 0;
+      g_conn_calls = 0;
+      Options q;
+      q.command = "query";
+      q.kind = "client";
+      q.guid = "{11223344-5566-7788-99AA-BBCCDDEEFF00}";
+      q.properties = "context:1";
+      q.json = true;
+      CHECK(DispatchCommand(q, env) == 0);
+      CHECK(g_reg_calls == 0);
+      CHECK(g_conn_calls == 1);
+    }
+
+    // BUG-05: refs registry-key --path "$reg:HKLM\\Software" expands $reg: prefix.
+    {
+      g_last_reg_path.clear();
+      Options r;
+      r.command = "refs";
+      r.kind = "registry-key";
+      r.path = "$reg:HKLM\\Software";
+      r.json = true;
+      CHECK(DispatchCommand(r, env) == 0);
+      CHECK(g_last_reg_path == L"\\Registry\\Machine\\Software");
+    }
+
+    // BUG-07 & CA-M10(b): refs --supported emits "supported":[...], and
+    // --context-key + --context-value without --context-set invokes EspSetEventObjectContextKey.
+    {
+      g_obj_ctx_calls = 0;
+      Options r;
+      r.command = "refs";
+      r.kind = "process";
+      r.pid = "self";
+      r.supported = "6";
+      r.context_key = "5";
+      r.context_value = "42";
+      r.json = true;
+      const auto [rc, out] = CaptureDispatchStdout(r, env);
+      CHECK(rc == 0);
+      CHECK(out.find("\"supported\":[") != std::string::npos);
+      CHECK(g_obj_ctx_calls == 1);
+    }
+
+    // BUG-10: remove-rules --clear-queue invokes EspClearEventQueue (lifetimes 1..3).
+    {
+      g_clear_q_calls = 0;
+      Options rr;
+      rr.command = "remove-rules";
+      rr.guid = "{11223344-5566-7788-99AA-BBCCDDEEFF00}";
+      rr.clear_queue = true;
+      rr.json = true;
+      CHECK(DispatchCommand(rr, env) == 0);
+      CHECK(g_clear_q_calls >= 1);
+    }
+
+    // CA-M07: clients --descriptor --json keeps 1:1 alignment when client[0] descriptor fails.
+    {
+      Options cl;
+      cl.command = "clients";
+      cl.descriptor = true;
+      cl.json = true;
+      const auto [rc, out] = CaptureDispatchStdout(cl, env);
+      CHECK(rc == 1);
+      const std::size_t pos1 = out.find("11111111");
+      const std::size_t pos2 = out.find("22222222");
+      const std::size_t pos_name = out.find("aligned-second");
+      REQUIRE(pos1 != std::string::npos);
+      REQUIRE(pos2 != std::string::npos);
+      REQUIRE(pos_name != std::string::npos);
+      CHECK(pos_name > pos2);
+    }
+  }
+}

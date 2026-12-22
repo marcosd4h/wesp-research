@@ -97,14 +97,17 @@ struct FilterNode {
   // the nested ESP_PROCESS_CONFIG.parent_process_config chain instead of the
   // process object's own Filter slot.
   // - objectFlags: Flags written at +0 of the target domain object config
-  //   (0x01 = SKIP_IF_OBJECT_ABSENT on the 7 supporting object configs;
-  //   0x01..0x1F on child ESP_PROCESS_CONFIG).
+  //   (0x00..0x01 on the 6 single-flag SKIP_IF_OBJECT_ABSENT configs: Thread,
+  //   Token, FileObject, FileStream, Disk, KtmTransaction; 0x00..0x1F with
+  //   0x08 and 0x10 mutually exclusive on ESP_PROCESS_CONFIG; 0 only on the
+  //   remaining 7 domain object configs).
   // - parentFlags: Flags written at +0 of the target nested parent
   //   ESP_PROCESS_CONFIG node (valid mask 0x1F; 0x08 and 0x10 mutually
   //   exclusive).
   // - parentDepth: 1-based depth (1..8) where the filter attaches along the
   //   parent_process_config chain.
   std::optional<std::uint32_t> objectFlags;
+  std::optional<std::uint32_t> processFlags;
   std::optional<std::uint32_t> parentFlags;
   std::optional<std::uint32_t> parentDepth;
 
@@ -171,6 +174,7 @@ struct QueryRecipe {
   bool context_set = false;
   bool context_enum = false;
   std::optional<std::uint32_t> objectFlags;
+  std::optional<std::uint32_t> processFlags;
   std::optional<std::uint32_t> parentFlags;
   std::optional<std::uint32_t> parentDepth;
 };
@@ -193,6 +197,7 @@ struct PropertyBindingSpec {
   std::uint64_t lengthBindingKey = 0;
   std::uint32_t dataType = 0;  // For ESP_REG_DATA_CONFIG: 1=integer, 2=string, 3=binary
   std::optional<std::uint32_t> objectFlags;
+  std::optional<std::uint32_t> processFlags;
   std::optional<std::uint32_t> parentFlags;
   std::optional<std::uint32_t> parentDepth;
 };
@@ -208,6 +213,7 @@ struct ContextWriteSpec {
   std::uint32_t valueType = 1;    // 1=integer, 2=string, 3=binary, 4=binding-key
   std::string value;
   std::optional<std::uint32_t> objectFlags;
+  std::optional<std::uint32_t> processFlags;
   std::optional<std::uint32_t> parentFlags;
   std::optional<std::uint32_t> parentDepth;
 };

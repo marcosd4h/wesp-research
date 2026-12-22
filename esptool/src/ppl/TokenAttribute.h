@@ -98,7 +98,8 @@ struct PrivilegeState {
 // the current primary token.
 [[nodiscard]] bool SetWespPermission(unsigned permission, std::string& error);
 
-// Removes the named WESP://Permission record when it is present.
+// Deletes the named WESP://Permission record from the current primary token.
+// Fails with NTSTATUS STATUS_NOT_FOUND (0xC0000225) when the claim is absent.
 [[nodiscard]] bool DeleteWespPermission(std::string& error);
 
 // Reads the current primary token and reports whether WESP://Permission exists.

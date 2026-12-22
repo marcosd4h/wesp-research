@@ -58,6 +58,11 @@ struct Scratch {
   EventQueueDescriptor queue_desc{};
   ClientRegisterDescriptor register_desc{};
   Guid guid{};
+  Guid unregister_probe_guid{0x11223344u,
+                             0x5566u,
+                             0x7788u,
+                             {0x99u, 0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0xFFu,
+                              0x01u}};
   std::uint64_t object_id = 0;
   void* handle = nullptr;
   void* handle2 = nullptr;
@@ -196,7 +201,7 @@ void EnsureQueuePreparedForCallOne(std::string_view name, EspSession& session) {
     return true;
   }
   if (name == "EspUnregisterClient") {
-    arguments = {Slot(&scratch.guid)};
+    arguments = {Slot(&scratch.unregister_probe_guid)};
     return true;
   }
   if (name == "EspRemoveAllRulesForClient") {
@@ -590,6 +595,14 @@ void CleanupProbeOutputs(const EspApi& api, EspSession& session,
       session.QueueHandle()) {
     (void)session.ConnectQueueToCallback(&NoopQueueNotification, nullptr);
   }
+  if ((name == "EspConnectEventQueueWithCallback" ||
+       name == "EspConnectEventQueueWithIocp") &&
+      Succeeded(result) && session.QueueHandle()) {
+    if (const auto disc_fn =
+            api.Typed<DisconnectEventQueueFn>("EspDisconnectEventQueue")) {
+      (void)disc_fn(AsSharedWrapper(session.QueueHandle()));
+    }
+  }
   if (Succeeded(result)) {
     if (IsHeapBufferOutput(name)) {
       if (const auto free_fn = api.Typed<FreeMemoryFn>("EspFreeMemory")) {
@@ -663,26 +676,45 @@ void BuildArguments(const EspApi& api, const ExportDescriptor& descriptor,
   }
 }
 
+[[nodiscard]] EspResult SafeZeroSlotAndFreeNotification(
+    void* notif_ptr, bool zero_slot, FreeNotificationFn free_fn) noexcept {
+  __try {
+    if (zero_slot) {
+      // Defensive nulling / EventQueue back-pointer guard:
+      // EspAllocateEventNotification in espclient.dll already zero-initializes
+      // the full 0x1010-byte allocation (via utl::make_unique<unsigned char[], 0>)
+      // before returning base + 24, so internal pointer slot +88 (Stage 2
+      // overflow / EventQueue pointer inspected by
+      // Esp::EventQueue::FreeEventNotification) is already NULL on freshly
+      // allocated unarmed notifications. Explicitly zero slot +88 as a
+      // defensive guard before freeing.
+      reinterpret_cast<void**>(notif_ptr)[11] = nullptr;
+    }
+    free_fn(notif_ptr);
+    return kOk;
+  } __except (EXCEPTION_EXECUTE_HANDLER) {
+    return static_cast<EspResult>(GetExceptionCode());
+  }
+}
+
 [[nodiscard]] EspResult InvokeAllocateAndFreeNotification(
     const EspApi& api, const ExportDescriptor& descriptor) {
+  const auto free_fn =
+      api.Typed<FreeNotificationFn>("EspFreeEventNotification");
+  if (free_fn == nullptr) {
+    return kModNotFound;
+  }
   const ArgVec empty{};
   const std::int64_t raw_ptr = api.Invoke(descriptor, empty);
   if (raw_ptr == 0) {
     return kOutOfMemory;
   }
+  if (raw_ptr < 0) {
+    return static_cast<EspResult>(raw_ptr);
+  }
   auto* notif_ptr =
       reinterpret_cast<void*>(static_cast<std::uintptr_t>(raw_ptr));
-  if (api.IsLoaded()) {
-    // espclient.dll id=1184 allocates 0x1010 uninitialized bytes (+24 returned)
-    // and id=1434 (FreeEventNotification) deletes *((void**)notif + 11) if
-    // non-zero on an unarmed notification. Zero slot +88 before freeing.
-    reinterpret_cast<void**>(notif_ptr)[11] = nullptr;
-  }
-  if (const auto free_fn =
-          api.Typed<FreeNotificationFn>("EspFreeEventNotification")) {
-    free_fn(notif_ptr);
-  }
-  return kOk;
+  return SafeZeroSlotAndFreeNotification(notif_ptr, api.IsLoaded(), free_fn);
 }
 
 [[nodiscard]] bool SeedOutcome(const ExportDescriptor& descriptor,

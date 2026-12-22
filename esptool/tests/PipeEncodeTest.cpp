@@ -391,3 +391,76 @@ TEST_CASE("PipeServer drains CancelIoEx + GetOverlappedResult on AcceptConnectio
   server.Stop();
   server_thread.join();
 }
+
+TEST_CASE("CA-M03 & CA-M04: Unread response never wedges PipeServer and >4 MiB frames fail before write") {
+  // CA-M04: PipeClient::Exchange rejects >4 MiB payload before writing.
+  {
+    const std::wstring pipe_name = UniquePipeName(L"oversize");
+    PipeServer server;
+    server.SetTimeouts(200, 200);
+    std::string err;
+    REQUIRE(server.Start(pipe_name, err));
+
+    PipeClient client;
+    REQUIRE(client.Connect(pipe_name, err));
+    Request huge;
+    huge.kind = RequestKind::Rules;
+    huge.payload.assign(esptool::ipc::kMaxFrameBytes + 16, 'x');
+    Response resp;
+    CHECK_FALSE(client.Exchange(huge, resp, err));
+    CHECK(Contains(err, "4 MiB"));
+    server.Stop();
+  }
+
+  // CA-M03: Client sends valid request and NEVER reads response -> PipeServer
+  // finishes ServeOne and stops promptly without hanging in FlushFileBuffers.
+  {
+    const std::wstring pipe_name = UniquePipeName(L"no-flush-hang");
+    PipeServer server;
+    server.SetTimeouts(100, 150);
+    std::string err;
+    REQUIRE(server.Start(pipe_name, err));
+
+    std::atomic<int> served{0};
+    std::thread server_thread([&] {
+      std::string serve_err;
+      while (server.ServeOne(
+          [&](const Request&, Response& r) {
+            ++served;
+            r.status = 0;
+            r.payload = "small-reply-client-never-reads";
+          },
+          serve_err)) {
+      }
+    });
+
+    const std::wstring full_pipe = L"\\\\.\\pipe\\" + pipe_name;
+    esptool::UniqueHandle silent_client(CreateFileW(
+        full_pipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+        OPEN_EXISTING, 0, nullptr));
+    REQUIRE(static_cast<bool>(silent_client));
+
+    Request req;
+    req.kind = RequestKind::Ping;
+    req.payload = "ping";
+    const std::vector<std::byte> frame = Encode(req);
+    DWORD written = 0;
+    REQUIRE(WriteFile(silent_client.get(), frame.data(),
+                      static_cast<DWORD>(frame.size()), &written,
+                      nullptr) != FALSE);
+
+    // Wait briefly for server to process and write the reply while client stays
+    // open and never reads it, then verify Stop() + join returns promptly.
+    const ULONGLONG t0 = GetTickCount64();
+    while (served.load() == 0 && (GetTickCount64() - t0) < 1000) {
+      Sleep(10);
+    }
+    CHECK(served.load() == 1);
+
+    const ULONGLONG stop_t0 = GetTickCount64();
+    server.Stop();
+    server_thread.join();
+    const ULONGLONG stop_elapsed = GetTickCount64() - stop_t0;
+    CHECK(stop_elapsed < 1500);
+  }
+}

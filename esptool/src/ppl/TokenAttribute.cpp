@@ -477,8 +477,8 @@ bool DecodeWespPermissionBlob(std::span<const std::byte> data,
 
     TOKEN_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE octet{};
     std::memcpy(&octet, attr.Values.OctetString, sizeof(octet));
-    if (octet.ValueLength != sizeof(WespClaimsV1) || octet.Value == nullptr ||
-        !range_within_blob(octet.Value, sizeof(WespClaimsV1))) {
+    if (octet.ValueLength < sizeof(WespClaimsV1) || octet.Value == nullptr ||
+        !range_within_blob(octet.Value, octet.ValueLength)) {
       return false;
     }
 

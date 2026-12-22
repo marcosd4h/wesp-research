@@ -75,8 +75,11 @@ EspResult __fastcall MockRCreateRule(RuleDescriptor* desc, void** out) {
   if (desc == nullptr || out == nullptr) {
     return kInvalidArg;
   }
-  // Emulate unpatched espclient.dll EventModify::from_ffi (FID 272):
-  // Action == 5 (BLOCK) REJECTS any non-zero EventModify.Type!
+  // Assert esptool's fail-closed guardrail: esptool must never submit a
+  // non-zero EventModify.Type on Action == 5 (BLOCK) (espclient.dll itself
+  // validates EventModify only against (EventType, EventModify.Type) and would
+  // accept BLOCK + EventModify.Type = 3 on FoCreate 2000, where wesp.sys
+  // FLT_PREOP_COMPLETE supersedes the DesiredAccess rewrite).
   if (desc->action_selector == kActionBlock && desc->event_modify_count != 0) {
     return kInvalidArg;
   }
@@ -130,6 +133,8 @@ void BindRuleAbiMock(EspApi& api) {
   (void)api.BindExport("EspCreateRule",
                        reinterpret_cast<FARPROC>(&MockRCreateRule));
   (void)api.BindExport("EspCloseRule", reinterpret_cast<FARPROC>(&MockRClose));
+  (void)api.BindExport("EspRemoveAllRulesForClient",
+                       reinterpret_cast<FARPROC>(&MockRClose));
   (void)api.BindExport("EspUpdateRules",
                        reinterpret_cast<FARPROC>(&MockRUpdateRules));
 }
@@ -304,7 +309,8 @@ TEST_CASE("Actions 1..9, RuleFlags 0x1|0x2, optional notify queues (+1120/+1112)
   CHECK(mock.captured_mod_first_items[0].access_to_set == 0x80u);
   CHECK(mock.captured_mod_first_items[0].access_to_clear == 0x2u);
 
-  // Combining Action = 5 (BLOCK) with <modify> is rejected fail-closed!
+  // esptool fail-closed guardrail: combining Action = 5 (BLOCK) with <modify>
+  // is rejected locally (FLT_PREOP_COMPLETE supersedes DesiredAccess rewrite on 2000).
   const auto blk_mod = ParseRuleText(
       R"(<esptool><rule name="bad-bm" event="FoCreate" action="block"><modify type="fo-create" accessToSet="0x80" accessToClear="0x2"/></rule></esptool>)");
   REQUIRE(blk_mod.ok);
@@ -424,5 +430,75 @@ TEST_CASE("Standalone Action=7 subrule queue requirements, empty client name gua
     ctx_sess.Disconnect();
   }
 
+  g_rmock = nullptr;
+}
+
+TEST_CASE("P5-WRE-05 & P5-RR-01: Action=4 (IGNORE) supports <modify> and notifyOnCompletion=true without a queue; Action=5 (BLOCK) rejects <modify> and accepts BootLoadDriver reason 5") {
+  RuleAbiMock mock;
+  g_rmock = &mock;
+  EspApi api;
+  BindRuleAbiMock(api);
+  EspSession session(api);
+  REQUIRE(session.Connect(esptool::model::ClientSpec{}));
+
+  // 1. Action=4 (IGNORE) + <modify> + notifyOnCompletion="true" (RuleFlags 0x2)
+  //    installs without an event queue, preserving EventModify and RuleFlags=0x2.
+  const auto ign_doc = ParseRuleText(
+      R"(<esptool>)"
+      R"(<rule name="ign-mod-noc" event="FoCreate" action="ignore" notifyOnCompletion="true">)"
+      R"(<modify type="fo-create" accessToSet="0x80" accessToClear="0x2"/>)"
+      R"(</rule>)"
+      R"(<rule name="ign-reg-noc" event="RegCreateKey" action="ignore" notifyOnCompletion="true">)"
+      R"(<query kind="registry" scope="result" properties="1"/>)"
+      R"(</rule>)"
+      R"(</esptool>)");
+  REQUIRE(ign_doc.ok);
+  CHECK_FALSE(DocumentNeedsQueue(ign_doc.document));
+  REQUIRE(session.InstallRules(ign_doc.document) == InstallStatus::Complete);
+  REQUIRE(mock.created_rules.size() == 2);
+
+  const RuleDescriptor& ign_fo = mock.created_rules[0];
+  CHECK(ign_fo.action_selector == kActionIgnore);
+  CHECK(ign_fo.flags == kRuleFlagNotifyOnCompletion);
+  CHECK(ign_fo.event_queue == nullptr);
+  CHECK(ign_fo.event_modify_count == kEventModifyTypeFoCreate);
+  CHECK(ign_fo.event_modify_size == sizeof(EspAccessMaskModificationListRaw));
+  REQUIRE(mock.captured_mod_first_items.size() == 1);
+  CHECK(mock.captured_mod_first_items[0].access_to_set == 0x80u);
+  CHECK(mock.captured_mod_first_items[0].access_to_clear == 0x2u);
+
+  const RuleDescriptor& ign_reg = mock.created_rules[1];
+  CHECK(ign_reg.action_selector == kActionIgnore);
+  CHECK(ign_reg.flags == kRuleFlagNotifyOnCompletion);
+  CHECK(ign_reg.event_queue == nullptr);
+
+  // 2. Action=5 (BLOCK) + <modify> fails closed in esptool before EspCreateRule
+  //    (esptool guardrail: FLT_PREOP_COMPLETE supersedes DesiredAccess rewrite
+  //    on 2000; espclient.dll itself only checks EventType compatibility).
+  const std::size_t created_before_bad_block = mock.created_rules.size();
+  const auto blk_mod = ParseRuleText(
+      R"(<esptool><rule name="blk-mod" event="FoCreate" action="block">)"
+      R"(<modify type="fo-create" accessToSet="0x80" accessToClear="0x2"/>)"
+      R"(</rule></esptool>)");
+  REQUIRE(blk_mod.ok);
+  CHECK(session.InstallRules(blk_mod.document) == InstallStatus::Failed);
+  CHECK(mock.created_rules.size() == created_before_bad_block);
+
+  // 3. P5-RR-01: ESP_BLOCK_REASON_BAD_IMAGE_BOOT_CRITICAL (5) accepted on 9000, rejected on 2000.
+  const auto boot_crit = ParseRuleText(
+      R"(<esptool><rule name="blk-9000-crit" event="BootLoadDriver" lifetime="persisted-early-boot" action="block" disposition="bad_image_boot_critical"/></esptool>)");
+  REQUIRE(boot_crit.ok);
+  REQUIRE(session.InstallRules(boot_crit.document) == InstallStatus::Complete);
+  REQUIRE(mock.created_rules.size() == created_before_bad_block + 1);
+  CHECK(mock.created_rules.back().event_type == kEventBootLoadDriver);
+  CHECK(U32At(&mock.created_rules.back(), kRuleBlockReasonOffset) ==
+        kBlockReasonBadImageBootCritical);
+
+  const auto bad_crit_runtime = ParseRuleText(
+      R"(<esptool><rule name="blk-2000-crit" event="FoCreate" action="block" disposition="bad_image_boot_critical"/></esptool>)");
+  REQUIRE(bad_crit_runtime.ok);
+  CHECK(session.InstallRules(bad_crit_runtime.document) == InstallStatus::Failed);
+
+  session.Disconnect();
   g_rmock = nullptr;
 }

@@ -52,7 +52,7 @@ namespace {
 
 [[nodiscard]] bool ParseInt64Flexible(std::string_view raw,
                                       std::uint64_t& out) noexcept {
-  const std::string_view trimmed = text::Trim(raw);
+  std::string_view trimmed = text::Trim(raw);
   if (trimmed.empty()) {
     return false;
   }
@@ -65,57 +65,15 @@ namespace {
     out = std::uint64_t{0} - mag;
     return true;
   }
+  if (trimmed.front() == '+') {
+    trimmed.remove_prefix(1);
+  }
   return text::ParseUnsigned(trimmed, out);
 }
 
 [[nodiscard]] bool ParseTransformName(std::string_view name,
                                       std::uint32_t& out_type) noexcept {
-  const std::string_view t = text::Trim(name);
-  std::uint64_t numeric = 0;
-  if (text::ParseUnsigned(t, numeric)) {
-    if (numeric >= kEspTransformAdd && numeric <= kEspTransformBitwiseNot) {
-      out_type = static_cast<std::uint32_t>(numeric);
-      return true;
-    }
-    return false;
-  }
-  if (EqI(t, "add") || t == "+") {
-    out_type = kEspTransformAdd;
-    return true;
-  }
-  if (EqI(t, "sub") || EqI(t, "subtract") || t == "-") {
-    out_type = kEspTransformSubtract;
-    return true;
-  }
-  if (EqI(t, "mul") || EqI(t, "multiply")) {
-    out_type = kEspTransformMultiply;
-    return true;
-  }
-  if (EqI(t, "div") || EqI(t, "divide") || t == "/") {
-    out_type = kEspTransformDivide;
-    return true;
-  }
-  if (EqI(t, "mod") || EqI(t, "modulo") || t == "%") {
-    out_type = kEspTransformModulo;
-    return true;
-  }
-  if (EqI(t, "bitand") || EqI(t, "bitwise_and") || EqI(t, "and")) {
-    out_type = kEspTransformBitwiseAnd;
-    return true;
-  }
-  if (EqI(t, "bitor") || EqI(t, "bitwise_or") || EqI(t, "or")) {
-    out_type = kEspTransformBitwiseOr;
-    return true;
-  }
-  if (EqI(t, "bitxor") || EqI(t, "bitwise_xor") || EqI(t, "xor")) {
-    out_type = kEspTransformBitwiseXor;
-    return true;
-  }
-  if (EqI(t, "bitnot") || EqI(t, "bitwise_not") || EqI(t, "not") || t == "~") {
-    out_type = kEspTransformBitwiseNot;
-    return true;
-  }
-  return false;
+  return ParseNumericalTransformOpName(name, out_type);
 }
 
 [[nodiscard]] bool BuildTransformList(
@@ -160,6 +118,14 @@ namespace {
   return -1;
 }
 
+[[nodiscard]] bool LooksLikeCanonicalGuid(std::string_view text) noexcept {
+  if (text.size() == 38 && text.front() == '{' && text.back() == '}') {
+    text = text.substr(1, 36);
+  }
+  return text.size() == 36 && text[8] == '-' && text[13] == '-' &&
+         text[18] == '-' && text[23] == '-';
+}
+
 [[nodiscard]] bool ParseBinaryText(std::string_view raw, bool allow_ascii_raw,
                                    std::vector<std::uint8_t>& out) {
   out.clear();
@@ -177,8 +143,11 @@ namespace {
                    ascii.size());
     return true;
   }
-  std::array<std::uint8_t, text::kGuidOctets> guid_bytes{};
-  if (text::ParseGuid(trimmed, guid_bytes)) {
+  if (trimmed.size() > 5 && EqI(trimmed.substr(0, 5), "guid:")) {
+    std::array<std::uint8_t, text::kGuidOctets> guid_bytes{};
+    if (!text::ParseGuid(trimmed.substr(5), guid_bytes)) {
+      return false;
+    }
     out.assign(guid_bytes.begin(), guid_bytes.end());
     return true;
   }
@@ -187,6 +156,12 @@ namespace {
       hex.size() >= 2 && hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X');
   if (explicit_hex) {
     hex.remove_prefix(2);
+  } else if (LooksLikeCanonicalGuid(trimmed)) {
+    std::array<std::uint8_t, text::kGuidOctets> guid_bytes{};
+    if (text::ParseGuid(trimmed, guid_bytes)) {
+      out.assign(guid_bytes.begin(), guid_bytes.end());
+      return true;
+    }
   }
   std::string compact;
   compact.reserve(hex.size());
@@ -405,6 +380,14 @@ namespace {
     out.u.value.source_type = kEspValueSourceBindingKey;
     out.u.value.raw_or_binding_key = node.bindingKey;
     return true;
+  }
+  // wesp.sys evaluate_numeric_op (fid=2705) evaluates all ordered comparisons
+  // (lt=3, le=4, gt=5, ge=6) as unsigned u64; reject negative literals on
+  // ordered ops so `-1` does not silently wrap to UINT64_MAX.
+  const std::string_view trimmed_val = text::Trim(node.value);
+  if (op >= 3u && op <= 6u && !trimmed_val.empty() &&
+      trimmed_val.front() == '-') {
+    return false;
   }
   std::uint64_t parsed = 0;
   if (!ParseInt64Flexible(node.value, parsed)) {
@@ -998,6 +981,60 @@ bool ResolveComparandOperator(EspComparisonType comparand_type,
   return false;
 }
 
+bool ParseNumericalTransformOpName(std::string_view name,
+                                   std::uint32_t& out_type) noexcept {
+  const std::string_view t = text::Trim(name);
+  std::uint64_t numeric = 0;
+  if (text::ParseUnsigned(t, numeric)) {
+    if (numeric >= kEspTransformAdd && numeric <= kEspTransformBitwiseNot) {
+      out_type = static_cast<std::uint32_t>(numeric);
+      return true;
+    }
+    return false;
+  }
+  if (EqI(t, "add") || t == "+") {
+    out_type = kEspTransformAdd;
+    return true;
+  }
+  if (EqI(t, "sub") || EqI(t, "subtract") || t == "-") {
+    out_type = kEspTransformSubtract;
+    return true;
+  }
+  if (EqI(t, "mul") || EqI(t, "multiply") || t == "*") {
+    out_type = kEspTransformMultiply;
+    return true;
+  }
+  if (EqI(t, "div") || EqI(t, "divide") || t == "/") {
+    out_type = kEspTransformDivide;
+    return true;
+  }
+  if (EqI(t, "mod") || EqI(t, "modulo") || t == "%") {
+    out_type = kEspTransformModulo;
+    return true;
+  }
+  if (EqI(t, "bitand") || EqI(t, "bitwise_and") || EqI(t, "bitwise-and") ||
+      EqI(t, "and") || t == "&") {
+    out_type = kEspTransformBitwiseAnd;
+    return true;
+  }
+  if (EqI(t, "bitor") || EqI(t, "bitwise_or") || EqI(t, "bitwise-or") ||
+      EqI(t, "or") || t == "|") {
+    out_type = kEspTransformBitwiseOr;
+    return true;
+  }
+  if (EqI(t, "bitxor") || EqI(t, "bitwise_xor") || EqI(t, "bitwise-xor") ||
+      EqI(t, "xor") || t == "^") {
+    out_type = kEspTransformBitwiseXor;
+    return true;
+  }
+  if (EqI(t, "bitnot") || EqI(t, "bitwise_not") || EqI(t, "bitwise-not") ||
+      EqI(t, "not") || t == "~") {
+    out_type = kEspTransformBitwiseNot;
+    return true;
+  }
+  return false;
+}
+
 bool ParseNumericalTransformSpecs(
     std::string_view spec_csv,
     std::vector<model::NumericTransformSpec>& out) noexcept {
@@ -1025,8 +1062,15 @@ bool ParseNumericalTransformSpecs(
       }
       spec.value = 0;
     } else {
-      if (colon == std::string_view::npos ||
-          !ParseInt64Flexible(item.substr(colon + 1), spec.value)) {
+      if (colon == std::string_view::npos) {
+        return false;
+      }
+      const std::string_view val_part = text::Trim(item.substr(colon + 1));
+      if ((spec.op == kEspTransformDivide || spec.op == kEspTransformModulo) &&
+          !val_part.empty() && val_part.front() == '-') {
+        return false;
+      }
+      if (!ParseInt64Flexible(val_part, spec.value)) {
         return false;
       }
       if ((spec.op == kEspTransformDivide || spec.op == kEspTransformModulo) &&
@@ -1211,7 +1255,8 @@ EspResult EncodeFilterComparand(
                                      list_candidate, wrap)) {
           outer_op = list_candidate;
           inner.opName.clear();
-          if (!inner.hasComparand) {
+          if (!inner.hasComparand && inner.collectionName.empty() &&
+              !inner.hasBindingKey) {
             inner.hasComparand = true;
             inner.comparand =
                 (inner.value.find('*') != std::string::npos ||

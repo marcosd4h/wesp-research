@@ -31,6 +31,73 @@ constexpr wchar_t kForceHopFlag[] = L"--force-hop";
 constexpr wchar_t kDoubleDash[] = L"--";
 constexpr DWORD kTerminateDrainMs = 5000;
 
+[[nodiscard]] bool FlagTakesSeparateValue(std::wstring_view tok) noexcept {
+  constexpr std::wstring_view kValueFlags[] = {
+      L"--dll",
+      L"--rules",
+      L"--log",
+      L"--pipe",
+      L"--service",
+      L"--level",
+      L"--permission",
+      L"--guid",
+      L"--collection-id",
+      L"--kind",
+      L"--pid",
+      L"--tid",
+      L"--path",
+      L"--file-id",
+      L"--volume",
+      L"--stream",
+      L"--name",
+      L"--event-id",
+      L"--properties",
+      L"--supported",
+      L"--client-name",
+      L"--altitude",
+      L"--ifeo-tag",
+      L"--state-callback",
+      L"--event",
+      L"--pattern",
+      L"--input",
+      L"--rule-id",
+      L"--remove-rule",
+      L"--enable-rule",
+      L"--disable-rule",
+      L"--context-key",
+      L"--context-value",
+      L"--context-value-type",
+      L"--context-op",
+      L"--context-transform",
+      L"--context-lifetime",
+      L"--queue-guid",
+      L"--collection-add",
+      L"--collection-remove",
+      L"--duration",
+      L"--max",
+      L"--type",
+      L"--lifetime",
+      L"--collection-lifetime",
+      L"--collection-string-flags",
+      L"--max-workers",
+      L"--queue-buffers",
+  };
+  for (const std::wstring_view f : kValueFlags) {
+    if (tok == f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+[[nodiscard]] bool LooksLikeGuidToken(std::wstring_view tok) {
+  if (tok.empty() || tok[0] == L'-') {
+    return false;
+  }
+  std::array<std::uint8_t, text::kGuidOctets> bytes{};
+  return text::ParseGuid(text::ToUtf8(tok), bytes);
+}
+
 [[nodiscard]] constexpr bool IsCmdSpace(wchar_t ch) noexcept {
   return ch == L' ' || ch == L'\t';
 }
@@ -254,6 +321,20 @@ std::wstring SpliceWorkerCommandLine(
       }
       continue;
     }
+    if (FlagTakesSeparateValue(tok.value)) {
+      pre_dash.push_back(tok.value);
+      if (i + 1 < parsed.size()) {
+        pre_dash.push_back(parsed[++i].value);
+      }
+      continue;
+    }
+    if (tok.value == L"--mvi-guid") {
+      pre_dash.push_back(tok.value);
+      if (i + 1 < parsed.size() && LooksLikeGuidToken(parsed[i + 1].value)) {
+        pre_dash.push_back(parsed[++i].value);
+      }
+      continue;
+    }
     pre_dash.push_back(tok.value);
   }
 
@@ -301,6 +382,21 @@ std::vector<std::wstring> BuildWorkerArguments(
     if (tok == kWorkerStageFlag) {
       if (i + 1 < options.tokens.size() && options.tokens[i + 1] != kDoubleDash) {
         ++i;
+      }
+      continue;
+    }
+    if (FlagTakesSeparateValue(tok)) {
+      pre_dash.push_back(tok);
+      if (i + 1 < options.tokens.size()) {
+        pre_dash.push_back(options.tokens[++i]);
+      }
+      continue;
+    }
+    if (tok == L"--mvi-guid") {
+      pre_dash.push_back(tok);
+      if (i + 1 < options.tokens.size() &&
+          LooksLikeGuidToken(options.tokens[i + 1])) {
+        pre_dash.push_back(options.tokens[++i]);
       }
       continue;
     }

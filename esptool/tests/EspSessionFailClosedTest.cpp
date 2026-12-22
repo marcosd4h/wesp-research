@@ -5,6 +5,7 @@
 #include "esp/EspRuleAbi.h"
 #include "esp/EspSession.h"
 #include "model/RuleDocument.h"
+#include "model/RuleParser.h"
 #include "util/UniqueHandle.h"
 
 #include <Windows.h>
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 using namespace esptool::esp;
@@ -55,6 +57,11 @@ struct MockRuntime {
   int current_collection_type = static_cast<int>(kCollectionTypeString);
   bool fail_update_collection = false;
   int close_collection_calls = 0;
+  EspSession::QueueStateChangeAbi state_change_cb = nullptr;
+  void* state_change_ctx = nullptr;
+  std::uint8_t last_mem_threshold = 0;
+  std::uint8_t last_rec_threshold = 0;
+  int remove_state_cb_calls = 0;
   std::vector<void*> completed_notifications;
   std::vector<void*> armed_notifications;
   std::vector<std::string> sequence;
@@ -382,6 +389,26 @@ EspResult __fastcall MockEnumEventQueueIds(void**, int lifetime, int* count,
   return kOk;
 }
 
+EspResult __fastcall MockSetStateChangeCallback(void**, void* cb, void* ctx,
+                                                std::uint8_t mem_pct,
+                                                std::uint8_t rec_pct) {
+  g_mock->state_change_cb =
+      reinterpret_cast<EspSession::QueueStateChangeAbi>(cb);
+  g_mock->state_change_ctx = ctx;
+  g_mock->last_mem_threshold = mem_pct;
+  g_mock->last_rec_threshold = rec_pct;
+  g_mock->sequence.emplace_back("EspSetEventQueueStateChangeCallback");
+  return kOk;
+}
+
+EspResult __fastcall MockRemoveStateChangeCallback(void**) {
+  ++g_mock->remove_state_cb_calls;
+  g_mock->state_change_cb = nullptr;
+  g_mock->state_change_ctx = nullptr;
+  g_mock->sequence.emplace_back("EspRemoveEventQueueStateChangeCallback");
+  return kOk;
+}
+
 void BindMockApi(EspApi& api) {
   (void)api.BindExport("EspFreeMemory",
                        reinterpret_cast<FARPROC>(&MockFreeMemory));
@@ -399,6 +426,10 @@ void BindMockApi(EspApi& api) {
                        reinterpret_cast<FARPROC>(&MockOpenQueue));
   (void)api.BindExport("EspCloseEventQueue",
                        reinterpret_cast<FARPROC>(&MockCloseQueue));
+  (void)api.BindExport("EspSetEventQueueStateChangeCallback",
+                       reinterpret_cast<FARPROC>(&MockSetStateChangeCallback));
+  (void)api.BindExport("EspRemoveEventQueueStateChangeCallback",
+                       reinterpret_cast<FARPROC>(&MockRemoveStateChangeCallback));
   (void)api.BindExport("EspConnectEventQueueWithIocp",
                        reinterpret_cast<FARPROC>(&MockConnectQueueIocp));
   (void)api.BindExport("EspAllocateEventNotification",
@@ -707,6 +738,17 @@ TEST_CASE("Mock EspSession guards FileIdDescriptorRaw kind != 2 and passes view.
   REQUIRE(session.CreateStreamByIdReference(vol, good_id, L":$DATA", out_ref));
   CHECK(mock.create_stream_id_calls == 1);
 
+  // ET-04: Reject null VolumeGuid and bad dw_size on CreateStreamByIdReference.
+  Guid null_vol{};
+  CHECK_FALSE(session.CreateStreamByIdReference(null_vol, good_id, L":$DATA",
+                                                out_ref));
+  CHECK(mock.create_stream_id_calls == 1);
+  FileIdDescriptorRaw bad_size_id{};
+  bad_size_id.dw_size = 16;
+  CHECK_FALSE(
+      session.CreateStreamByIdReference(vol, bad_size_id, L":$DATA", out_ref));
+  CHECK(mock.create_stream_id_calls == 1);
+
   // Verify view.get() (0xBEEF2000) vs ref wrapper (0xCAFE1000) on context keys.
   ObjectReference proc_ref;
   REQUIRE(session.CreatePidReference("EspCreateProcessReference", 123, proc_ref));
@@ -789,7 +831,7 @@ TEST_CASE("Mock EspSession closes pre-existing queue in OpenQueue, handles 3-arg
 
   // Non-queue PumpNotificationsIocp sleeps --duration.
   const auto t0 = std::chrono::steady_clock::now();
-  session.PumpNotificationsIocp(35, 10);
+  CHECK(session.PumpNotificationsIocp(35, 10) == kOk);
   const auto elapsed_ms =
       std::chrono::duration_cast<std::chrono::milliseconds>(
           std::chrono::steady_clock::now() - t0)
@@ -934,5 +976,222 @@ TEST_CASE("G-02 DISCONNECTED sentinel stops pump cleanly without Complete/Rearm 
 
   session.Disconnect();
   CHECK_FALSE(session.QueueDisconnected());
+  g_mock = nullptr;
+}
+
+TEST_CASE("EspSession state-change callback matches espclient.dll (UINT32 State, PVOID ReservedOrNull, PVOID Context) ABI") {
+  MockRuntime mock;
+  g_mock = &mock;
+  EspApi api;
+  BindMockApi(api);
+  EspSession session(api);
+  session.SetQuietOutput(true);
+  REQUIRE(session.Connect(ClientSpec{}));
+  REQUIRE(session.CreateQueue());
+
+  REQUIRE(session.SetQueueStateChangeCallback(80, 40));
+  REQUIRE(mock.state_change_cb != nullptr);
+  CHECK(mock.state_change_ctx == &session);
+  CHECK(mock.last_mem_threshold == 80u);
+  CHECK(mock.last_rec_threshold == 40u);
+  CHECK(session.StateChangesReceived() == 0u);
+
+  // Invoke with exact espclient.dll ABI: (State, NULL, Context).
+  mock.state_change_cb(1u, nullptr, mock.state_change_ctx);  // FULL
+  mock.state_change_cb(2u, nullptr, mock.state_change_ctx);  // MEMORY_THRESHOLD_EXCEEDED
+  mock.state_change_cb(3u, nullptr, mock.state_change_ctx);  // RECOVERED
+  // Null context must be safely ignored without incrementing.
+  mock.state_change_cb(1u, nullptr, nullptr);
+  CHECK(session.StateChangesReceived() == 3u);
+
+  REQUIRE(session.RemoveQueueStateChangeCallback());
+  CHECK(mock.remove_state_cb_calls == 1);
+  session.Disconnect();
+  g_mock = nullptr;
+}
+
+TEST_CASE("CA-H01/CA-H02/CA-H18/CA-M23/CA-L10: concurrent callback pump queue + stop_event + DisconnectQueue reuse, collection rollback, $reg:/$nt: refs, and handle cleanup") {
+  MockRuntime mock;
+  g_mock = &mock;
+  EspApi api;
+  BindMockApi(api);
+
+  // Override callback connect to capture callback + context and allow concurrent
+  // worker threads to push multiple notifications without drops.
+  static EspSession::QueueNotifyAbi g_cb = nullptr;
+  static void* g_cb_ctx = nullptr;
+  static int g_cb_disconnect_calls = 0;
+  g_cb = nullptr;
+  g_cb_ctx = nullptr;
+  g_cb_disconnect_calls = 0;
+
+  REQUIRE(api.BindExport(
+      "EspConnectEventQueueWithCallback",
+      reinterpret_cast<FARPROC>(
+          +[](void**, std::uint32_t, void* cb, void* ctx) -> EspResult {
+            g_cb = reinterpret_cast<EspSession::QueueNotifyAbi>(cb);
+            g_cb_ctx = ctx;
+            return kOk;
+          })));
+  REQUIRE(api.BindExport(
+      "EspDisconnectEventQueue",
+      reinterpret_cast<FARPROC>(+[](void**) -> EspResult {
+        ++g_cb_disconnect_calls;
+        return kOk;
+      })));
+
+  EspSession session(api);
+  session.SetQuietOutput(true);
+  REQUIRE(session.Connect(ClientSpec{}));
+  REQUIRE(session.CreateQueue());
+  session.SetQueueArmCount(4);
+
+  // CA-H02: Concurrent 4-thread callback delivery delivers ALL 8 notifications
+  // without single-slot overwrite, and DisconnectQueue runs before returning.
+  std::array<EspEventNotificationRaw, 8> notifs{};
+  std::array<EspNotificationDataV1Raw, 8> datas{};
+  for (std::size_t i = 0; i < 8; ++i) {
+    datas[i].event_id = 1000 + i;
+    datas[i].event_type = kEventProcessCreate;
+    notifs[i].version = kEventNotificationVersion1;
+    notifs[i].notification_data = &datas[i];
+  }
+
+  std::thread producer([&]() {
+    while (g_cb == nullptr) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    std::vector<std::thread> workers;
+    for (std::size_t t = 0; t < 4; ++t) {
+      workers.emplace_back([&, t]() {
+        g_cb(&notifs[t * 2], g_cb_ctx);
+        g_cb(&notifs[t * 2 + 1], g_cb_ctx);
+      });
+    }
+    for (auto& w : workers) {
+      w.join();
+    }
+  });
+
+  CHECK(session.PumpNotifications(2000, 8) == kOk);
+  producer.join();
+  CHECK(session.NotificationsReceived() == 8u);
+  CHECK(g_cb_disconnect_calls == 1);
+
+  // CA-H01: Second pump with stop_event wakes promptly and re-arms existing
+  // owned_notifications_ cleanly (0x8007139F avoided because DisconnectQueue ran).
+  UniqueHandle stop_evt(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  REQUIRE(stop_evt);
+  std::thread stopper([&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds{30});
+    SetEvent(stop_evt.get());
+  });
+  mock.armed_notifications.clear();
+  const auto t0 = std::chrono::steady_clock::now();
+  CHECK(session.PumpNotifications(5000, 10, stop_evt.get()) == kOk);
+  stopper.join();
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - t0)
+          .count();
+  CHECK(elapsed_ms < 1000);
+  CHECK(mock.armed_notifications.size() == 4u);
+  CHECK(g_cb_disconnect_calls == 2);
+
+  // CA-H01 IOCP stop_event + DisconnectQueue + re-arm when owned_notifications_ non-empty.
+  ResetEvent(stop_evt.get());
+  std::thread stopper2([&]() {
+    std::this_thread::sleep_for(std::chrono::milliseconds{30});
+    SetEvent(stop_evt.get());
+  });
+  mock.armed_notifications.clear();
+  const auto t1 = std::chrono::steady_clock::now();
+  CHECK(session.PumpNotificationsIocp(5000, 10, stop_evt.get()) == kOk);
+  stopper2.join();
+  const auto iocp_elapsed =
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - t1)
+          .count();
+  CHECK(iocp_elapsed < 1000);
+  CHECK(mock.armed_notifications.size() == 4u);
+  CHECK(g_cb_disconnect_calls == 3);
+
+  // CA-M23(a): InstallDocumentCollections must NOT invoke EspUpdateCollection
+  // (nor wipe via removeAllExisting) if any entry fails parsing.
+  {
+    const auto bad_col_doc = esptool::model::ParseRuleText(
+        R"(<esptool><collections>)"
+        R"(<collection name="bad_int" type="integer" removeAllExisting="true">)"
+        R"(<entry>10</entry><entry>not_a_number</entry>)"
+        R"(</collection>)"
+        R"(</collections></esptool>)");
+    REQUIRE(bad_col_doc.ok);
+    const std::size_t before_steps = session.Steps().size();
+    CHECK_FALSE(session.InstallDocumentCollections(bad_col_doc.document));
+    CHECK_FALSE(static_cast<bool>(session.FindNamedCollection("bad_int")));
+    bool called_update = false;
+    for (std::size_t i = before_steps; i < session.Steps().size(); ++i) {
+      if (session.Steps()[i].step == "EspUpdateCollection") {
+        called_update = true;
+      }
+    }
+    CHECK_FALSE(called_update);
+  }
+
+  // CA-M23(b): Binary collection supports 0x hex, ':', ascii:, and canonical GUID.
+  {
+    const auto bin_col_doc = esptool::model::ParseRuleText(
+        R"(<esptool><collections>)"
+        R"(<collection name="good_bin" type="binary">)"
+        R"(<entry>0xdeadbeef</entry>)"
+        R"(<entry>aa:bb:cc</entry>)"
+        R"(<entry>ascii:wesp</entry>)"
+        R"(<entry>{11223344-5566-7788-99aa-bbccddeeff00}</entry>)"
+        R"(</collection>)"
+        R"(</collections></esptool>)");
+    REQUIRE(bin_col_doc.ok);
+    CHECK(session.InstallDocumentCollections(bin_col_doc.document));
+    CHECK(static_cast<bool>(session.FindNamedCollection("good_bin")));
+  }
+
+  // CA-M23(c) / BUG-05: CreatePathReference expands $reg: and $nt: prefixes.
+  {
+    static std::wstring last_reg_path;
+    last_reg_path.clear();
+    REQUIRE(api.BindExport(
+        "EspCreateRegistryKeyReference",
+        reinterpret_cast<FARPROC>(
+            +[](void**, const PathDescriptorRaw* pd, void** out) -> EspResult {
+              if (pd != nullptr && pd->buffer != nullptr) {
+                last_reg_path.assign(pd->buffer,
+                                     pd->byte_length / sizeof(wchar_t));
+              }
+              *out = reinterpret_cast<void*>(
+                  static_cast<std::uintptr_t>(0xAB000001u));
+              return kOk;
+            })));
+    ObjectReference rref;
+    REQUIRE(session.CreatePathReference("EspCreateRegistryKeyReference",
+                                        L"$reg:HKLM\\SOFTWARE\\Test", rref));
+    CHECK(last_reg_path == L"\\Registry\\Machine\\SOFTWARE\\Test");
+    session.CloseReference(rref);
+  }
+
+  // CA-H18: ExerciseCollections does not leak pre-existing collections_ handles.
+  {
+    mock.close_collection_calls = 0;
+    Collection pre;
+    REQUIRE(session.CreateCollectionRaw(
+        EspCollectionDescriptorRaw{Guid{}, kCollectionTypeString,
+                                   kCollectionLifetimeClientSession, 0},
+        pre));
+    REQUIRE(session.ExerciseCollections());
+    // ExerciseCollections closed its own collection (1), while `pre` remains
+    // tracked and gets closed on Disconnect().
+    CHECK(mock.close_collection_calls == 1);
+  }
+
+  session.Disconnect();
+  CHECK(mock.close_collection_calls >= 2);
   g_mock = nullptr;
 }

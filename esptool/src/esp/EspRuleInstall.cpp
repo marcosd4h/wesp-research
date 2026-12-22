@@ -713,9 +713,13 @@ EspResult EspSession::AttachParentChainProcessFilter(
   }
 
   std::optional<std::uint32_t> obj_flags;
+  std::optional<std::uint32_t> proc_flags;
   std::optional<std::uint32_t> parent_flags;
   std::optional<std::uint32_t> parent_depth;
-  CollectTreeConfigAttrs(leaf, obj_flags, parent_flags, parent_depth);
+  if (!CollectTreeConfigAttrs(leaf, obj_flags, parent_flags, parent_depth,
+                              &proc_flags)) {
+    return kInvalidArg;
+  }
 
   const bool ancestors = slot.parent_chain_ancestors ||
                          EqualsIdentifierNormalized(leaf.scope, "ancestors");
@@ -737,9 +741,10 @@ EspResult EspSession::AttachParentChainProcessFilter(
     return kInvalidArg;
   }
 
-  // Validate union-tag compatibility and child-level flags BEFORE mutating
-  // either child_base or parent_process_configs_ so conflicting union variants
-  // (e.g. ObCreateHandle Thread=1 vs Process=2) fail closed atomically.
+  // Validate union-tag compatibility, sub-object flags, and optional child
+  // processFlags BEFORE mutating either child_base or parent_process_configs_
+  // so conflicting union variants (e.g. ObCreateHandle Thread=1 vs Process=2)
+  // fail closed atomically.
   void* child_base = nullptr;
   if (slot.target == SlotTarget::EventBlob) {
     if (blob == nullptr) {
@@ -756,12 +761,16 @@ EspResult EspSession::AttachParentChainProcessFilter(
   } else {
     child_base = &descriptor;
   }
-  if (obj_flags.has_value()) {
+  if (obj_flags.has_value() &&
+      !IsValidDomainObjectFlags(slot.ctor, *obj_flags)) {
+    return kInvalidArg;
+  }
+  if (proc_flags.has_value()) {
     const std::uint32_t existing_child_flags =
         ReadU32At(child_base, slot.process_config_base);
-    if (!IsValidDomainObjectFlags(kFilterCtorProcess, *obj_flags) ||
+    if (!IsValidDomainObjectFlags(kFilterCtorProcess, *proc_flags) ||
         !IsValidDomainObjectFlags(kFilterCtorProcess,
-                                  existing_child_flags | *obj_flags)) {
+                                  existing_child_flags | *proc_flags)) {
       return kInvalidArg;
     }
   }
@@ -780,15 +789,22 @@ EspResult EspSession::AttachParentChainProcessFilter(
     return kInvalidArg;
   }
 
-  // Validate & merge chain_flags on the target parent node before writing
-  // child_base flags or the filter pointer.
+  // Validate & merge chain_flags on the target parent node, unified objectFlags
+  // on sub_bytes inside target_node (matching <query>/<bind-property>/
+  // <context-write>), and optional child processFlags on child_base before
+  // writing the filter pointer.
   if (!ApplyDomainObjectFlags(target_node, kObjCfgModeFlagsRelOffset,
                               kFilterCtorProcess, chain_flags)) {
     return kInvalidArg;
   }
   if (obj_flags.has_value() &&
+      !ApplyDomainObjectFlags(sub_bytes, kObjCfgModeFlagsRelOffset, slot.ctor,
+                              *obj_flags)) {
+    return kInvalidArg;
+  }
+  if (proc_flags.has_value() &&
       !ApplyDomainObjectFlags(child_base, slot.process_config_base,
-                              kFilterCtorProcess, *obj_flags)) {
+                              kFilterCtorProcess, *proc_flags)) {
     return kInvalidArg;
   }
   WritePtrAt(sub_bytes, kObjCfgFilterRelOffset, filter);
@@ -842,27 +858,40 @@ std::uint32_t DocumentRequiredQueueLifetime(
       continue;
     }
     if (ResolveSpecSelector(spec) == kActionMatchSubrules) {
-      bool has_queued_child = false;
-      if (!spec.subruleRefs.empty()) {
-        for (const std::string& ref : spec.subruleRefs) {
-          if (const auto cidx = find_idx(ref);
-              cidx.has_value() &&
-              ResolvedActionNeedsQueue(
-                  document.rules[*cidx].action, document.rules[*cidx].actionName,
-                  document.rules[*cidx].selector_override,
-                  document.rules[*cidx].notify)) {
-            has_queued_child = true;
+      bool has_queued_descendant = false;
+      std::vector<bool> visited(n, false);
+      std::vector<std::size_t> work;
+      visited[i] = true;
+      auto push_children = [&](std::size_t parent_idx) {
+        const model::RuleSpec& parent = document.rules[parent_idx];
+        if (!parent.subruleRefs.empty()) {
+          for (const std::string& ref : parent.subruleRefs) {
+            if (const auto cidx = find_idx(ref);
+                cidx.has_value() && !visited[*cidx]) {
+              visited[*cidx] = true;
+              work.push_back(*cidx);
+            }
           }
+        } else if (parent_idx > 0 && !visited[parent_idx - 1]) {
+          visited[parent_idx - 1] = true;
+          work.push_back(parent_idx - 1);
         }
-      } else if (i > 0 &&
-                 ResolvedActionNeedsQueue(
-                     document.rules[i - 1].action,
-                     document.rules[i - 1].actionName,
-                     document.rules[i - 1].selector_override,
-                     document.rules[i - 1].notify)) {
-        has_queued_child = true;
+      };
+      push_children(i);
+      while (!work.empty() && !has_queued_descendant) {
+        const std::size_t cur = work.back();
+        work.pop_back();
+        const model::RuleSpec& child = document.rules[cur];
+        if (ResolvedActionNeedsQueue(child.action, child.actionName,
+                                     child.selector_override, child.notify)) {
+          has_queued_descendant = true;
+          break;
+        }
+        if (ResolveSpecSelector(child) == kActionMatchSubrules) {
+          push_children(cur);
+        }
       }
-      if (has_queued_child) {
+      if (has_queued_descendant) {
         escalate(spec);
       }
     }
@@ -1309,9 +1338,16 @@ EspResult EspSession::AttachFilterToDescriptor(RuleDescriptor& descriptor,
       }
     } else {
       std::optional<std::uint32_t> obj_flags;
+      std::optional<std::uint32_t> proc_flags;
       std::optional<std::uint32_t> unused_pf;
       std::optional<std::uint32_t> unused_pd;
-      CollectTreeConfigAttrs(single_node, obj_flags, unused_pf, unused_pd);
+      if (!CollectTreeConfigAttrs(single_node, obj_flags, unused_pf, unused_pd,
+                                  &proc_flags)) {
+        return kInvalidArg;
+      }
+      if (proc_flags.has_value()) {
+        obj_flags = obj_flags.value_or(0u) | *proc_flags;
+      }
       if (!WriteResolvedFilterPtr(descriptor, blob, *resolved, filter,
                                   obj_flags)) {
         return kInvalidArg;
@@ -1389,8 +1425,13 @@ EspResult EspSession::BuildAndAttachRuleConfig(RuleDescriptor& descriptor,
     ResolvedFilterSlot slot{};
     std::vector<const model::FilterNode*> nodes;
   };
+  struct ParentChainBucket {
+    ResolvedFilterSlot slot{};
+    std::uint32_t depth = 1;
+    std::vector<const model::FilterNode*> nodes;
+  };
   std::vector<SlotBucket> buckets;
-  std::vector<const model::FilterNode*> parent_chain_roots;
+  std::vector<ParentChainBucket> parent_chain_buckets;
   for (const model::FilterNode* root : active_roots) {
     const auto target = ValidateHomogeneousFilterCtor(*root);
     if (!target.has_value()) {
@@ -1405,7 +1446,43 @@ EspResult EspSession::BuildAndAttachRuleConfig(RuleDescriptor& descriptor,
       return kInvalidArg;
     }
     if (resolved->parent_chain_scope) {
-      parent_chain_roots.push_back(root);
+      std::optional<std::uint32_t> obj_flags;
+      std::optional<std::uint32_t> proc_flags;
+      std::optional<std::uint32_t> parent_flags;
+      std::optional<std::uint32_t> parent_depth;
+      if (!CollectTreeConfigAttrs(*root, obj_flags, parent_flags, parent_depth,
+                                  &proc_flags)) {
+        Record(std::format("filter:{}", label), kInvalidArg);
+        return kInvalidArg;
+      }
+      const std::uint32_t depth = parent_depth.value_or(1u);
+      if (depth < 1u || depth > 8u) {
+        Record(std::format("filter:{}", label), kInvalidArg);
+        return kInvalidArg;
+      }
+      auto pit = std::ranges::find_if(
+          parent_chain_buckets, [&](const ParentChainBucket& b) {
+            return b.slot.target == resolved->target &&
+                   b.slot.process_config_base ==
+                       resolved->process_config_base &&
+                   b.slot.parent_subobject_rel_offset ==
+                       resolved->parent_subobject_rel_offset &&
+                   b.slot.ctor == resolved->ctor && b.depth == depth;
+          });
+      if (pit == parent_chain_buckets.end()) {
+        parent_chain_buckets.push_back(ParentChainBucket{*resolved, depth, {root}});
+      } else {
+        if (pit->slot.union_tag_offset != kNoSlotOffset &&
+            resolved->union_tag_offset != kNoSlotOffset &&
+            pit->slot.union_tag_value != resolved->union_tag_value) {
+          Record(std::format("filter:{}", label), kInvalidArg);
+          return kInvalidArg;
+        }
+        pit->slot.parent_chain_ancestors =
+            pit->slot.parent_chain_ancestors ||
+            resolved->parent_chain_ancestors;
+        pit->nodes.push_back(root);
+      }
       continue;
     }
     auto it = std::ranges::find_if(buckets, [&](const SlotBucket& b) {
@@ -1429,33 +1506,67 @@ EspResult EspSession::BuildAndAttachRuleConfig(RuleDescriptor& descriptor,
   auto* blob = static_cast<FoIoConfigBlob*>(
       ReadPtrAt(&descriptor, kRuleEventConfigPtrOffset));
   std::vector<ScopedFilterGuard> built_slot_guards;
-  built_slot_guards.reserve(buckets.size());
+  built_slot_guards.reserve(buckets.size() + parent_chain_buckets.size());
 
-  // VG-19 parent-chain roots attach to the nested parent config chain
-  // before the slot buckets (each carries its own resolved slot).
-  for (const model::FilterNode* root : parent_chain_roots) {
-    const auto target = ValidateHomogeneousFilterCtor(*root);
-    const auto resolved = ResolveEventFilterSlot(
-        spec.eventType, target->ctor, target->scope, target->field,
-        target->untyped_cmp, allow_completion);
-    if (!resolved.has_value() || !resolved->parent_chain_scope) {
-      Record(std::format("filter:{}", label), kInvalidArg);
-      return kInvalidArg;
-    }
-    Filter chain_raw;
-    EspResult res = CreateFilterTree(*root, chain_raw);
+  // VG-19 parent-chain buckets: left-fold siblings targeting the same
+  // (process_config_base, sub-object, depth) via EspCreateAndFilter before
+  // attaching to the nested parent config chain.
+  for (const ParentChainBucket& bucket : parent_chain_buckets) {
+    Filter first_raw;
+    EspResult res = CreateFilterTree(*bucket.nodes[0], first_raw);
     Record(std::format("filter:{}", label), res);
-    if (Failed(res) || !chain_raw) {
+    if (Failed(res) || !first_raw) {
       return Failed(res) ? res : kInvalidArg;
     }
-    ScopedFilterGuard chain_guard(chain_raw, close_fn);
+    ScopedFilterGuard acc(first_raw, close_fn);
+
+    for (std::size_t i = 1; i < bucket.nodes.size(); ++i) {
+      Filter next_raw;
+      res = CreateFilterTree(*bucket.nodes[i], next_raw);
+      Record(std::format("filter:{}", label), res);
+      if (Failed(res) || !next_raw) {
+        return Failed(res) ? res : kInvalidArg;
+      }
+      ScopedFilterGuard rhs(next_raw, close_fn);
+
+      Filter combined_raw;
+      res = CreateBinaryFilter(model::FilterKind::And, acc.Get(), rhs.Get(),
+                               combined_raw);
+      if (Failed(res) || !combined_raw) {
+        return Failed(res) ? res : kInvalidArg;
+      }
+      acc.Reset(combined_raw);
+    }
+
+    model::FilterNode merged_meta{};
+    merged_meta.scope = bucket.slot.parent_chain_ancestors ? "ancestors" : "parent";
+    merged_meta.parentDepth = bucket.depth;
+    for (const model::FilterNode* node_ptr : bucket.nodes) {
+      std::optional<std::uint32_t> nf;
+      std::optional<std::uint32_t> npf;
+      std::optional<std::uint32_t> np;
+      std::optional<std::uint32_t> nd;
+      if (!CollectTreeConfigAttrs(*node_ptr, nf, np, nd, &npf)) {
+        Record(std::format("filter:{}", label), kInvalidArg);
+        return kInvalidArg;
+      }
+      if (nf.has_value()) {
+        merged_meta.objectFlags = merged_meta.objectFlags.value_or(0u) | *nf;
+      }
+      if (npf.has_value()) {
+        merged_meta.processFlags = merged_meta.processFlags.value_or(0u) | *npf;
+      }
+      if (np.has_value()) {
+        merged_meta.parentFlags = merged_meta.parentFlags.value_or(0u) | *np;
+      }
+    }
     const EspResult attach_res = AttachParentChainProcessFilter(
-        descriptor, blob, *resolved, chain_guard.Get(), *root);
+        descriptor, blob, bucket.slot, acc.Get(), merged_meta);
     if (Failed(attach_res)) {
       Record(std::format("filter:{}", label), attach_res);
       return attach_res;
     }
-    built_slot_guards.push_back(std::move(chain_guard));
+    built_slot_guards.push_back(std::move(acc));
   }
 
   for (const SlotBucket& bucket : buckets) {
@@ -1488,11 +1599,18 @@ EspResult EspSession::BuildAndAttachRuleConfig(RuleDescriptor& descriptor,
     std::optional<std::uint32_t> merged_obj_flags;
     for (const model::FilterNode* node_ptr : bucket.nodes) {
       std::optional<std::uint32_t> nf;
+      std::optional<std::uint32_t> npf;
       std::optional<std::uint32_t> unused_pf;
       std::optional<std::uint32_t> unused_pd;
-      CollectTreeConfigAttrs(*node_ptr, nf, unused_pf, unused_pd);
+      if (!CollectTreeConfigAttrs(*node_ptr, nf, unused_pf, unused_pd, &npf)) {
+        Record(std::format("filter:{}", label), kInvalidArg);
+        return kInvalidArg;
+      }
       if (nf.has_value()) {
         merged_obj_flags = merged_obj_flags.value_or(0u) | *nf;
+      }
+      if (npf.has_value()) {
+        merged_obj_flags = merged_obj_flags.value_or(0u) | *npf;
       }
     }
     if (!WriteResolvedFilterPtr(descriptor, blob, bucket.slot, acc.Get(),
@@ -1514,16 +1632,30 @@ EspResult EspSession::EncodeRuleEventModify(RuleDescriptor& descriptor,
   descriptor.event_modify_count = kEventModifyTypeNone;
   descriptor.event_modify_size = 0;
   descriptor.event_modify_ptr = nullptr;
+  const std::uint32_t expected_type = EventModifyKindForEvent(spec.eventType);
   if (spec.modifications.empty()) {
+    if (spec.modify_kind_override.has_value() &&
+        *spec.modify_kind_override != kEventModifyTypeNone) {
+      // Cannot request a non-zero modifyKind without a <modify> payload.
+      return kInvalidArg;
+    }
     return kOk;
   }
 
   const std::uint32_t selector = ResolveSpecSelector(spec);
   if (selector == kActionBlock) {
+    // esptool fail-closed guardrail: espclient.dll validates EventModify only
+    // against (EventType, EventModify.Type) and accepts Action = 5 (BLOCK) +
+    // EventModify.Type = 3 on FoCreate (2000), whereas wesp.sys aborts the
+    // pre-op with FLT_PREOP_COMPLETE, superseding the DesiredAccess rewrite.
+    // Reject BLOCK + <modify> locally so callers cannot install a no-op modify.
     return kInvalidArg;
   }
-  const std::uint32_t expected_type = EventModifyKindForEvent(spec.eventType);
   if (expected_type == kEventModifyTypeNone) {
+    return kInvalidArg;
+  }
+  if (spec.modify_kind_override.has_value() &&
+      *spec.modify_kind_override != expected_type) {
     return kInvalidArg;
   }
   for (const model::EventModifySpec& mod : spec.modifications) {
@@ -1897,16 +2029,27 @@ InstallStatus EspSession::InstallRules(const model::RuleDocument& document,
     if (const ExportDescriptor* id_desc = api_.Find("EspGetRuleId");
         id_desc != nullptr && id_desc->address != nullptr) {
       Guid assigned_id{};
+      bool id_valid = true;
       if (!GetRuleId(built[idx].handle, assigned_id) || IsNull(assigned_id)) {
         Warn(std::format("EspGetRuleId returned null/failed for rule '{}'",
                          label));
-        all_ok = false;
+        id_valid = false;
       } else {
         built[idx].assigned_id = assigned_id;
         if (spec.hasId && !IsNull(spec.id) && assigned_id != spec.id) {
           Warn(std::format("EspGetRuleId mismatch for rule '{}'", label));
-          all_ok = false;
+          id_valid = false;
         }
+      }
+      if (!id_valid) {
+        all_ok = false;
+        if (close_rule_fn != nullptr) {
+          close_rule_fn(AsSharedWrapper(built[idx].handle));
+        }
+        if (!rules_.empty() && rules_.back().get() == built[idx].handle.get()) {
+          rules_.pop_back();
+        }
+        built[idx].handle.reset();
       }
     }
   }
@@ -1973,8 +2116,21 @@ InstallStatus EspSession::InstallRules(const model::RuleDocument& document,
       installed_rule_summaries_.push_back(InstalledRuleSummary{
           built[cand.doc_idx].assigned_id, built[cand.doc_idx].label,
           built[cand.doc_idx].event_type, 0u});
-      for (const std::size_t child_idx : built[cand.doc_idx].child_doc_indices) {
+      std::vector<std::size_t> sub_work(
+          built[cand.doc_idx].child_doc_indices.begin(),
+          built[cand.doc_idx].child_doc_indices.end());
+      while (!sub_work.empty()) {
+        const std::size_t child_idx = sub_work.back();
+        sub_work.pop_back();
+        if (child_idx >= n_rules || subrule_used_by_committed[child_idx]) {
+          continue;
+        }
         subrule_used_by_committed[child_idx] = true;
+        for (const std::size_t grand_idx : built[child_idx].child_doc_indices) {
+          if (grand_idx < n_rules && !subrule_used_by_committed[grand_idx]) {
+            sub_work.push_back(grand_idx);
+          }
+        }
       }
       continue;
     }

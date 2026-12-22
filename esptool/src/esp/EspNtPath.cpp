@@ -17,11 +17,26 @@ namespace esptool::esp {
 namespace {
 
 constexpr ULONG kFileNameInformationClass = 9;
+constexpr NTSTATUS kStatusBufferOverflow = static_cast<NTSTATUS>(0x80000005L);
+constexpr std::size_t kMaxDynamicPathChars = 32768;
 
-struct FileNameInformationBuf {
-  ULONG file_name_length = 0;
-  wchar_t file_name[512] = {};
-};
+[[nodiscard]] bool StartsWithWideCi(std::wstring_view text,
+                                    std::wstring_view prefix) noexcept {
+  return text.size() >= prefix.size() &&
+         _wcsnicmp(text.data(), prefix.data(), prefix.size()) == 0;
+}
+
+[[nodiscard]] bool ContainsWespWildcard(std::wstring_view segment) noexcept {
+  return segment.find_first_of(L"*?|") != std::wstring_view::npos;
+}
+
+[[nodiscard]] std::wstring ToWin32LongPath(const std::wstring& path) {
+  if (path.size() >= MAX_PATH && !path.starts_with(L"\\\\?\\") &&
+      !path.starts_with(L"\\\\.\\")) {
+    return L"\\\\?\\" + path;
+  }
+  return path;
+}
 
 [[nodiscard]] std::wstring QueryOnDiskFileName(HANDLE file) {
   using NtQueryInformationFileFn =
@@ -35,30 +50,76 @@ struct FileNameInformationBuf {
   if (query == nullptr) {
     return {};
   }
-  FileNameInformationBuf info{};
-  IO_STATUS_BLOCK iosb{};
-  const NTSTATUS status =
-      query(file, &iosb, &info, sizeof(info), kFileNameInformationClass);
-  if (status < 0 || info.file_name_length == 0 ||
-      (info.file_name_length & 1u) != 0) {
+  std::size_t buf_bytes = 2048;
+  while (buf_bytes <= (sizeof(ULONG) + kMaxDynamicPathChars * sizeof(wchar_t))) {
+    std::vector<std::uint8_t> buffer(buf_bytes, 0);
+    IO_STATUS_BLOCK iosb{};
+    const NTSTATUS status = query(file, &iosb, buffer.data(),
+                                  static_cast<ULONG>(buffer.size()),
+                                  kFileNameInformationClass);
+    if (status == kStatusBufferOverflow) {
+      buf_bytes *= 2;
+      continue;
+    }
+    if (status < 0) {
+      return {};
+    }
+    ULONG file_name_length = 0;
+    std::memcpy(&file_name_length, buffer.data(), sizeof(file_name_length));
+    if (file_name_length == 0 || (file_name_length & 1u) != 0 ||
+        sizeof(ULONG) + file_name_length > buffer.size()) {
+      return {};
+    }
+    const std::size_t chars = file_name_length / sizeof(wchar_t);
+    std::wstring result(chars, L'\0');
+    std::memcpy(result.data(), buffer.data() + sizeof(ULONG), file_name_length);
+    return result;
+  }
+  return {};
+}
+
+[[nodiscard]] std::wstring QueryFinalNtPath(HANDLE file) {
+  if (file == INVALID_HANDLE_VALUE) {
     return {};
   }
-  const std::size_t chars = info.file_name_length / sizeof(wchar_t);
-  if (chars == 0 || chars >= std::size(info.file_name)) {
-    return {};
+  std::vector<wchar_t> buf(512, L'\0');
+  for (;;) {
+    const DWORD written = GetFinalPathNameByHandleW(
+        file, buf.data(), static_cast<DWORD>(buf.size()), VOLUME_NAME_NT);
+    if (written == 0) {
+      return {};
+    }
+    if (written < buf.size()) {
+      if (buf[0] != L'\\') {
+        return {};
+      }
+      return std::wstring(buf.data(), written);
+    }
+    if (written >= kMaxDynamicPathChars) {
+      return {};
+    }
+    buf.assign(static_cast<std::size_t>(written) + 1, L'\0');
   }
-  return std::wstring(info.file_name, chars);
 }
 
 [[nodiscard]] std::wstring DevicePrefixForDrive(wchar_t drive) {
   const wchar_t letter[] = {drive, L':', L'\0'};
-  wchar_t device[MAX_PATH] = {};
-  const DWORD written =
-      QueryDosDeviceW(letter, device, static_cast<DWORD>(std::size(device)));
-  if (written == 0 || device[0] == L'\0') {
-    return {};
+  std::vector<wchar_t> device(512, L'\0');
+  for (;;) {
+    const DWORD written = QueryDosDeviceW(
+        letter, device.data(), static_cast<DWORD>(device.size()));
+    if (written != 0) {
+      if (device[0] == L'\0') {
+        return {};
+      }
+      return std::wstring(device.data());
+    }
+    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER ||
+        device.size() >= kMaxDynamicPathChars) {
+      return {};
+    }
+    device.assign(device.size() * 2, L'\0');
   }
-  return device;
 }
 
 [[nodiscard]] std::wstring DevicePrefixFromFinalPath(std::wstring_view nt) {
@@ -89,6 +150,7 @@ struct FileNameInformationBuf {
   while (pos < win32.size() && win32[pos] == L'\\') {
     ++pos;
   }
+  bool saw_wildcard = false;
   while (pos < win32.size()) {
     const std::size_t next = win32.find(L'\\', pos);
     const std::wstring component(win32.substr(
@@ -97,16 +159,24 @@ struct FileNameInformationBuf {
     if (component.empty()) {
       break;
     }
-    const std::wstring query = current + component;
-    WIN32_FIND_DATAW found{};
-    UniqueFind search(FindFirstFileW(query.c_str(), &found));
+    if (!saw_wildcard && ContainsWespWildcard(component)) {
+      saw_wildcard = true;
+    }
     result.push_back(L'\\');
-    if (search) {
-      result.append(found.cFileName);
-      current.append(found.cFileName);
-    } else {
+    if (saw_wildcard) {
       result.append(component);
       current.append(component);
+    } else {
+      const std::wstring query = ToWin32LongPath(current + component);
+      WIN32_FIND_DATAW found{};
+      UniqueFind search(FindFirstFileW(query.c_str(), &found));
+      if (search) {
+        result.append(found.cFileName);
+        current.append(found.cFileName);
+      } else {
+        result.append(component);
+        current.append(component);
+      }
     }
     current.push_back(L'\\');
     if (next == std::wstring_view::npos) {
@@ -183,12 +253,14 @@ struct FileNameInformationBuf {
 
 bool LooksLikeNtPathPrefix(std::string_view value) noexcept {
   return value.size() > kNtPathPrefix.size() &&
-         value.substr(0, kNtPathPrefix.size()) == kNtPathPrefix;
+         _strnicmp(value.data(), kNtPathPrefix.data(), kNtPathPrefix.size()) ==
+             0;
 }
 
 bool LooksLikeRegPathPrefix(std::string_view value) noexcept {
   return value.size() > kRegPathPrefix.size() &&
-         value.substr(0, kRegPathPrefix.size()) == kRegPathPrefix;
+         _strnicmp(value.data(), kRegPathPrefix.data(),
+                   kRegPathPrefix.size()) == 0;
 }
 
 bool LooksLikeRegistryHivePrefix(std::string_view value) noexcept {
@@ -207,22 +279,85 @@ bool LooksLikeRegistryHivePrefix(std::string_view value) noexcept {
 }
 
 std::wstring ExpandWin32ToNtDevice(std::string_view win32) {
-  const std::wstring wide = text::ToUtf16(win32);
+  std::wstring wide = text::ToUtf16(win32);
+  if (wide.empty()) {
+    return wide;
+  }
+
+  // Handle extended-length Win32 prefixes: \\?\UNC\..., \\?\pipe\...,
+  // \\?\mailslot\..., \\?\X:\...
+  if (wide.starts_with(L"\\\\?\\")) {
+    const std::wstring_view rest(wide.data() + 4, wide.size() - 4);
+    if (StartsWithWideCi(rest, L"UNC\\")) {
+      return std::wstring(L"\\Device\\Mup\\").append(rest.substr(4));
+    }
+    if (StartsWithWideCi(rest, L"pipe\\") ||
+        (rest.size() == 4 && _wcsnicmp(rest.data(), L"pipe", 4) == 0)) {
+      std::wstring out = L"\\Device\\NamedPipe";
+      if (rest.size() > 4) {
+        out.append(rest.substr(4));
+      }
+      return out;
+    }
+    if (StartsWithWideCi(rest, L"mailslot\\") ||
+        (rest.size() == 8 && _wcsnicmp(rest.data(), L"mailslot", 8) == 0)) {
+      std::wstring out = L"\\Device\\Mailslot";
+      if (rest.size() > 8) {
+        out.append(rest.substr(8));
+      }
+      return out;
+    }
+    if (rest.size() >= 2 && rest[1] == L':') {
+      wide.assign(rest);
+    } else {
+      return wide;
+    }
+  }
+
+  // Handle \\.\pipe\... and \\.\mailslot\...
+  if (wide.starts_with(L"\\\\.\\")) {
+    const std::wstring_view rest(wide.data() + 4, wide.size() - 4);
+    if (StartsWithWideCi(rest, L"pipe\\") ||
+        (rest.size() == 4 && _wcsnicmp(rest.data(), L"pipe", 4) == 0)) {
+      std::wstring out = L"\\Device\\NamedPipe";
+      if (rest.size() > 4) {
+        out.append(rest.substr(4));
+      }
+      return out;
+    }
+    if (StartsWithWideCi(rest, L"mailslot\\") ||
+        (rest.size() == 8 && _wcsnicmp(rest.data(), L"mailslot", 8) == 0)) {
+      std::wstring out = L"\\Device\\Mailslot";
+      if (rest.size() > 8) {
+        out.append(rest.substr(8));
+      }
+      return out;
+    }
+    return wide;
+  }
+
+  // Handle standard UNC paths: \\server\share... -> \Device\Mup\server\share...
+  if (wide.size() >= 3 && wide[0] == L'\\' && wide[1] == L'\\' &&
+      wide[2] != L'.' && wide[2] != L'?' && wide[2] != L'\\') {
+    return std::wstring(L"\\Device\\Mup\\").append(wide.substr(2));
+  }
+
   if (wide.size() < 2 || wide[1] != L':') {
     return wide;
   }
-  UniqueHandle file(CreateFileW(
-      wide.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-      nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+
+  const bool has_wildcard = ContainsWespWildcard(wide);
   std::wstring on_disk;
   std::wstring final_nt;
-  if (file) {
-    on_disk = QueryOnDiskFileName(file.get());
-    wchar_t nt[MAX_PATH] = {};
-    const DWORD written = GetFinalPathNameByHandleW(
-        file.get(), nt, static_cast<DWORD>(std::size(nt)), VOLUME_NAME_NT);
-    if (written > 0 && written < std::size(nt) && nt[0] == L'\\') {
-      final_nt.assign(nt, written);
+  if (!has_wildcard) {
+    const std::wstring open_path = ToWin32LongPath(wide);
+    UniqueHandle file(CreateFileW(
+        open_path.c_str(), 0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr));
+    if (file) {
+      on_disk = QueryOnDiskFileName(file.get());
+      final_nt = QueryFinalNtPath(file.get());
     }
   }
   std::wstring device = DevicePrefixForDrive(wide[0]);
@@ -245,8 +380,10 @@ std::wstring ExpandWin32ToNtDevice(std::string_view win32) {
   if (!final_nt.empty()) {
     return final_nt;
   }
-  if (!device.empty() && wide.size() > 2) {
-    device.append(wide.substr(2));
+  if (!device.empty()) {
+    if (wide.size() > 2) {
+      device.append(wide.substr(2));
+    }
     return device;
   }
   return wide;

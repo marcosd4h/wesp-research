@@ -164,6 +164,20 @@ template <typename Flag, std::size_t N>
   return found != flags.end() ? &*found : nullptr;
 }
 
+[[nodiscard]] bool ParseBoolFlagValue(std::string_view raw,
+                                      bool& out) noexcept {
+  const std::string_view trimmed = text::Trim(raw);
+  if (text::EqualsIgnoreCase(trimmed, "true") || trimmed == "1") {
+    out = true;
+    return true;
+  }
+  if (text::EqualsIgnoreCase(trimmed, "false") || trimmed == "0") {
+    out = false;
+    return true;
+  }
+  return false;
+}
+
 [[nodiscard]] bool ParseCount(std::string_view value, unsigned& out) noexcept {
   std::uint64_t parsed = 0;
   if (!text::ParseUnsigned(value, parsed) ||
@@ -307,12 +321,34 @@ bool ParseOptions(int argc, wchar_t** argv, Options& out, std::string& error) {
       continue;
     }
     if (const BoolFlag* entry = FindFlag(kBoolFlags, token)) {
-      out.*(entry->field) = true;
+      const std::size_t equals = token.find('=');
+      if (equals != std::string_view::npos) {
+        const std::string_view raw_bool =
+            std::string_view(token).substr(equals + 1);
+        bool parsed_bool = false;
+        if (!ParseBoolFlagValue(raw_bool, parsed_bool)) {
+          error = std::format("invalid value for {}: {}", entry->flag, raw_bool);
+          return false;
+        }
+        out.*(entry->field) = parsed_bool;
+      } else {
+        out.*(entry->field) = true;
+      }
       continue;
     }
-    if (token == "--worker") {
-      out.worker = true;
-      if (out.worker_stage.empty()) {
+    if (IsFlag(token, "--worker")) {
+      const std::size_t equals = token.find('=');
+      bool parsed_worker = true;
+      if (equals != std::string_view::npos) {
+        const std::string_view raw_bool =
+            std::string_view(token).substr(equals + 1);
+        if (!ParseBoolFlagValue(raw_bool, parsed_worker)) {
+          error = std::format("invalid value for --worker: {}", raw_bool);
+          return false;
+        }
+      }
+      out.worker = parsed_worker;
+      if (parsed_worker && out.worker_stage.empty()) {
         out.worker_stage = "worker";
       }
       continue;
@@ -522,6 +558,10 @@ bool ParseOptions(int argc, wchar_t** argv, Options& out, std::string& error) {
       return false;
     }
   }
+  if (out.force_provision && out.permission_none) {
+    error = "cannot specify both --force-provision and --permission none";
+    return false;
+  }
   if (!out.ifeo_tag.empty()) {
     ppl::ParsedIfeoTagSpec parsed_ifeo;
     if (!ppl::ParseIfeoTagSpec(out.ifeo_tag, parsed_ifeo, error)) {
@@ -657,6 +697,7 @@ std::string Usage() {
       "  --all                      unregister every disconnected client\n"
       "  --all-client               target all lifetimes for client\n"
       "  --fresh                    clean up leftover disconnected clients first\n"
+      "  --raw-exit                 exit with raw HRESULT on call-one (no stdout)\n"
       "  --verbose, -v              enable debug diagnostics\n"
       "  --help, -h                 show this usage text\n",
       kDefaultDurationMs, kDefaultMaxNotifications);
@@ -764,7 +805,7 @@ bool EvaluateTrustPlan(const Options& options, const ProvisioningContext& ctx,
     }
   } else if (CommandNeedsWorker(options)) {
     const bool already_has_exact_perm =
-        ctx.attribute_present &&
+        ctx.attribute_present && !options.clear_attribute &&
         (ctx.attribute_permission == plan.target_permission);
     plan.stamp_needed = !already_has_exact_perm;
   }
@@ -780,7 +821,8 @@ bool EvaluateTrustPlan(const Options& options, const ProvisioningContext& ctx,
     plan.child_required = false;
   } else if (!CommandNeedsWorker(options)) {
     plan.child_required = false;
-  } else if (plan.stamp_needed || plan.clean_needed) {
+  } else if (plan.stamp_needed || plan.clean_needed ||
+             options.clear_attribute) {
     plan.child_required = true;
   } else {
     plan.child_required = false;
@@ -820,10 +862,10 @@ bool ValidateRetailMviGate(const Options& options,
     if (const auto p = ParsePermission(options.permission)) {
       effective_perm = *p;
     }
-  } else if (options.permission_none) {
-    effective_perm = 0;
-  } else if (plan.effective_no_provision) {
-    effective_perm = ctx.attribute_present ? ctx.attribute_permission : 0u;
+  } else if (options.permission_none || plan.effective_no_provision) {
+    const bool cleared = options.clear_attribute || plan.clean_needed;
+    effective_perm =
+        (ctx.attribute_present && !cleared) ? ctx.attribute_permission : 0u;
   } else {
     effective_perm = plan.target_permission;
   }

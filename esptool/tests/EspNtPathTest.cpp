@@ -132,3 +132,54 @@ TEST_CASE("ExpandWin32ToNtDevice maps drive paths and copies short strings") {
   CHECK(ExpandWin32ToNtDevice("ab") == L"ab");
   CHECK(ExpandWin32ToNtDevice("X") == L"X");
 }
+
+TEST_CASE("CA-H05/BUG-01/CA-M22: wildcard preservation, UNC/pipe/mailslot/extended paths, long paths, and case-insensitive NT detection") {
+  using esptool::esp::ExpandFilterValue;
+  using esptool::esp::ExpandWin32ToNtDevice;
+  using esptool::esp::LooksLikeNtDevicePath;
+  using esptool::esp::LooksLikeNtPathPrefix;
+  using esptool::esp::LooksLikeRegPathPrefix;
+
+  // BUG-01: Wildcard segments must NOT be replaced by FindFirstFileW matches.
+  const std::wstring c_device = QueryDosDeviceCPrefix();
+  const std::wstring glob_nt = ExpandFilterValue("$nt:C:\\Windows\\*.exe");
+  CHECK(glob_nt.starts_with(c_device));
+  CHECK(glob_nt.ends_with(L"\\*.exe"));
+
+  const std::wstring q_nt = ExpandFilterValue("$nt:C:\\Windows\\system??\\*");
+  CHECK(q_nt.ends_with(L"\\system??\\*"));
+
+  // UNC, \\?\UNC, \\.\pipe, \\.\mailslot, and \\?\C:\...
+  CHECK(ExpandWin32ToNtDevice("\\\\server\\share\\dir\\file.txt") ==
+        L"\\Device\\Mup\\server\\share\\dir\\file.txt");
+  CHECK(ExpandWin32ToNtDevice("\\\\?\\UNC\\server\\share\\file.txt") ==
+        L"\\Device\\Mup\\server\\share\\file.txt");
+  CHECK(ExpandWin32ToNtDevice("\\\\.\\pipe\\my_pipe") ==
+        L"\\Device\\NamedPipe\\my_pipe");
+  CHECK(ExpandWin32ToNtDevice("\\\\.\\mailslot\\my_slot") ==
+        L"\\Device\\Mailslot\\my_slot");
+  const std::wstring ext_win = ExpandWin32ToNtDevice("\\\\?\\C:\\Windows");
+  CHECK(ext_win.starts_with(c_device));
+  CHECK(ext_win.find(L"\\Windows") != std::wstring::npos);
+
+  // > MAX_PATH (320+ chars) is not truncated.
+  std::string long_path = "C:\\";
+  for (int i = 0; i < 16; ++i) {
+    long_path += "abcdefghijklmnop1234\\";
+  }
+  long_path += "leaf.txt";
+  const std::wstring long_nt = ExpandWin32ToNtDevice(long_path);
+  CHECK(long_nt.starts_with(c_device));
+  CHECK(long_nt.ends_with(L"\\leaf.txt"));
+  CHECK(long_nt.size() > 320u);
+
+  // CA-M22(d): case-insensitive $NT:/$REG: and full NT prefix detection.
+  CHECK(LooksLikeNtPathPrefix("$NT:C:\\Windows"));
+  CHECK(LooksLikeRegPathPrefix("$REG:HKLM\\Software"));
+  CHECK(LooksLikeNtDevicePath("\\device\\harddiskvolume1\\a"));
+  CHECK(LooksLikeNtDevicePath("\\REGISTRY\\MACHINE\\Software"));
+  CHECK(LooksLikeNtDevicePath("\\SystemRoot\\System32\\ntoskrnl.exe"));
+  CHECK(LooksLikeNtDevicePath("\\GLOBAL??\\C:"));
+  CHECK(LooksLikeNtDevicePath("\\BaseNamedObjects\\Foo"));
+  CHECK(LooksLikeNtDevicePath("\\Sessions\\1\\BaseNamedObjects\\Bar"));
+}

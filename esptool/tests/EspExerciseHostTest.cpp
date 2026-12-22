@@ -416,3 +416,106 @@ TEST_CASE("EspExercise binds exact prototypes for all 6 remediated RC-07 call gr
 
   session.Disconnect();
 }
+
+TEST_CASE("CA-M15/CA-M17: InvokeAllocateAndFreeNotification guards SEH/missing free, EspUnregisterClient uses synthetic probe GUID, and CallOne queue-connect disconnects cleanly") {
+  using namespace esptool::esp;
+
+  static Guid seen_unreg_guid{};
+  static int disconnect_calls = 0;
+  static int alloc_calls = 0;
+  seen_unreg_guid = Guid{};
+  disconnect_calls = 0;
+  alloc_calls = 0;
+
+  EspApi api;
+  REQUIRE(api.BindExport(
+      "EspRegisterClient",
+      reinterpret_cast<FARPROC>(
+          +[](ClientRegisterDescriptor*) -> EspResult { return kOk; })));
+  REQUIRE(api.BindExport(
+      "EspConnectClient",
+      reinterpret_cast<FARPROC>(+[](Guid*, void** out) -> EspResult {
+        *out = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0xC11E0099u));
+        return kOk;
+      })));
+  REQUIRE(api.BindExport(
+      "EspDisconnectClient",
+      reinterpret_cast<FARPROC>(+[](void**) -> EspResult { return kOk; })));
+  REQUIRE(api.BindExport(
+      "EspUnregisterClient",
+      reinterpret_cast<FARPROC>(+[](Guid* id) -> EspResult {
+        if (id != nullptr) {
+          seen_unreg_guid = *id;
+        }
+        return kOk;
+      })));
+  REQUIRE(api.BindExport(
+      "EspCreateEventQueue",
+      reinterpret_cast<FARPROC>(+[](void**, void*, void** out) -> EspResult {
+        *out = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0xE00E0099u));
+        return kOk;
+      })));
+  REQUIRE(api.BindExport(
+      "EspConnectEventQueueWithCallback",
+      reinterpret_cast<FARPROC>(
+          +[](void**, std::uint32_t, void*, void*) -> EspResult {
+            return kOk;
+          })));
+  REQUIRE(api.BindExport(
+      "EspConnectEventQueueWithIocp",
+      reinterpret_cast<FARPROC>(
+          +[](void**, std::uint32_t, HANDLE* out_iocp) -> EspResult {
+            *out_iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
+            return *out_iocp != nullptr ? kOk : kFail;
+          })));
+  REQUIRE(api.BindExport(
+      "EspDisconnectEventQueue",
+      reinterpret_cast<FARPROC>(+[](void**) -> EspResult {
+        ++disconnect_calls;
+        return kOk;
+      })));
+  REQUIRE(api.BindExport(
+      "EspCloseEventQueue",
+      reinterpret_cast<FARPROC>(+[](void**) -> EspResult { return kOk; })));
+  // Bind EspAllocateEventNotification WITHOUT EspFreeEventNotification first.
+  REQUIRE(api.BindExport(
+      "EspAllocateEventNotification",
+      reinterpret_cast<FARPROC>(+[]() -> std::int64_t {
+        ++alloc_calls;
+        return static_cast<std::int64_t>(static_cast<std::int32_t>(0xC0000005u));
+      })));
+
+  EspSession session(api);
+  esptool::model::ClientSpec spec{};
+  spec.guid.data1 = 0xDEADBEEFu;
+  spec.hasGuid = true;
+  REQUIRE(session.Connect(spec));
+
+  // CA-M15a: Missing EspFreeEventNotification returns kModNotFound without allocating.
+  CHECK(EspExercise::CallOne(api, session, "EspAllocateEventNotification") ==
+        kModNotFound);
+  CHECK(alloc_calls == 0);
+
+  // CA-M15b: Negative SEH exception return does not dereference or crash.
+  REQUIRE(api.BindExport(
+      "EspFreeEventNotification",
+      reinterpret_cast<FARPROC>(+[](void*) {})));
+  CHECK(EspExercise::CallOne(api, session, "EspAllocateEventNotification") ==
+        kStatusAccessViolation);
+  CHECK(alloc_calls == 1);
+
+  // CA-M17a: EspUnregisterClient probe must NOT pass session.ClientId().
+  CHECK(EspExercise::CallOne(api, session, "EspUnregisterClient") == kOk);
+  CHECK(seen_unreg_guid != session.ClientId());
+
+  // CA-M17b: CallOne queue-connect probes invoke EspDisconnectEventQueue on cleanup.
+  disconnect_calls = 0;
+  CHECK(EspExercise::CallOne(api, session, "EspConnectEventQueueWithCallback") ==
+        kOk);
+  CHECK(disconnect_calls == 1);
+  CHECK(EspExercise::CallOne(api, session, "EspConnectEventQueueWithIocp") ==
+        kOk);
+  CHECK(disconnect_calls == 2);
+
+  session.Disconnect();
+}

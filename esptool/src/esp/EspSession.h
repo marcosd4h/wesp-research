@@ -1,9 +1,12 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -166,6 +169,7 @@ class EspSession {
 
   [[nodiscard]] bool QueryAllProperties();
   [[nodiscard]] bool QueryFromNotification();
+  [[nodiscard]] bool QueryFromNotification(Notification target);
   [[nodiscard]] bool QueryKind(std::string_view kind, EventObject view,
                                const unsigned* ids, unsigned count);
   [[nodiscard]] bool IsPropertySupported(std::string_view kind,
@@ -245,10 +249,18 @@ class EspSession {
   [[nodiscard]] bool OpenQueueById(const Guid& queue_id);
   void CloseQueue();
 
-  void PumpNotifications(unsigned milliseconds, unsigned max_notifications);
-  void PumpNotificationsIocp(unsigned milliseconds, unsigned max_notifications);
+  [[nodiscard]] EspResult PumpNotifications(unsigned milliseconds,
+                                            unsigned max_notifications,
+                                            HANDLE stop_event = nullptr);
+  [[nodiscard]] EspResult PumpNotificationsIocp(unsigned milliseconds,
+                                                unsigned max_notifications,
+                                                HANDLE stop_event = nullptr);
   void PumpConnectedIocp(HANDLE iocp_port, unsigned milliseconds,
-                         unsigned max_notifications);
+                         unsigned max_notifications,
+                         HANDLE stop_event = nullptr);
+  [[nodiscard]] EspResult LastPumpResult() const noexcept {
+    return last_pump_result_;
+  }
 
   void SetUnregisterOnDisconnect(bool value) noexcept {
     unregister_on_disconnect_ = value;
@@ -265,7 +277,7 @@ class EspSession {
     return last_notify_query_ok_;
   }
   [[nodiscard]] unsigned StateChangesReceived() const noexcept {
-    return state_changes_received_;
+    return state_changes_received_.load(std::memory_order_relaxed);
   }
   void SetIocpPump(bool value) noexcept { iocp_pump_ = value; }
   [[nodiscard]] bool IocpPump() const noexcept { return iocp_pump_; }
@@ -485,9 +497,9 @@ class EspSession {
   void HandleQueueNotification(const Notification notification);
   void HandleQueueStateChange(std::uint32_t state) noexcept;
   void TeardownQueueGracefully();
-  [[nodiscard]] bool ConsumeNotification(HANDLE wait_event,
-                                         unsigned long long deadline,
-                                         unsigned max_notifications);
+  [[nodiscard]] bool ConsumeNotification(unsigned long long deadline,
+                                         unsigned max_notifications,
+                                         HANDLE stop_event);
   [[nodiscard]] bool EmitCompleteAndRearm(Notification delivered,
                                           unsigned max_notifications);
   [[nodiscard]] static bool IsEmptyFilter(
@@ -497,6 +509,8 @@ class EspSession {
   void TrackOwnedNotification(Notification notif);
   void FreeOwnedNotifications();
   void UnregisterIfOwned();
+  [[nodiscard]] EspResult LastFailedStepSince(
+      std::size_t start_index, EspResult fallback = kFail) const noexcept;
 
   const EspApi& api_;
   bool registered_this_session_ = false;
@@ -504,7 +518,9 @@ class EspSession {
   Queue queue_handle_{};
   Notification notification_{};
   std::vector<Notification> owned_notifications_;
-  HANDLE pump_event_ = nullptr;
+  std::mutex queue_mutex_;
+  std::condition_variable queue_cv_;
+  std::deque<Notification> delivered_queue_;
   Guid client_id_{};
   unsigned notifications_received_ = 0;
   std::vector<Rule> rules_;
@@ -543,7 +559,8 @@ class EspSession {
   std::uint32_t queue_arm_count_ = 1;
   bool state_callback_installed_ = false;
   bool last_notify_query_ok_ = true;
-  unsigned state_changes_received_ = 0;
+  EspResult last_pump_result_ = kOk;
+  std::atomic<unsigned> state_changes_received_{0};
   int notify_fallback_pid_ = 0;
   std::wstring notify_fallback_path_;
   std::vector<DecodedEspProperty> queried_properties_;

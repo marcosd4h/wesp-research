@@ -142,37 +142,10 @@ namespace {
   return true;
 }
 
-[[nodiscard]] bool ParseHexBytes(std::string_view text,
-                                 std::vector<std::uint8_t>& out) {
-  out.clear();
-  std::string hex;
-  hex.reserve(text.size());
-  for (const char ch : text) {
-    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '-') {
-      continue;
-    }
-    hex.push_back(ch);
-  }
-  if (hex.empty() || (hex.size() % 2) != 0) {
-    return false;
-  }
-  out.reserve(hex.size() / 2);
-  for (std::size_t index = 0; index < hex.size(); index += 2) {
-    std::string token = "0x";
-    token.push_back(hex[index]);
-    token.push_back(hex[index + 1]);
-    std::uint64_t byte = 0;
-    if (!text::ParseUnsigned(token, byte) || byte > 255) {
-      return false;
-    }
-    out.push_back(static_cast<std::uint8_t>(byte));
-  }
-  return true;
-}
-
 [[nodiscard]] bool ParseBinaryCollectionEntry(
     std::string_view raw, std::vector<std::uint8_t>& out) {
-  if (ParseHexBytes(raw, out) && !out.empty()) {
+  if (ParseBinaryFilterBytes(raw, /*allow_ascii_raw=*/false, out) &&
+      !out.empty()) {
     return true;
   }
   const std::wstring wide = text::ToUtf16(text::Trim(raw));
@@ -208,30 +181,27 @@ void DecodeObjectContextKeyArray(const void* raw_keys, int count,
   if (raw_keys == nullptr || count <= 0) {
     return;
   }
-  const auto* entries = static_cast<const EspContextKeyInfoRaw*>(raw_keys);
-  out_keys->reserve(static_cast<std::size_t>(count));
-  for (int index = 0; index < count; ++index) {
-    const EspContextKeyInfoRaw& info = entries[index];
+  const auto bounded = static_cast<std::size_t>(std::min(count, 4096));
+  const auto* base = static_cast<const std::byte*>(raw_keys);
+  if (!IsCommittedReadable(base, bounded * sizeof(EspContextKeyInfoRaw))) {
+    return;
+  }
+  out_keys->reserve(bounded);
+  for (std::size_t index = 0; index < bounded; ++index) {
+    EspContextKeyInfoRaw info{};
+    std::memcpy(&info, base + index * sizeof(EspContextKeyInfoRaw),
+                sizeof(info));
+    const DecodedContextKeyEntry decoded_entry =
+        DecodeContextKeyInfo(info, IsCommittedReadable);
     DecodedContextKey decoded{};
-    decoded.key_id = info.key_id;
-    decoded.lifetime = info.lifetime;
-    decoded.value_type = info.value_type;
-    if (info.value_type == kContextKeyValueUint64) {
-      decoded.u64_val = info.value.u64_val;
-    } else if (info.value_type == kContextKeyValueUnicodeString) {
-      const std::uint16_t byte_len = info.value.unicode_string.byte_length;
-      const wchar_t* buf = info.value.unicode_string.buffer;
-      if (byte_len > 0 && (byte_len & 1u) == 0 && buf != nullptr) {
-        decoded.str_val.assign(buf, byte_len / sizeof(wchar_t));
-      }
-    } else if (info.value_type == kContextKeyValueBinary) {
-      const std::uint32_t byte_len = info.value.binary.byte_length;
-      const auto* buf =
-          static_cast<const std::uint8_t*>(info.value.binary.buffer);
-      if (byte_len > 0 && buf != nullptr) {
-        decoded.bin_val.assign(buf, buf + byte_len);
-      }
+    decoded.key_id = decoded_entry.key_id;
+    decoded.lifetime = decoded_entry.lifetime;
+    decoded.value_type = decoded_entry.value_type;
+    decoded.u64_val = decoded_entry.u64_value;
+    if (!decoded_entry.string_value.empty()) {
+      decoded.str_val = text::ToUtf16(decoded_entry.string_value);
     }
+    decoded.bin_val = decoded_entry.binary_value;
     out_keys->push_back(std::move(decoded));
   }
 }
@@ -250,10 +220,10 @@ void EspSession::FreeEspBuffer(void* buffer) {
 void EspSession::CloseReference(ObjectReference& ref) {
   const void* raw = ref.get();
   CloseOne(ref, "EspCloseEventObjectReference");
-  for (ObjectReference& stored : object_refs_) {
-    if (stored.get() == raw) {
-      stored.reset();
-    }
+  if (raw != nullptr) {
+    std::erase_if(object_refs_, [raw](const ObjectReference& stored) {
+      return !stored || stored.get() == raw;
+    });
   }
 }
 
@@ -279,7 +249,13 @@ bool EspSession::CreatePathReference(std::string_view export_name,
   if (fn == nullptr || !client_handle_ || path.empty()) {
     return false;
   }
-  path_storage_.emplace_back(path);
+  std::wstring resolved_path(path);
+  const std::string utf8_path = text::ToUtf8(path);
+  if (LooksLikeNtPathPrefix(utf8_path) || LooksLikeRegPathPrefix(utf8_path)) {
+    const bool is_reg = (export_name == "EspCreateRegistryKeyReference");
+    resolved_path = ExpandFilterValue(utf8_path, is_reg);
+  }
+  path_storage_.emplace_back(std::move(resolved_path));
   const PathDescriptorRaw descriptor = MakePathDescriptor(path_storage_.back());
   if (descriptor.kind == 0) {
     Record(std::string(export_name), kInvalidArg);
@@ -370,7 +346,8 @@ bool EspSession::CreateStreamByIdReference(
     const Guid& volume, const FileIdDescriptorRaw& file_id,
     const wchar_t* stream_name, ObjectReference& out) {
   // Enforce ExtendedFileIdType (kind == 2, dw_size == 24) locally:
-  // espclient.dll id=1089 silently substitutes 16 zero bytes when kind != 2.
+  // espclient.dll EspCreateFileStreamReferenceById omits returning E_INVALIDARG
+  // and silently substitutes 16 zero bytes when FileId->Type != 2.
   if (file_id.dw_size != sizeof(FileIdDescriptorRaw) ||
       file_id.kind != kFileIdDescriptorKind) {
     Record("EspCreateFileStreamReferenceById", kInvalidArg);
@@ -536,14 +513,21 @@ bool EspSession::EnumerateEventObjectContextKeys(
     std::printf("event-object-context-keys %d\n", count);
   }
   if (Succeeded(result) && keys != nullptr && count > 0) {
-    const auto* raw_arr = static_cast<const EspContextKeyInfoRaw*>(keys.get());
-    for (int idx = 0; idx < count; ++idx) {
-      DecodedContextKeyEntry entry = DecodeContextKeyInfo(raw_arr[idx]);
-      if (!quiet_output_) {
-        std::printf("event-object-context-key[%d] %s\n", idx,
-                    entry.formatted_value.c_str());
+    const auto bounded = static_cast<std::size_t>(std::min(count, 4096));
+    const auto* base = static_cast<const std::byte*>(keys.get());
+    if (IsCommittedReadable(base, bounded * sizeof(EspContextKeyInfoRaw))) {
+      for (std::size_t idx = 0; idx < bounded; ++idx) {
+        EspContextKeyInfoRaw info{};
+        std::memcpy(&info, base + idx * sizeof(EspContextKeyInfoRaw),
+                    sizeof(info));
+        DecodedContextKeyEntry entry =
+            DecodeContextKeyInfo(info, IsCommittedReadable);
+        if (!quiet_output_) {
+          std::printf("event-object-context-key[%zu] %s\n", idx,
+                      entry.formatted_value.c_str());
+        }
+        decoded_context_keys_.push_back(std::move(entry));
       }
-      decoded_context_keys_.push_back(std::move(entry));
     }
   }
   return Succeeded(result);
@@ -699,7 +683,8 @@ bool EspSession::EnumerateCollectionEntries(
   }
   if (Succeeded(enum_res) && entries != nullptr && count > 0) {
     decoded_collection_entries_ = DecodeCollectionEntries(
-        entries.get(), static_cast<std::uint32_t>(count), eff_type);
+        entries.get(), static_cast<std::uint32_t>(count), eff_type,
+        IsCommittedReadable);
     if (!quiet_output_) {
       for (std::size_t idx = 0; idx < decoded_collection_entries_.size();
            ++idx) {
@@ -968,8 +953,10 @@ bool EspSession::InstallDocumentCollections(
       }
     }
 
+    bool spec_ok = true;
     if (updates.empty()) {
       if (spec.removeAllExisting && !ClearCollectionEntries(collection)) {
+        spec_ok = false;
         all_ok = false;
       }
     } else {
@@ -982,9 +969,10 @@ bool EspSession::InstallDocumentCollections(
         for (const model::CollectionEntrySpec& item : updates) {
           std::int64_t parsed = 0;
           if (!ParseSignedInt64(item.value, parsed)) {
-            Warn("integer collection entry is not a signed 64-bit integer");
+            Warn("integer collection entry is not a valid 64-bit integer");
+            spec_ok = false;
             all_ok = false;
-            continue;
+            break;
           }
           const std::uint32_t op =
               (item.op == kCollectionUpdateRemove) ? kCollectionUpdateRemove
@@ -994,83 +982,108 @@ bool EspSession::InstallDocumentCollections(
           entry.value = parsed;
           batch.push_back(entry);
         }
-        if (!batch.empty()) {
+        if (spec_ok && !batch.empty()) {
           const EspResult update_result = update_fn(
               AsSharedWrapper(collection), update_flags,
               static_cast<std::uint32_t>(batch.size()), batch.data());
           Record("EspUpdateCollection", update_result);
           if (Failed(update_result)) {
+            spec_ok = false;
             all_ok = false;
           }
         }
       } else if (effective_type == kCollectionTypeBinary) {
-        std::vector<CollectionBinaryUpdateEntry> batch;
-        batch.reserve(updates.size());
+        std::vector<std::vector<std::uint8_t>> parsed_blobs;
+        std::vector<std::uint32_t> parsed_ops;
+        parsed_blobs.reserve(updates.size());
+        parsed_ops.reserve(updates.size());
         for (const model::CollectionEntrySpec& item : updates) {
           std::vector<std::uint8_t> bytes;
           if (!ParseBinaryCollectionEntry(item.value, bytes) || bytes.empty()) {
-            Warn("binary collection entry is not hex or IP");
+            Warn("binary collection entry is not hex, GUID, ascii, or IP");
+            spec_ok = false;
             all_ok = false;
-            continue;
+            break;
           }
           const std::uint32_t op =
               (item.op == kCollectionUpdateRemove) ? kCollectionUpdateRemove
                                                    : kCollectionUpdateAdd;
-          binary_storage_.push_back(std::move(bytes));
-          CollectionBinaryUpdateEntry entry{};
-          entry.operation = op;
-          entry.byte_count =
-              static_cast<std::uint32_t>(binary_storage_.back().size());
-          entry.data = binary_storage_.back().data();
-          batch.push_back(entry);
+          parsed_blobs.push_back(std::move(bytes));
+          parsed_ops.push_back(op);
         }
-        if (!batch.empty()) {
+        if (spec_ok && !parsed_blobs.empty()) {
+          std::vector<CollectionBinaryUpdateEntry> batch;
+          batch.reserve(parsed_blobs.size());
+          for (std::size_t idx = 0; idx < parsed_blobs.size(); ++idx) {
+            binary_storage_.push_back(std::move(parsed_blobs[idx]));
+            CollectionBinaryUpdateEntry entry{};
+            entry.operation = parsed_ops[idx];
+            entry.byte_count =
+                static_cast<std::uint32_t>(binary_storage_.back().size());
+            entry.data = binary_storage_.back().data();
+            batch.push_back(entry);
+          }
           const EspResult update_result = update_fn(
               AsSharedWrapper(collection), update_flags,
               static_cast<std::uint32_t>(batch.size()), batch.data());
           Record("EspUpdateCollection", update_result);
           if (Failed(update_result)) {
+            spec_ok = false;
             all_ok = false;
           }
         }
       } else {
-        std::vector<CollectionUpdateEntry> batch;
-        batch.reserve(updates.size());
+        std::vector<std::wstring> parsed_strings;
+        std::vector<std::uint32_t> parsed_ops;
+        parsed_strings.reserve(updates.size());
+        parsed_ops.reserve(updates.size());
         for (const model::CollectionEntrySpec& item : updates) {
-          const std::wstring expanded = ExpandFilterValue(item.value);
+          std::wstring expanded = ExpandFilterValue(item.value);
           if (expanded.empty()) {
             Warn("string collection entry is empty");
+            spec_ok = false;
             all_ok = false;
-            continue;
+            break;
           }
           const std::uint64_t bytes = expanded.size() * sizeof(wchar_t);
           if (bytes == 0 || bytes > kMaxUtf16Bytes) {
+            Warn("string collection entry exceeds UTF-16 byte limit");
+            spec_ok = false;
             all_ok = false;
-            continue;
+            break;
           }
           const std::uint32_t op =
               (item.op == kCollectionUpdateRemove) ? kCollectionUpdateRemove
                                                    : kCollectionUpdateAdd;
-          filter_strings_.push_back(expanded);
-          CollectionUpdateEntry entry{};
-          entry.operation = op;
-          entry.utf16_bytes = static_cast<std::uint16_t>(bytes);
-          entry.text = filter_strings_.back().c_str();
-          batch.push_back(entry);
+          parsed_strings.push_back(std::move(expanded));
+          parsed_ops.push_back(op);
         }
-        if (!batch.empty()) {
+        if (spec_ok && !parsed_strings.empty()) {
+          std::vector<CollectionUpdateEntry> batch;
+          batch.reserve(parsed_strings.size());
+          for (std::size_t idx = 0; idx < parsed_strings.size(); ++idx) {
+            const std::uint64_t bytes =
+                parsed_strings[idx].size() * sizeof(wchar_t);
+            filter_strings_.push_back(std::move(parsed_strings[idx]));
+            CollectionUpdateEntry entry{};
+            entry.operation = parsed_ops[idx];
+            entry.utf16_bytes = static_cast<std::uint16_t>(bytes);
+            entry.text = filter_strings_.back().c_str();
+            batch.push_back(entry);
+          }
           const EspResult update_result = update_fn(
               AsSharedWrapper(collection), update_flags,
               static_cast<std::uint32_t>(batch.size()), batch.data());
           Record("EspUpdateCollection", update_result);
           if (Failed(update_result)) {
+            spec_ok = false;
             all_ok = false;
           }
         }
       }
     }
 
-    if (collection && !spec.name.empty()) {
+    if (spec_ok && collection && !spec.name.empty()) {
       named_collections_.emplace_back(spec.name, collection);
       named_collection_types_.emplace_back(spec.name, effective_type);
     }
@@ -1187,7 +1200,8 @@ bool EspSession::ExerciseCollectionsExtended(int lifetime, bool enum_ids,
               ? create_type
               : kCollectionTypeString;
       decoded_collection_entries_ = DecodeCollectionEntries(
-          entries.get(), static_cast<std::uint32_t>(count), eff_type);
+          entries.get(), static_cast<std::uint32_t>(count), eff_type,
+          IsCommittedReadable);
       if (!quiet_output_) {
         for (std::size_t idx = 0; idx < decoded_collection_entries_.size();
              ++idx) {
@@ -1201,7 +1215,7 @@ bool EspSession::ExerciseCollectionsExtended(int lifetime, bool enum_ids,
   if (enum_ids) {
     int count = 0;
     std::vector<Guid> ids;
-    if (!EnumerateCollectionIds(lifetime, count, &ids)) {
+    if (!EnumerateCollectionIds(static_cast<int>(eff_lifetime), count, &ids)) {
       ok = false;
     }
   }
@@ -1234,10 +1248,14 @@ bool EspSession::ExerciseCollectionsExtended(int lifetime, bool enum_ids,
 }
 
 bool EspSession::QueryFromNotification() {
-  if (!notification_ || !client_handle_) {
+  return QueryFromNotification(notification_);
+}
+
+bool EspSession::QueryFromNotification(Notification target) {
+  if (!target || !client_handle_) {
     return false;
   }
-  const auto* bytes = static_cast<const std::byte*>(notification_.get());
+  const auto* bytes = static_cast<const std::byte*>(target.get());
   NotificationKeys keys;
   if (!DecodeNotificationKeys(bytes, keys)) {
     Warn("QueryFromNotification could not decode notification");
@@ -1448,8 +1466,15 @@ bool EspSession::QueryFromNotification() {
       (!keys.name.empty() || !notify_fallback_path_.empty())) {
     const std::wstring path =
         !keys.name.empty() ? text::ToUtf16(keys.name) : notify_fallback_path_;
-    created =
-        CreatePathReference("EspCreateFileReferenceByPath", path, natural);
+    const char* ref_export = "EspCreateFileReferenceByPath";
+    if (StartsWithWideAsciiIgnoreCase(path, L"\\Device\\NamedPipe\\") ||
+        StartsWithWideAsciiIgnoreCase(path, L"\\\\.\\pipe\\")) {
+      ref_export = "EspCreatePipeReference";
+    } else if (StartsWithWideAsciiIgnoreCase(path, L"\\Device\\Mailslot\\") ||
+               StartsWithWideAsciiIgnoreCase(path, L"\\\\.\\mailslot\\")) {
+      ref_export = "EspCreateMailslotReference";
+    }
+    created = CreatePathReference(ref_export, path, natural);
   } else {
     const int pid = keys.pid != 0 ? static_cast<int>(keys.pid)
                                   : notify_fallback_pid_;

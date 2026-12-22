@@ -801,3 +801,175 @@ TEST_CASE("G-10 composite comparand sub-predicate overrides, G-19 empty-value in
     CHECK(mbi->region_size.u.collection == fake_int_col);
   }
 }
+
+TEST_CASE("ET-16: Integer comparand encoder accepts full unsigned UINT64, leading +, and negative two's complement") {
+  using namespace esptool::esp;
+  using esptool::model::FilterNode;
+
+  ComparandArena arena;
+  EncodedComparand enc{};
+
+  // Full UINT64 max (18446744073709551615) and high-bit hex (0x8000000000000001).
+  {
+    FilterNode umax;
+    umax.type = kFilterCtorProcess;
+    umax.propertyId = 6;  // PROCESS_ID
+    umax.opName = "eq";
+    umax.value = "18446744073709551615";
+    REQUIRE(EncodeFilterComparand(umax, arena, enc) == kOk);
+    const auto* raw = static_cast<const EspIntegerComparisonRaw*>(enc.payload);
+    CHECK(raw->u.value.raw_or_binding_key ==
+          std::numeric_limits<std::uint64_t>::max());
+
+    FilterNode high_hex = umax;
+    high_hex.value = "0x8000000000000001";
+    REQUIRE(EncodeFilterComparand(high_hex, arena, enc) == kOk);
+    CHECK(static_cast<const EspIntegerComparisonRaw*>(enc.payload)
+              ->u.value.raw_or_binding_key == 0x8000000000000001ULL);
+
+    FilterNode plus_lit = umax;
+    plus_lit.value = "+42";
+    REQUIRE(EncodeFilterComparand(plus_lit, arena, enc) == kOk);
+    CHECK(static_cast<const EspIntegerComparisonRaw*>(enc.payload)
+              ->u.value.raw_or_binding_key == 42ULL);
+
+    FilterNode neg_lit = umax;
+    neg_lit.value = "-42";
+    REQUIRE(EncodeFilterComparand(neg_lit, arena, enc) == kOk);
+    CHECK(static_cast<const EspIntegerComparisonRaw*>(enc.payload)
+              ->u.value.raw_or_binding_key ==
+          static_cast<std::uint64_t>(-42LL));
+
+    std::int64_t parsed = 0;
+    CHECK(ParseComparandSignedInt64("18446744073709551615", parsed));
+    CHECK(static_cast<std::uint64_t>(parsed) ==
+          std::numeric_limits<std::uint64_t>::max());
+    CHECK(ParseComparandSignedInt64("+42", parsed));
+    CHECK(parsed == 42LL);
+    CHECK(ParseComparandSignedInt64("-9223372036854775808", parsed));
+    CHECK(parsed == std::numeric_limits<std::int64_t>::min());
+  }
+}
+
+TEST_CASE("CA-H04/CA-M22/CA-L05: raw 32-hex binary preservation, StringList+collection, unsigned ordered ops, unified transforms, case-insensitive NT paths, and legacy ContextKey") {
+  using namespace esptool::esp;
+  using esptool::model::FilterNode;
+
+  // CA-H04: plain 32-hex-char raw binary must NOT be byte-swapped as a GUID.
+  {
+    std::vector<std::uint8_t> raw_bytes;
+    REQUIRE(ParseBinaryFilterBytes("0102030405060708090a0b0c0d0e0f10", false,
+                                   raw_bytes));
+    REQUIRE(raw_bytes.size() == 16u);
+    CHECK(raw_bytes[0] == 0x01u);
+    CHECK(raw_bytes[1] == 0x02u);
+    CHECK(raw_bytes[2] == 0x03u);
+    CHECK(raw_bytes[3] == 0x04u);
+
+    // 0x explicit hex also preserves exact byte order.
+    std::vector<std::uint8_t> hex0x;
+    REQUIRE(ParseBinaryFilterBytes("0x0102030405060708090a0b0c0d0e0f10", true,
+                                   hex0x));
+    REQUIRE(hex0x.size() == 16u);
+    CHECK(hex0x[0] == 0x01u);
+    CHECK(hex0x[3] == 0x04u);
+
+    // allow_ascii_raw=true keeps 32-char ASCII hex as 32 ASCII bytes.
+    std::vector<std::uint8_t> ascii_raw;
+    REQUIRE(ParseBinaryFilterBytes("0102030405060708090a0b0c0d0e0f10", true,
+                                   ascii_raw));
+    CHECK(ascii_raw.size() == 32u);
+
+    // Canonical GUID syntax ({8-4-4-4-12}, 8-4-4-4-12) and explicit guid:
+    // prefix DO parse as Windows GUIDs (LE Data1..Data3).
+    std::vector<std::uint8_t> g1, g2, g3;
+    REQUIRE(ParseBinaryFilterBytes("{01020304-0506-0708-090a-0b0c0d0e0f10}",
+                                   false, g1));
+    REQUIRE(ParseBinaryFilterBytes("01020304-0506-0708-090a-0b0c0d0e0f10",
+                                   false, g2));
+    REQUIRE(ParseBinaryFilterBytes("guid:0102030405060708090a0b0c0d0e0f10",
+                                   false, g3));
+    REQUIRE(g1.size() == 16u);
+    CHECK(g1[0] == 0x04u);
+    CHECK(g1[3] == 0x01u);
+    CHECK(g1 == g2);
+    CHECK(g1 == g3);
+  }
+
+  // CA-M22(a): StringList + op="contains" + collection="..." encodes op=4 (IS_IN_COLLECTION).
+  {
+    ComparandArena arena;
+    EncodedComparand enc{};
+    int dummy_col = 0;
+    FilterNode sl;
+    sl.type = kFilterCtorFile;
+    sl.propertyId = 17;  // ADS_NAMES (StringList)
+    sl.opName = "contains";
+    sl.collectionName = "str_col";
+    REQUIRE(EncodeFilterComparand(
+                sl, arena, enc,
+                [&](const FilterNode&, std::uint32_t expected_type,
+                    void*& out_col) {
+                  CHECK(expected_type == kCollectionTypeString);
+                  out_col = &dummy_col;
+                  return true;
+                }) == kOk);
+    const auto* raw =
+        static_cast<const EspStringListComparisonShape*>(enc.payload);
+    CHECK(raw->comparison_type == kEspListContains);
+    CHECK(raw->string.comparison_type == 4u);  // IS_IN_COLLECTION
+    CHECK(raw->string.u.collection == &dummy_col);
+  }
+
+  // CA-M22(b): negative values rejected on unsigned ordered integer ops (lt/le/gt/ge)
+  // and div/mod transforms, while preserved on eq/ne/bitmask.
+  {
+    ComparandArena arena;
+    EncodedComparand enc{};
+    FilterNode neg_lt;
+    neg_lt.type = kFilterCtorProcess;
+    neg_lt.propertyId = 6;
+    neg_lt.opName = "lt";
+    neg_lt.value = "-1";
+    CHECK(EncodeFilterComparand(neg_lt, arena, enc) == kInvalidArg);
+
+    neg_lt.opName = "ge";
+    CHECK(EncodeFilterComparand(neg_lt, arena, enc) == kInvalidArg);
+
+    std::vector<esptool::model::NumericTransformSpec> tfs;
+    CHECK_FALSE(ParseNumericalTransformSpecs("div:-2", tfs));
+    CHECK_FALSE(ParseNumericalTransformSpecs("mod:-5", tfs));
+  }
+
+  // CA-M22(c): unified hyphenated & symbolic transform names.
+  {
+    std::vector<esptool::model::NumericTransformSpec> tfs;
+    REQUIRE(ParseNumericalTransformSpecs(
+        "bitwise-and:0xff,bitwise-or:0x10,bitwise-xor:0x1,bitwise-not,+:2,-:1,*:3,/:2,%:5,&:7,|:8,^:9,~",
+        tfs));
+    CHECK(tfs.size() == 13u);
+    CHECK(tfs[0].op == kEspTransformBitwiseAnd);
+    CHECK(tfs[3].op == kEspTransformBitwiseNot);
+    CHECK(tfs[6].op == kEspTransformMultiply);
+    CHECK(tfs[12].op == kEspTransformBitwiseNot);
+  }
+
+  // CA-M22(d): case-insensitive NT path format auto-detection in Path comparand.
+  {
+    ComparandArena arena;
+    EncodedComparand enc{};
+    for (const char* nt_path : {"\\device\\harddiskvolume1\\a.exe",
+                                "\\REGISTRY\\MACHINE\\Software",
+                                "\\SystemRoot\\System32\\cmd.exe",
+                                "\\GLOBAL??\\C:\\a.txt"}) {
+      FilterNode p;
+      p.type = 0;
+      p.field = "ImagePath";
+      p.opName = "eq";
+      p.value = nt_path;
+      REQUIRE(EncodeFilterComparand(p, arena, enc) == kOk);
+      const auto* raw = static_cast<const EspPathComparisonRaw*>(enc.payload);
+      CHECK(raw->format == 2u);
+    }
+  }
+}

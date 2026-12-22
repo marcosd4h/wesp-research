@@ -109,33 +109,44 @@ ValidateHomogeneousFilterCtor(const model::FilterNode& node,
   if (!first) {
     return std::nullopt;
   }
+  std::string_view resolved_scope = first->scope;
+  std::string_view resolved_field = first->field;
+  EspComparisonType resolved_cmp = first->untyped_cmp;
   for (std::size_t i = 1; i < node.children.size(); ++i) {
     const auto next =
         ValidateHomogeneousFilterCtor(node.children[i], effective_scope);
     if (!next || next->ctor != first->ctor) {
       return std::nullopt;
     }
-    if (!first->scope.empty() && !next->scope.empty() &&
-        !EqualsIdentifierNormalized(first->scope, next->scope)) {
-      return std::nullopt;
-    }
-    if (first->ctor == kFilterCtorUntyped) {
-      if (!first->field.empty() && !next->field.empty() &&
-          !EqualsIdentifierNormalized(first->field, next->field)) {
+    if (!next->scope.empty()) {
+      if (resolved_scope.empty()) {
+        resolved_scope = next->scope;
+      } else if (!EqualsIdentifierNormalized(resolved_scope, next->scope)) {
         return std::nullopt;
       }
-      if (first->untyped_cmp != EspComparisonType::None &&
-          next->untyped_cmp != EspComparisonType::None &&
-          first->untyped_cmp != next->untyped_cmp) {
-        return std::nullopt;
+    }
+    if (first->ctor == kFilterCtorUntyped) {
+      if (!next->field.empty()) {
+        if (resolved_field.empty()) {
+          resolved_field = next->field;
+        } else if (!EqualsIdentifierNormalized(resolved_field, next->field)) {
+          return std::nullopt;
+        }
+      }
+      if (next->untyped_cmp != EspComparisonType::None) {
+        if (resolved_cmp == EspComparisonType::None) {
+          resolved_cmp = next->untyped_cmp;
+        } else if (resolved_cmp != next->untyped_cmp) {
+          return std::nullopt;
+        }
       }
     }
   }
   return HomogeneousFilterTarget{
       first->ctor,
-      !first->field.empty() ? first->field : std::string_view{},
-      !first->scope.empty() ? first->scope : effective_scope,
-      first->untyped_cmp};
+      resolved_field,
+      !resolved_scope.empty() ? resolved_scope : effective_scope,
+      resolved_cmp};
 }
 
 [[nodiscard]] inline std::size_t FilterRuleOffset(
@@ -617,16 +628,34 @@ ResolveParentChainSlotForCtor(const EventSchemaEntry& schema, std::int32_t ctor,
   }
 
   if (!IsActorScope(scope)) {
+    const bool wants_requestor_thread_token =
+        kind == "token" &&
+        (EqualsIdentifierNormalized(scope, "requestorthreadtoken") ||
+         EqualsIdentifierNormalized(scope, "requestorthread"));
+    const bool wants_target_thread_token =
+        kind == "token" && EqualsIdentifierNormalized(scope, "targetthread");
     for (const ObjectSlotSpec& slot : schema->object_slots) {
-      if (slot.kind != kind) {
-        continue;
+      if (wants_requestor_thread_token) {
+        if (slot.kind != "thread-token" ||
+            !EqualsIdentifierNormalized(slot.scope, "requestor")) {
+          continue;
+        }
+      } else if (wants_target_thread_token) {
+        if (slot.kind != "thread-token" ||
+            !EqualsIdentifierNormalized(slot.scope, "target-thread")) {
+          continue;
+        }
+      } else {
+        if (slot.kind != kind) {
+          continue;
+        }
+        if (!scope.empty() && !EqualsIdentifierNormalized(scope, "target") &&
+            !EqualsIdentifierNormalized(scope, slot.scope)) {
+          continue;
+        }
       }
       if (slot.completion_only && !allow_completion_only &&
           !EqualsIdentifierNormalized(scope, "result")) {
-        continue;
-      }
-      if (!scope.empty() && !EqualsIdentifierNormalized(scope, "target") &&
-          !EqualsIdentifierNormalized(scope, slot.scope)) {
         continue;
       }
       return &slot;
@@ -677,26 +706,51 @@ ResolveParentChainObjectTarget(std::uint32_t event_type,
                                        allow_completion_only);
 }
 
-// Extracts effective parent-chain attributes (parentFlags, parentDepth) and
-// objectFlags from a filter tree, descending into combinator children when the
-// combinator root itself does not carry them (G-01 / #7 Defect 4).
-inline void CollectTreeConfigAttrs(
+// Extracts effective parent-chain attributes (parentFlags, parentDepth),
+// objectFlags, and optional processFlags from a filter tree, descending into
+// combinator children when the combinator root itself does not carry them
+// (G-01 / #7 Defect 4). Returns false if any two nodes in the tree specify
+// conflicting values.
+[[nodiscard]] inline bool CollectTreeConfigAttrs(
     const model::FilterNode& node, std::optional<std::uint32_t>& out_obj_flags,
     std::optional<std::uint32_t>& out_parent_flags,
-    std::optional<std::uint32_t>& out_parent_depth) noexcept {
-  if (!out_obj_flags.has_value() && node.objectFlags.has_value()) {
-    out_obj_flags = node.objectFlags;
+    std::optional<std::uint32_t>& out_parent_depth,
+    std::optional<std::uint32_t>* out_proc_flags = nullptr) noexcept {
+  if (node.objectFlags.has_value()) {
+    if (!out_obj_flags.has_value()) {
+      out_obj_flags = node.objectFlags;
+    } else if (*out_obj_flags != *node.objectFlags) {
+      return false;
+    }
   }
-  if (!out_parent_flags.has_value() && node.parentFlags.has_value()) {
-    out_parent_flags = node.parentFlags;
+  if (out_proc_flags != nullptr && node.processFlags.has_value()) {
+    if (!out_proc_flags->has_value()) {
+      *out_proc_flags = node.processFlags;
+    } else if (**out_proc_flags != *node.processFlags) {
+      return false;
+    }
   }
-  if (!out_parent_depth.has_value() && node.parentDepth.has_value()) {
-    out_parent_depth = node.parentDepth;
+  if (node.parentFlags.has_value()) {
+    if (!out_parent_flags.has_value()) {
+      out_parent_flags = node.parentFlags;
+    } else if (*out_parent_flags != *node.parentFlags) {
+      return false;
+    }
+  }
+  if (node.parentDepth.has_value()) {
+    if (!out_parent_depth.has_value()) {
+      out_parent_depth = node.parentDepth;
+    } else if (*out_parent_depth != *node.parentDepth) {
+      return false;
+    }
   }
   for (const model::FilterNode& child : node.children) {
-    CollectTreeConfigAttrs(child, out_obj_flags, out_parent_flags,
-                           out_parent_depth);
+    if (!CollectTreeConfigAttrs(child, out_obj_flags, out_parent_flags,
+                                out_parent_depth, out_proc_flags)) {
+      return false;
+    }
   }
+  return true;
 }
 
 }  // namespace esptool::esp

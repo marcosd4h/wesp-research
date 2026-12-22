@@ -252,3 +252,70 @@ TEST_CASE("FormatQueueNotification and FormatQueueNotificationJson emit extended
   CHECK(json.find("\"CertificateThumbprint\":\"size=2 hex=fedc\"") !=
         std::string::npos);
 }
+
+TEST_CASE("CA-M24/CA-L06: DecodeNotificationKeys uses exact role equality and FormatQueueNotificationJson fallback includes queue_id/rule_id") {
+  using namespace esptool::esp;
+
+  // Build ObDuplicateHandle where target_process_dest has PID=9999 and
+  // target_process has PID=4321; exact role matching must select 4321, and
+  // target_process.parent[1] must not masquerade as target_process.
+  EspPropertyRaw dest_pid{6, static_cast<std::uint32_t>(EspVariantType::Uint32),
+                          9999u};
+  EspPropertyRaw parent_pid{6, static_cast<std::uint32_t>(EspVariantType::Uint32),
+                            7777u};
+  EspPropertyRaw req_pid{6, static_cast<std::uint32_t>(EspVariantType::Uint32),
+                         4321u};
+  EspProcessInfoRaw parent_proc{};
+  parent_proc.object_info.property_query = {1u, 0u, &parent_pid};
+
+  EspObDuplicateHandleParametersRaw params{};
+  params.target_object_type = 2u;  // Process
+  params.target_object.process.parent_process_info = &parent_proc;
+  params.target_process.object_info.property_query = {1u, 0u, &dest_pid};
+  params.source_process.object_info.property_query = {1u, 0u, &req_pid};
+
+  // Make current_process have PID=5555; target_process itself has no PID, so
+  // neither target_process.parent[1] nor target_process_dest should steal
+  // the preferred target_process slot.
+  EspPropertyRaw target_pid{6, static_cast<std::uint32_t>(EspVariantType::Uint32),
+                            2222u};
+  params.target_object.process.object_info.property_query = {1u, 0u, &target_pid};
+
+  EspNotificationDataV1Raw data{};
+  data.event_id = 100;
+  data.rule_action = 1;
+  data.event_type = kEventObDuplicateHandle;
+  data.event_parameters = &params;
+
+  EspEventNotificationRaw notif{};
+  notif.version = kEventNotificationVersion1;
+  notif.notification_data = &data;
+
+  NotificationKeys keys{};
+  REQUIRE(DecodeNotificationKeys(reinterpret_cast<const std::byte*>(&notif),
+                                 keys));
+  CHECK(keys.pid == 2222u);
+
+  // Now omit target_process PID on FoCreate while target_process.parent[1] has
+  // PID=7777 and requestor_process has PID=4321: requestor_process must win
+  // over target_process.parent[1]!
+  EspProcessCreateParametersRaw pc{};
+  pc.process.parent_process_info = &parent_proc;
+  EspPropertyRaw actor_pid{6, static_cast<std::uint32_t>(EspVariantType::Uint32),
+                           4321u};
+  data.event_type = kEventProcessCreate;
+  data.event_parameters = &pc;
+  data.current_process.object_info.property_query = {1u, 0u, &actor_pid};
+  REQUIRE(DecodeNotificationKeys(reinterpret_cast<const std::byte*>(&notif),
+                                 keys));
+  // target_process has no PID, so pass 1 does NOT match target_process.parent[1]
+  // (it falls through to general pass 3 where current_process precedes
+  // target_process.parent[1] in object_slots).
+  CHECK(keys.pid == 4321u);
+
+  // CA-L06: decode-failure fallback must include queue_id and rule_id keys.
+  const std::string fallback_json = FormatQueueNotificationJson(nullptr, 5);
+  CHECK(fallback_json.find("\"queue_id\":") != std::string::npos);
+  CHECK(fallback_json.find("\"rule_id\":") != std::string::npos);
+  CHECK(fallback_json.find("\"index\":5") != std::string::npos);
+}

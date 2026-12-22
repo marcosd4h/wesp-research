@@ -572,3 +572,70 @@ TEST_CASE("RuleParser parses parent-chain, objectFlags, div/mod context-write, E
                R"(</rule>)"),
            "parentFlags");
 }
+
+TEST_CASE("CA-M18/CA-M20/CA-L09: strict XML allowlists, nesting, entry ambiguity, unsigned property, ecpGuid, objectFlags, lifetime aliases, and Id property aliases") {
+  // CA-M18: unknown attribute and unknown element fail closed.
+  MustFail(Doc(R"(<rule name="r" event="ProcessCreate" bogusAttr="1"/>)"),
+           "unknown attribute 'bogusattr'");
+  MustFail(Doc(R"(<rule name="r" event="ProcessCreate"><filter type="process" property="6" opName="eq" value="4"/></rule>)"),
+           "unknown attribute 'opname'");
+  MustFail(Doc(R"(<rule name="r" event="ProcessCreate"><filters/></rule>)"),
+           "unknown XML element <filters>");
+
+  // CA-M18: nested <collection>, children inside leaf <filter>, and <entry value="a">b</entry>.
+  MustFail(Doc(R"(<collections><collection name="a"><collection name="b"/></collection></collections>)"),
+           "<collection> cannot be nested");
+  MustFail(Doc(R"(<rule name="r" event="ProcessCreate"><filter type="process" property="6" op="eq" value="4"><query kind="process" properties="6"/></filter></rule>)"),
+           "<filter> cannot contain child element <query>");
+  MustFail(Doc(R"(<collections><collection name="c"><entry value="foo">bar</entry></collection></collections>)"),
+           "cannot specify both value attribute and element text");
+
+  // CA-M20: negative property="-1", invalid ecpGuid, invalid objectFlags, invalid open="bogus".
+  MustFail(Doc(R"(<rule name="r" event="ProcessCreate"><filter type="process" property="-1" op="eq" value="4"/></rule>)"),
+           "filter property is not a number");
+  MustFail(Doc(R"(<rule name="r" event="FoCreate"><filter type="0" field="EcpList" ecpGuid="not-a-guid"/></rule>)"),
+           "ecpGuid is not a valid GUID");
+  MustFail(Doc(R"(<rule name="r" event="FoCreate"><include-value field="EcpList" ecpGuid="bad-guid"/></rule>)"),
+           "ecpGuid is not a valid GUID");
+  MustFail(Doc(R"(<rule name="r" event="ProcessCreate"><filter type="process" objectFlags="0x20" property="6" op="eq" value="4"/></rule>)"),
+           "objectFlags");
+  MustFail(Doc(R"(<rule name="r" event="ProcessCreate"><filter type="process" objectFlags="0x18" property="6" op="eq" value="4"/></rule>)"),
+           "objectFlags");
+  MustFail(Doc(R"(<collections><collection name="c" open="bogus"/></collections>)"),
+           "collection open must be true or false");
+
+  // CA-M20: client_session / boot_session accepted consistently across <context-write> and <collection>.
+  const auto lt_ok = MustOk(Doc(
+      R"(<collections><collection name="c1" lifetime="client_session"/><collection name="c2" lifetime="boot_session"/></collections>)"
+      R"(<rule name="r" event="ProcessCreate" action="no-notify">)"
+      R"(<context-write target="client" key="1" lifetime="client_session" value="1"/>)"
+      R"(<context-write target="client" key="2" lifetime="boot_session" value="2"/>)"
+      R"(</rule>)"));
+  REQUIRE(lt_ok.document.collections.size() == 2);
+  CHECK(lt_ok.document.collections[0].lifetime == 1u);
+  CHECK(lt_ok.document.collections[1].lifetime == 2u);
+  REQUIRE(lt_ok.document.rules[0].contextWrites.size() == 2);
+  CHECK(lt_ok.document.rules[0].contextWrites[0].lifetime == 1u);
+  CHECK(lt_ok.document.rules[0].contextWrites[1].lifetime == 2u);
+
+  // CA-M20 / BUG-12: Id / ProcessId -> Process:6, Id / ThreadId -> Thread:1.
+  CHECK(esptool::esp::ResolvePropertyByName(esptool::esp::kFilterCtorProcess, "Id") == 6u);
+  CHECK(esptool::esp::ResolvePropertyByName(esptool::esp::kFilterCtorProcess, "ProcessId") == 6u);
+  CHECK(esptool::esp::ResolvePropertyByName(esptool::esp::kFilterCtorThread, "Id") == 1u);
+  CHECK(esptool::esp::ResolvePropertyByName(esptool::esp::kFilterCtorThread, "ThreadId") == 1u);
+  const auto id_alias = MustOk(Doc(
+      R"(<rule name="r" event="ProcessCreate" action="notify">)"
+      R"(<query kind="process" properties="Id,ImageFileNtPath"/>)"
+      R"(<query kind="thread" properties="Id,ThreadId"/>)"
+      R"(</rule>)"));
+  CHECK(id_alias.document.rules[0].queries[0].properties[0] == 6u);
+  CHECK(id_alias.document.rules[0].queries[1].properties[0] == 1u);
+  CHECK(id_alias.document.rules[0].queries[1].properties[1] == 1u);
+
+  // CA-L09: malformed XML includes line number; <bind-property> rejects field+property and misplaced lengthKey.
+  MustFail("<esptool>\n<rule", "(line ");
+  MustFail(Doc(R"(<rule name="r" event="FoRead"><bind-property target="process" field="ReadRange" property="6" key="1"/></rule>)"),
+           "cannot specify both field and property");
+  MustFail(Doc(R"(<rule name="r" event="FoRead"><bind-property target="process" property="6" key="1" lengthKey="2"/></rule>)"),
+           "lengthKey requires field");
+}

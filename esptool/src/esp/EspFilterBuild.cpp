@@ -220,8 +220,11 @@ EspResult EspSession::CreateLeafFilter(const model::FilterNode& node,
     }
   }
   if (node.type == 0 &&
-      node.comparandType ==
-          static_cast<std::uint32_t>(EspComparisonType::ContextKey)) {
+      (node.comparandType ==
+           static_cast<std::uint32_t>(EspComparisonType::ContextKey) ||
+       (node.comparandType == 0u &&
+        node.comparand ==
+            static_cast<std::int32_t>(EspComparisonType::ContextKey)))) {
     return kNotImplemented;
   }
 

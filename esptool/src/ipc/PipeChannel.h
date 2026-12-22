@@ -17,6 +17,7 @@
 namespace esptool::ipc {
 
 inline constexpr std::uint32_t kStructuredRequestFlag = 0x80000000u;
+inline constexpr std::size_t kMaxFrameBytes = 4 * 1024 * 1024;
 
 // Request kinds exchanged between the standalone client and ProtectedService.
 enum class RequestKind : std::uint32_t {

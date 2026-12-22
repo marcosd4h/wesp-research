@@ -1,4 +1,4 @@
-// Name table for this tool's 19 EspResult values. Unknown codes stringify
+// Name table for this tool's 20 EspResult values. Unknown codes stringify
 // as the word "HRESULT". Succeeded() is the sign bit only: kIoPending is
 // Failed here; any pending-as-ok rewrite lives in the caller.
 
@@ -19,6 +19,7 @@ struct ResultName {
 
 constexpr auto kResultNames = std::to_array<ResultName>({
     {kOk, "S_OK"},
+    {kNotImplemented, "E_NOTIMPL"},
     {kFail, "E_FAIL"},
     {kAccessDenied, "E_ACCESSDENIED"},
     {kOutOfMemory, "E_OUTOFMEMORY"},

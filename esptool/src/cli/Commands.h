@@ -29,6 +29,10 @@ struct CommandEnvironment {
   using ServiceForegroundFn =
       std::function<int(const std::wstring& pipe_name,
                         const std::wstring& dll_path, bool provision)>;
+  using ServiceForegroundTimedFn =
+      std::function<int(const std::wstring& pipe_name,
+                        const std::wstring& dll_path, bool provision,
+                        std::uint32_t duration_ms)>;
 
   ProvisioningProbeFn provisioning_probe;
   SameImageLaunchFn launch_worker;
@@ -36,6 +40,7 @@ struct CommandEnvironment {
   ProcessPrepareFn prepare_process;
   RequireTcbFn require_tcb;
   ServiceForegroundFn service_foreground;
+  ServiceForegroundTimedFn service_foreground_timed;
 };
 
 // Queries the active process token, PPL state, and code-integrity options.

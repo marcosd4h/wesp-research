@@ -111,7 +111,7 @@ TEST_CASE("ReadPod and NotifyRead* fail on null base, out, or readable") {
 
   CHECK_FALSE(NotifyReadPtr(nullptr, 0, &ptr, NotifyAlwaysReadable));
   CHECK_FALSE(NotifyReadPtr(base, 0, &ptr, nullptr));
-  CHECK_FALSE(NotifyReadPtr(base, 0, nullptr, NeverReadable));
+  CHECK_FALSE(NotifyReadPtr(base, 0, nullptr, NotifyAlwaysReadable));
 }
 
 TEST_CASE("NotifyReadPtr writes bit_cast of the stored uint64") {

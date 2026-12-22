@@ -115,3 +115,52 @@ TEST_CASE("PropertyCeiling and LeafPayload cover all 142 filterable properties p
   CHECK(ESP_PROCESS_PROPERTY_ID_CONTEXT_KEY(42) == (0x80000000u | 42u));
   CHECK(ESP_TOKEN_PROPERTY_ID_CONTEXT_KEY(0x7FFFFFFFu) == 0xFFFFFFFFu);
 }
+
+TEST_CASE("ET-15: Public Esp::FilterType codes map cleanly to distinct espclient.dll Rust FFI codes") {
+  using namespace esptool::esp;
+
+  // Verify the exact public Esp::FilterType -> Rust FFI permutation observed
+  // in Esp::Details::CreateFilterInternal: {1->3, 3->1, 6->7, 7->8, 8->6}.
+  CHECK(EspFilterTypeToFfiCode(kEspFilterTypeUntyped) == kFfiFilterUntyped);
+  CHECK(EspFilterTypeToFfiCode(kEspFilterTypeClient) == kFfiFilterClient);
+  CHECK(EspFilterTypeToFfiCode(kEspFilterTypeEvent) == kFfiFilterEvent);
+  CHECK(EspFilterTypeToFfiCode(kEspFilterTypeFile) == kFfiFilterFile);
+  CHECK(EspFilterTypeToFfiCode(kEspFilterTypeFileObject) ==
+        kFfiFilterFileObject);
+  CHECK(EspFilterTypeToFfiCode(kEspFilterTypeFileStream) ==
+        kFfiFilterFileStream);
+  CHECK(EspFilterTypeToFfiCode(kEspFilterTypeProcess) == kFfiFilterProcess);
+  CHECK(EspFilterTypeToFfiCode(kEspFilterTypeToken) == kFfiFilterToken);
+
+  // Every typed property schema entry must carry a valid non-untyped Rust FFI
+  // code with zero collision on kFfiFilterUntyped (3), and all entries for the
+  // same constructor must agree on the exact Rust FFI code.
+  for (const PropertySchema& entry : kPropertySchemas) {
+    CHECK(entry.ffi_filter_code != kFfiFilterUntyped);
+    CHECK(entry.ffi_filter_code >= 1u);
+    CHECK(entry.ffi_filter_code <= kFfiFilterToken);
+    CHECK(entry.ffi_filter_code != 13u);  // Unexported NetworkConnection gap
+  }
+
+  // Verify the 4 permuted families plus representative identity families:
+  REQUIRE(FindPropertySchema(kFilterCtorEvent, 1) != nullptr);
+  CHECK(FindPropertySchema(kFilterCtorEvent, 1)->ffi_filter_code == 1u);
+  REQUIRE(FindPropertySchema(kFilterCtorClient, 1) != nullptr);
+  CHECK(FindPropertySchema(kFilterCtorClient, 1)->ffi_filter_code == 2u);
+  REQUIRE(FindPropertySchema(kFilterCtorFileStream, 1) != nullptr);
+  CHECK(FindPropertySchema(kFilterCtorFileStream, 1)->ffi_filter_code == 6u);
+  REQUIRE(FindPropertySchema(kFilterCtorFile, 1) != nullptr);
+  CHECK(FindPropertySchema(kFilterCtorFile, 1)->ffi_filter_code == 7u);
+  REQUIRE(FindPropertySchema(kFilterCtorFileObject, 1) != nullptr);
+  CHECK(FindPropertySchema(kFilterCtorFileObject, 1)->ffi_filter_code == 8u);
+  REQUIRE(FindPropertySchema(kFilterCtorVolume, 1) != nullptr);
+  CHECK(FindPropertySchema(kFilterCtorVolume, 1)->ffi_filter_code == 9u);
+  REQUIRE(FindPropertySchema(kFilterCtorPipe, 1) != nullptr);
+  CHECK(FindPropertySchema(kFilterCtorPipe, 1)->ffi_filter_code == 16u);
+  REQUIRE(FindPropertySchema(kFilterCtorMailslot, 1) != nullptr);
+  CHECK(FindPropertySchema(kFilterCtorMailslot, 1)->ffi_filter_code == 17u);
+  REQUIRE(FindPropertySchema(kFilterCtorKtm, 1) != nullptr);
+  CHECK(FindPropertySchema(kFilterCtorKtm, 1)->ffi_filter_code == 15u);
+  REQUIRE(FindPropertySchema(kFilterCtorToken, 2) != nullptr);
+  CHECK(FindPropertySchema(kFilterCtorToken, 2)->ffi_filter_code == 18u);
+}

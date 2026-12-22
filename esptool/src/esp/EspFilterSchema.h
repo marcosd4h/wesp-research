@@ -29,18 +29,38 @@ constexpr std::int32_t kFilterCtorMailslot = 15;
 constexpr std::int32_t kFilterCtorKtm = 16;
 constexpr std::int32_t kFilterCtorMax = 16;
 
-// Internal espclient.dll CreateFilterInternal / EspRsIsPropertyTypeSupported
-// FFI type codes (note: 13 is an unused gap between RegistryKeyObject=12 and
-// Desktop=14; untyped EspCreateFilter uses FFI code 3 with PropertyId == 0,
-// while typed EspCreateEventFilter also dispatches code 3 with PropertyId 1..3).
+// Public espclient.dll Esp::FilterType enum passed by EspCreate*Filter into
+// Esp::Details::CreateFilterInternal (note: 13 is an unexported gap for
+// NetworkConnection between RegistryKeyObject=12 and Desktop=14).
+constexpr std::uint32_t kEspFilterTypeUntyped = 1;
+constexpr std::uint32_t kEspFilterTypeClient = 2;
+constexpr std::uint32_t kEspFilterTypeEvent = 3;
+constexpr std::uint32_t kEspFilterTypeThread = 4;
+constexpr std::uint32_t kEspFilterTypeProcess = 5;
+constexpr std::uint32_t kEspFilterTypeFile = 6;
+constexpr std::uint32_t kEspFilterTypeFileObject = 7;
+constexpr std::uint32_t kEspFilterTypeFileStream = 8;
+constexpr std::uint32_t kEspFilterTypeVolume = 9;
+constexpr std::uint32_t kEspFilterTypeDisk = 10;
+constexpr std::uint32_t kEspFilterTypeRegistryKey = 11;
+constexpr std::uint32_t kEspFilterTypeRegistryKeyObject = 12;
+constexpr std::uint32_t kEspFilterTypeDesktop = 14;
+constexpr std::uint32_t kEspFilterTypeKtmTransaction = 15;
+constexpr std::uint32_t kEspFilterTypePipe = 16;
+constexpr std::uint32_t kEspFilterTypeMailslot = 17;
+constexpr std::uint32_t kEspFilterTypeToken = 18;
+
+// Internal espclient.dll Rust FFI filter kinds passed to EspRsCreateFilter
+// after Esp::Details::CreateFilterInternal applies the permutation
+// {1->3, 3->1, 6->7, 7->8, 8->6} (all other IDs map identically).
+constexpr std::uint32_t kFfiFilterEvent = 1;
 constexpr std::uint32_t kFfiFilterClient = 2;
 constexpr std::uint32_t kFfiFilterUntyped = 3;
-constexpr std::uint32_t kFfiFilterEvent = 3;
 constexpr std::uint32_t kFfiFilterThread = 4;
 constexpr std::uint32_t kFfiFilterProcess = 5;
-constexpr std::uint32_t kFfiFilterFile = 6;
-constexpr std::uint32_t kFfiFilterFileObject = 7;
-constexpr std::uint32_t kFfiFilterFileStream = 8;
+constexpr std::uint32_t kFfiFilterFileStream = 6;
+constexpr std::uint32_t kFfiFilterFile = 7;
+constexpr std::uint32_t kFfiFilterFileObject = 8;
 constexpr std::uint32_t kFfiFilterVolume = 9;
 constexpr std::uint32_t kFfiFilterDisk = 10;
 constexpr std::uint32_t kFfiFilterRegistryKey = 11;
@@ -50,6 +70,35 @@ constexpr std::uint32_t kFfiFilterKtmTransaction = 15;
 constexpr std::uint32_t kFfiFilterPipe = 16;
 constexpr std::uint32_t kFfiFilterMailslot = 17;
 constexpr std::uint32_t kFfiFilterToken = 18;
+
+[[nodiscard]] constexpr std::uint32_t EspFilterTypeToFfiCode(
+    std::uint32_t filter_type) noexcept {
+  switch (filter_type) {
+    case kEspFilterTypeUntyped:
+      return kFfiFilterUntyped;
+    case kEspFilterTypeEvent:
+      return kFfiFilterEvent;
+    case kEspFilterTypeFile:
+      return kFfiFilterFile;
+    case kEspFilterTypeFileObject:
+      return kFfiFilterFileObject;
+    case kEspFilterTypeFileStream:
+      return kFfiFilterFileStream;
+    default:
+      return filter_type;
+  }
+}
+
+static_assert(EspFilterTypeToFfiCode(kEspFilterTypeUntyped) == 3u,
+              "EspCreateFilter (FilterType 1) maps to Rust FFI 3");
+static_assert(EspFilterTypeToFfiCode(kEspFilterTypeEvent) == 1u,
+              "EspCreateEventFilter (FilterType 3) maps to Rust FFI 1");
+static_assert(EspFilterTypeToFfiCode(kEspFilterTypeFile) == 7u,
+              "EspCreateFileFilter (FilterType 6) maps to Rust FFI 7");
+static_assert(EspFilterTypeToFfiCode(kEspFilterTypeFileObject) == 8u,
+              "EspCreateFileObjectFilter (FilterType 7) maps to Rust FFI 8");
+static_assert(EspFilterTypeToFfiCode(kEspFilterTypeFileStream) == 6u,
+              "EspCreateFileStreamFilter (FilterType 8) maps to Rust FFI 6");
 
 // Official ESP_COMPARISON_TYPE discriminants (1..18; 0 = NONE is invalid).
 enum class EspComparisonType : std::uint32_t {
@@ -266,7 +315,7 @@ inline constexpr std::array<PropertySchemaEntry, 143> kPropertySchemas{{
      "DEVICE_FLAGS", "deviceFlags", 5, EspComparisonType::Integer, true, true,
      false, false},
 
-    // Event (ctor 4, FFI 3): 3 properties
+    // Event (ctor 4, FilterType 3 -> Rust FFI 1): 3 properties
     {kFilterCtorEvent, kFfiFilterEvent, 1,
      "ESP_EVENT_PROPERTY_ID_PREVIOUS_MODE_IS_KERNEL_MODE",
      "PREVIOUS_MODE_IS_KERNEL_MODE", "previousModeIsKernelMode", 2,
@@ -278,7 +327,7 @@ inline constexpr std::array<PropertySchemaEntry, 143> kPropertySchemas{{
      "EVENT_TIME", "eventTime", 10, EspComparisonType::Integer, true, true,
      false, false},
 
-    // File (ctor 5, FFI 6): 18 properties
+    // File (ctor 5, FilterType 6 -> Rust FFI 7): 18 properties
     {kFilterCtorFile, kFfiFilterFile, 1, "ESP_FILE_PROPERTY_ID_FILE_ID_128",
      "FILE_ID_128", "fileId128", 12, EspComparisonType::Binary, true, true,
      false, false},
@@ -337,7 +386,7 @@ inline constexpr std::array<PropertySchemaEntry, 143> kPropertySchemas{{
     {kFilterCtorFile, kFfiFilterFile, 18, "ESP_FILE_PROPERTY_ID_USN", "USN",
      "usn", 13, EspComparisonType::Integer, true, true, false, false},
 
-    // FileObject (ctor 6, FFI 7): 28 properties
+    // FileObject (ctor 6, FilterType 7 -> Rust FFI 8): 28 properties
     {kFilterCtorFileObject, kFfiFilterFileObject, 1,
      "ESP_FILE_OBJECT_PROPERTY_ID_NORMALIZED_NT_PATH", "NORMALIZED_NT_PATH",
      "normalizedNtPath", 8, EspComparisonType::String, true, true, false,
@@ -434,7 +483,7 @@ inline constexpr std::array<PropertySchemaEntry, 143> kPropertySchemas{{
      "targetObjectType", 32, EspComparisonType::Integer, true, true, false,
      false},
 
-    // FileStream (ctor 7, FFI 8): 4 properties
+    // FileStream (ctor 7, FilterType 8 -> Rust FFI 6): 4 properties
     {kFilterCtorFileStream, kFfiFilterFileStream, 1,
      "ESP_FILE_STREAM_PROPERTY_ID_NAME", "NAME", "name", 8,
      EspComparisonType::String, true, true, false, false},
@@ -829,6 +878,16 @@ static_assert(FindPropertySchema(kFilterCtorThread, 4)->suffix ==
         EqualsIdentifierNormalized(name, entry.alias)) {
       return entry.property_id;
     }
+  }
+  if (ctor == kFilterCtorProcess &&
+      (EqualsIdentifierNormalized(name, "id") ||
+       EqualsIdentifierNormalized(name, "processid"))) {
+    return 6u;
+  }
+  if (ctor == kFilterCtorThread &&
+      (EqualsIdentifierNormalized(name, "id") ||
+       EqualsIdentifierNormalized(name, "threadid"))) {
+    return 1u;
   }
   return std::nullopt;
 }

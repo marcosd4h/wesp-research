@@ -470,6 +470,7 @@ struct DecodedCollectionEntry {
   std::int64_t signed_integer_value = 0;
   std::string string_value;
   std::vector<std::uint8_t> binary_value;
+  std::uint32_t total_byte_length = 0;
   std::string formatted_value;
   std::string json_value;
 };
@@ -481,6 +482,7 @@ struct DecodedContextKeyEntry {
   std::uint64_t u64_value = 0;
   std::string string_value;
   std::vector<std::uint8_t> binary_value;
+  std::uint32_t total_byte_length = 0;
   std::string formatted_value;
   std::string json_value;
 };

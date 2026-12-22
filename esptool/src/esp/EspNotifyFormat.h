@@ -39,6 +39,9 @@ struct NotificationKeys {
   std::vector<NotificationParamField> param_fields;
 };
 
+[[nodiscard]] bool IsCommittedReadable(const std::byte* pointer,
+                                       std::size_t size) noexcept;
+
 [[nodiscard]] std::string_view EventFamilyName(
     std::uint32_t event_type) noexcept;
 [[nodiscard]] std::string_view EventTypePascalName(

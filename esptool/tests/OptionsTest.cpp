@@ -864,5 +864,84 @@ TEST_CASE("G-16/G-17/G-18/G-20: ParseOptions and Usage cover context, collection
     CHECK(ipc_block.find("enable-rule") != std::string::npos);
     CHECK(ipc_block.find("disable-rule") != std::string::npos);
     CHECK(ipc_block.find("delete-rule") != std::string::npos);
+    // CA-L12: Usage() documents --raw-exit.
+    CHECK(usage.find("--raw-exit") != std::string::npos);
+  }
+}
+
+TEST_CASE("CA-H06, CA-H19(4), CA-M13: Bool flag value parsing, --clear-attribute trust plan, and retail MVI gate") {
+  using esptool::cli::EvaluateTrustPlan;
+  using esptool::cli::ProvisioningContext;
+  using esptool::cli::TrustPlan;
+  using esptool::cli::ValidateRetailMviGate;
+
+  // CA-H06: explicit =false/=0 disables bool flags; =true/=1 enables; invalid rejected.
+  {
+    const Options f1 =
+        MustParse({L"status", L"--json=false", L"--iocp=0", L"--worker=false"});
+    CHECK_FALSE(f1.json);
+    CHECK_FALSE(f1.iocp);
+    CHECK_FALSE(f1.worker);
+
+    const Options t1 = MustParse({L"status", L"--json=true", L"--iocp=1"});
+    CHECK(t1.json);
+    CHECK(t1.iocp);
+
+    const Options override_off = MustParse({L"status", L"--json", L"--json=0"});
+    CHECK_FALSE(override_off.json);
+
+    MustReject({L"status", L"--json=bogus"}, "invalid value for --json: bogus");
+    MustReject({L"monitor", L"--iocp=no"}, "invalid value for --iocp: no");
+    MustReject({L"status", L"-v=maybe"}, "invalid value for -v: maybe");
+    MustReject({L"status", L"--worker=2"}, "invalid value for --worker: 2");
+  }
+
+  // CA-M13(a): --force-provision --permission none is contradictory and rejected.
+  MustReject({L"connect", L"--force-provision", L"--permission", L"none"},
+             "cannot specify both --force-provision and --permission none");
+
+  // CA-H19(4): --clear-attribute forces child_required and re-stamps when paired with --permission.
+  {
+    Options clear_only = MustParse({L"connect", L"--clear-attribute"});
+    ProvisioningContext ctx;
+    ctx.test_signing = true;
+    ctx.is_ppl = false;
+    ctx.attribute_present = false;
+    TrustPlan plan;
+    std::string err;
+    REQUIRE(EvaluateTrustPlan(clear_only, ctx, plan, err));
+    CHECK(plan.child_required);
+
+    Options clear_and_stamp = MustParse(
+        {L"connect", L"--clear-attribute", L"--permission", L"full"});
+    ProvisioningContext retail_existing;
+    retail_existing.test_signing = false;
+    retail_existing.is_ppl = false;
+    retail_existing.attribute_present = true;
+    retail_existing.attribute_permission = esptool::ppl::kWespPermissionFull;
+    REQUIRE(EvaluateTrustPlan(clear_and_stamp, retail_existing, plan, err));
+    CHECK(plan.stamp_needed);
+    CHECK(plan.child_required);
+  }
+
+  // CA-M13(b): Retail MVI gate sees inherited attribute_permission==2 under --permission none.
+  {
+    ProvisioningContext retail_has_full;
+    retail_has_full.test_signing = false;
+    retail_has_full.is_ppl = false;
+    retail_has_full.attribute_present = true;
+    retail_has_full.attribute_permission = esptool::ppl::kWespPermissionFull;
+    retail_has_full.probe_ok = true;
+
+    Options none_no_mvi = MustParse({L"connect", L"--permission", L"none"});
+    TrustPlan plan;
+    std::string err;
+    REQUIRE(EvaluateTrustPlan(none_no_mvi, retail_has_full, plan, err));
+    CHECK_FALSE(ValidateRetailMviGate(none_no_mvi, retail_has_full, plan, err));
+
+    Options none_with_mvi =
+        MustParse({L"connect", L"--permission", L"none", L"--mvi-guid"});
+    REQUIRE(EvaluateTrustPlan(none_with_mvi, retail_has_full, plan, err));
+    CHECK(ValidateRetailMviGate(none_with_mvi, retail_has_full, plan, err));
   }
 }

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstddef>
@@ -63,14 +64,300 @@ void EmitJsonEnvelope(JsonWriter& jw) {
   std::printf("%s\n", jw.Str().c_str());
 }
 
+void EmitJsonError(std::string_view command, esp::EspResult hr,
+                   std::string_view message, std::string_view usage_text = {}) {
+  JsonWriter jw;
+  jw.BeginEnvelope(false, command, hr);
+  jw.Key("error").String(message);
+  if (!usage_text.empty()) {
+    jw.Key("usage").String(usage_text);
+  }
+  jw.EndEnvelope();
+  EmitJsonEnvelope(jw);
+}
+
 [[nodiscard]] int Fail(const std::string& message) {
   std::fprintf(stderr, "%s\n", message.c_str());
+  return kExitRuntimeError;
+}
+
+[[nodiscard]] int Fail(const Options& options, const std::string& message,
+                       esp::EspResult hr = esp::kFail) {
+  std::fprintf(stderr, "%s\n", message.c_str());
+  if (options.json) {
+    EmitJsonError(options.command, hr, message);
+  }
   return kExitRuntimeError;
 }
 
 [[nodiscard]] int FailUsage(const std::string& message) {
   std::fprintf(stderr, "%s\n", message.c_str());
   return kExitInvalidArgs;
+}
+
+[[nodiscard]] int FailUsage(const Options& options,
+                            const std::string& message) {
+  std::fprintf(stderr, "%s\n", message.c_str());
+  if (options.json) {
+    EmitJsonError(options.command, esp::kInvalidArg, message);
+  }
+  return kExitInvalidArgs;
+}
+
+[[nodiscard]] std::string ResolveLoadedDllPathUtf8(const esp::EspApi& api) {
+  const std::wstring raw = api.LoadedPath();
+  if (api.IsLoaded() && !raw.empty() &&
+      raw.find_first_of(L"\\/") == std::wstring::npos) {
+    const HMODULE mod = GetModuleHandleW(raw.c_str());
+    if (mod != nullptr) {
+      std::wstring buf(MAX_PATH, L'\0');
+      for (;;) {
+        const DWORD len =
+            GetModuleFileNameW(mod, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) {
+          break;
+        }
+        if (static_cast<std::size_t>(len) < buf.size()) {
+          buf.resize(len);
+          return text::ToUtf8(buf);
+        }
+        buf.resize(buf.size() * 2);
+      }
+    }
+  }
+  return text::ToUtf8(raw);
+}
+
+// Strict RFC 8259 JSON validator used to verify whether an IPC server payload
+// is already a valid JSON object envelope before passing it through verbatim.
+class StrictJsonValidator {
+ public:
+  explicit StrictJsonValidator(std::string_view input) noexcept : s_(input) {}
+
+  [[nodiscard]] bool ValidateObject() noexcept {
+    SkipWs();
+    if (!ParseObject()) {
+      return false;
+    }
+    SkipWs();
+    return pos_ == s_.size();
+  }
+
+ private:
+  void SkipWs() noexcept {
+    while (pos_ < s_.size() &&
+           (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\r' ||
+            s_[pos_] == '\n')) {
+      ++pos_;
+    }
+  }
+
+  [[nodiscard]] bool ParseValue(unsigned depth) noexcept {
+    if (depth > 64u) {
+      return false;
+    }
+    SkipWs();
+    if (pos_ >= s_.size()) {
+      return false;
+    }
+    const char ch = s_[pos_];
+    if (ch == '{') {
+      return ParseObject(depth + 1u);
+    }
+    if (ch == '[') {
+      return ParseArray(depth + 1u);
+    }
+    if (ch == '"') {
+      return ParseString();
+    }
+    if (ch == 't') {
+      return ConsumeLiteral("true");
+    }
+    if (ch == 'f') {
+      return ConsumeLiteral("false");
+    }
+    if (ch == 'n') {
+      return ConsumeLiteral("null");
+    }
+    if (ch == '-' || (ch >= '0' && ch <= '9')) {
+      return ParseNumber();
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool ConsumeLiteral(std::string_view lit) noexcept {
+    if (s_.substr(pos_).starts_with(lit)) {
+      pos_ += lit.size();
+      return true;
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool ParseString() noexcept {
+    if (pos_ >= s_.size() || s_[pos_] != '"') {
+      return false;
+    }
+    ++pos_;
+    while (pos_ < s_.size()) {
+      const unsigned char ch = static_cast<unsigned char>(s_[pos_++]);
+      if (ch == '"') {
+        return true;
+      }
+      if (ch < 0x20u) {
+        return false;
+      }
+      if (ch == '\\') {
+        if (pos_ >= s_.size()) {
+          return false;
+        }
+        const char esc = s_[pos_++];
+        switch (esc) {
+          case '"':
+          case '\\':
+          case '/':
+          case 'b':
+          case 'f':
+          case 'n':
+          case 'r':
+          case 't':
+            break;
+          case 'u': {
+            if (pos_ + 4u > s_.size()) {
+              return false;
+            }
+            for (std::size_t i = 0; i < 4u; ++i) {
+              const char h = s_[pos_++];
+              const bool is_hex = (h >= '0' && h <= '9') ||
+                                  (h >= 'a' && h <= 'f') ||
+                                  (h >= 'A' && h <= 'F');
+              if (!is_hex) {
+                return false;
+              }
+            }
+            break;
+          }
+          default:
+            return false;
+        }
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool ParseNumber() noexcept {
+    if (pos_ < s_.size() && s_[pos_] == '-') {
+      ++pos_;
+    }
+    if (pos_ >= s_.size()) {
+      return false;
+    }
+    if (s_[pos_] == '0') {
+      ++pos_;
+    } else if (s_[pos_] >= '1' && s_[pos_] <= '9') {
+      while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') {
+        ++pos_;
+      }
+    } else {
+      return false;
+    }
+    if (pos_ < s_.size() && s_[pos_] == '.') {
+      ++pos_;
+      if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9') {
+        return false;
+      }
+      while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') {
+        ++pos_;
+      }
+    }
+    if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E')) {
+      ++pos_;
+      if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) {
+        ++pos_;
+      }
+      if (pos_ >= s_.size() || s_[pos_] < '0' || s_[pos_] > '9') {
+        return false;
+      }
+      while (pos_ < s_.size() && s_[pos_] >= '0' && s_[pos_] <= '9') {
+        ++pos_;
+      }
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool ParseObject(unsigned depth = 0u) noexcept {
+    if (pos_ >= s_.size() || s_[pos_] != '{') {
+      return false;
+    }
+    ++pos_;
+    SkipWs();
+    if (pos_ < s_.size() && s_[pos_] == '}') {
+      ++pos_;
+      return true;
+    }
+    for (;;) {
+      SkipWs();
+      if (!ParseString()) {
+        return false;
+      }
+      SkipWs();
+      if (pos_ >= s_.size() || s_[pos_] != ':') {
+        return false;
+      }
+      ++pos_;
+      if (!ParseValue(depth)) {
+        return false;
+      }
+      SkipWs();
+      if (pos_ >= s_.size()) {
+        return false;
+      }
+      if (s_[pos_] == '}') {
+        ++pos_;
+        return true;
+      }
+      if (s_[pos_] != ',') {
+        return false;
+      }
+      ++pos_;
+    }
+  }
+
+  [[nodiscard]] bool ParseArray(unsigned depth) noexcept {
+    if (pos_ >= s_.size() || s_[pos_] != '[') {
+      return false;
+    }
+    ++pos_;
+    SkipWs();
+    if (pos_ < s_.size() && s_[pos_] == ']') {
+      ++pos_;
+      return true;
+    }
+    for (;;) {
+      if (!ParseValue(depth)) {
+        return false;
+      }
+      SkipWs();
+      if (pos_ >= s_.size()) {
+        return false;
+      }
+      if (s_[pos_] == ']') {
+        ++pos_;
+        return true;
+      }
+      if (s_[pos_] != ',') {
+        return false;
+      }
+      ++pos_;
+    }
+  }
+
+  std::string_view s_;
+  std::size_t pos_ = 0;
+};
+
+[[nodiscard]] bool IsValidJsonObject(std::string_view text) noexcept {
+  StrictJsonValidator validator(text);
+  return validator.ValidateObject();
 }
 
 [[nodiscard]] esp::EspResult LastSessionError(
@@ -98,13 +385,20 @@ void EmitJsonEnvelope(JsonWriter& jw) {
   return true;
 }
 
-[[nodiscard]] int RequireTcbOrFail(const CommandEnvironment& env) {
+[[nodiscard]] int RequireTcbOrFail(const Options& options,
+                                   const CommandEnvironment& env) {
   if (env.require_tcb) {
-    return env.require_tcb();
+    const int rc = env.require_tcb();
+    if (rc != kExitOk && options.json) {
+      EmitJsonError(
+          options.command, esp::kAccessDenied,
+          "this command requires a process launched as NT AUTHORITY\\SYSTEM");
+    }
+    return rc;
   }
   std::string error;
   if (!ppl::RequireSystemWithTcb(error)) {
-    return Fail(error);
+    return Fail(options, error, esp::kAccessDenied);
   }
   return kExitOk;
 }
@@ -124,12 +418,15 @@ void EmitJsonEnvelope(JsonWriter& jw) {
 }
 
 [[nodiscard]] model::ClientSpec UniqueClientSpec(std::string_view prefix) {
+  static std::atomic<unsigned> g_client_seq{0};
+  const unsigned seq = ++g_client_seq;
+  const unsigned base = static_cast<unsigned>(GetTickCount64() & 0xFFFFFFFFu) ^
+                        static_cast<unsigned>(GetCurrentProcessId());
+  const unsigned stamp = base ^ (seq * 2654435761u);
+  const unsigned alt_offset = (base + seq * 137u) % kUniqueAltitudeSpan;
   model::ClientSpec spec;
-  const unsigned stamp = static_cast<unsigned>(GetTickCount64() & 0xFFFFFFFFu) ^
-                         static_cast<unsigned>(GetCurrentProcessId());
   spec.name = std::format("{}-{:08x}", prefix, stamp);
-  spec.altitude =
-      std::to_string(kUniqueAltitudeBase + (stamp % kUniqueAltitudeSpan));
+  spec.altitude = std::to_string(kUniqueAltitudeBase + alt_offset);
   return spec;
 }
 
@@ -237,6 +534,7 @@ void WriteTrustSnapshotJson(JsonWriter& jw, const TrustSnapshot& s) {
   jw.Key("ifeo").BeginObject();
   jw.Key("image").String(s.ifeo.image_name);
   jw.Key("present").Bool(s.ifeo.key_present && s.ifeo.value_present);
+  jw.Key("valid_dword").Bool(s.ifeo.valid_dword);
   jw.Key("permissions").Uint64(s.ifeo.permissions);
   jw.Key("os_build").Uint64(s.ifeo.os_version.build);
   jw.Key("os_ubr").Uint64(s.ifeo.os_version.ubr);
@@ -261,17 +559,17 @@ void WriteTrustSnapshotJson(JsonWriter& jw, const TrustSnapshot& s) {
   }
   if (raw_spec.empty()) {
     if (options.command == "ifeo-tag") {
-      return FailUsage("ifeo-tag requires <exe>:<1|2|clear>");
+      return FailUsage(options, "ifeo-tag requires <exe>:<1|2|clear>");
     }
     return kExitOk;
   }
   ppl::ParsedIfeoTagSpec parsed;
   std::string err;
   if (!ppl::ParseIfeoTagSpec(raw_spec, parsed, err)) {
-    return FailUsage(err);
+    return FailUsage(options, err);
   }
   if (!ppl::ApplyIfeoTag(parsed, out_state, err)) {
-    return Fail(err);
+    return Fail(options, err);
   }
   applied = true;
   return kExitOk;
@@ -327,7 +625,7 @@ void WriteTrustSnapshotJson(JsonWriter& jw, const TrustSnapshot& s) {
   const bool need_token_mutation =
       plan.clean_needed || plan.stamp_needed || options.clear_attribute;
   if (need_token_mutation) {
-    if (const int status = RequireTcbOrFail(env); status != 0) {
+    if (const int status = RequireTcbOrFail(options, env); status != 0) {
       return status;
     }
     Log::Info("parent: SYSTEM+TCB verified, launching worker");
@@ -342,7 +640,7 @@ void WriteTrustSnapshotJson(JsonWriter& jw, const TrustSnapshot& s) {
       Log::Error(
           std::format("parent: worker launch failed: {}", launched.error));
     }
-    return Fail(launched.error);
+    return Fail(options, launched.error);
   }
   if (Log::WouldLog(LogLevel::Info)) {
     Log::Info(std::format("parent: worker exited {}", launched.exit_code));
@@ -365,13 +663,14 @@ void WriteTrustSnapshotJson(JsonWriter& jw, const TrustSnapshot& s) {
   if (!need_token_mutation) {
     return kExitOk;
   }
-  if (const int status = RequireTcbOrFail(env); status != 0) {
+  if (const int status = RequireTcbOrFail(options, env); status != 0) {
     return status;
   }
   if (plan.clean_needed || options.clear_attribute) {
     std::string delete_error;
     if (!ppl::DeleteWespPermission(delete_error)) {
-      return Fail(std::format("could not clear {}: {}",
+      return Fail(options,
+                  std::format("could not clear {}: {}",
                               ppl::kWespPermissionClaim, delete_error));
     }
     if (Log::WouldLog(LogLevel::Info)) {
@@ -380,11 +679,12 @@ void WriteTrustSnapshotJson(JsonWriter& jw, const TrustSnapshot& s) {
           "compatibility",
           ppl::kWespPermissionClaim));
     }
-  } else if (plan.stamp_needed) {
+  }
+  if (plan.stamp_needed) {
     std::string error;
     if (!ppl::SetWespPermission(plan.target_permission, error)) {
-      return Fail(std::format("could not set {}: {}", ppl::kWespPermissionClaim,
-                              error));
+      return Fail(options, std::format("could not set {}: {}",
+                                       ppl::kWespPermissionClaim, error));
     }
     if (Log::WouldLog(LogLevel::Info)) {
       Log::Info(std::format("worker: {} set to {}", ppl::kWespPermissionClaim,
@@ -541,7 +841,7 @@ void WriteStepsJson(JsonWriter& jw, const esp::EspSession& session) {
   const std::wstring ifeo_target =
       tag_applied ? text::ToUtf16(tag_state.image_name) : std::wstring{};
   const TrustSnapshot snap = CaptureTrustSnapshot(ifeo_target);
-  const std::string dll_utf8 = text::ToUtf8(api.LoadedPath());
+  const std::string dll_utf8 = ResolveLoadedDllPathUtf8(api);
 
   if (options.json) {
     JsonWriter jw;
@@ -577,7 +877,7 @@ void ApplyQueueSessionOptions(esp::EspSession& session,
   const esp::Guid* qid_ptr = nullptr;
   if (!options.queue_guid.empty()) {
     if (!ParseGuidText(options.queue_guid, explicit_qid)) {
-      return FailUsage("--queue-guid is not a valid GUID");
+      return FailUsage(options, "--queue-guid is not a valid GUID");
     }
     qid_ptr = &explicit_qid;
   }
@@ -593,6 +893,12 @@ void ApplyQueueSessionOptions(esp::EspSession& session,
       session.CreateQueue(esp::kEventQueueLifetimeClientSession, qid_ptr);
   const bool armed = queue_ok && session.ConnectAndArm();
   const bool ok = connected && queue_ok && armed;
+  if (ok && options.duration_set && options.duration_ms > 0) {
+    Log::Info(std::format("connect: holding connected session for {} ms",
+                          options.duration_ms));
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds{options.duration_ms});
+  }
   const esp::EspResult hr =
       ok ? esp::kOk : LastSessionError(session, esp::kFail);
   const std::string cid = FormatGuidValue(session.ClientId());
@@ -673,24 +979,26 @@ unsigned CleanOrphanClients(const esp::EspApi& api, bool release_persistent,
 [[nodiscard]] bool ParseStateCallbackSpec(std::string_view spec,
                                           std::uint8_t& out_mem_pct,
                                           std::uint8_t& out_rec_pct) noexcept {
+  // wesp.sys Opcode 6 (fltmgr::connect_callback) validates both threshold
+  // percentages strictly to 1..99 with RecoveryThreshold < MemoryThreshold.
   const std::size_t colon = spec.find(':');
   if (colon == std::string_view::npos) {
     std::uint64_t mem = 0;
-    if (!text::ParseUnsigned(text::Trim(spec), mem) || mem > 100u) {
+    if (!text::ParseUnsigned(text::Trim(spec), mem) || mem < 2u || mem > 99u) {
       return false;
     }
     out_mem_pct = static_cast<std::uint8_t>(mem);
-    out_rec_pct = mem > 1u ? static_cast<std::uint8_t>(mem / 2u) : 0u;
+    out_rec_pct = static_cast<std::uint8_t>(mem / 2u);
     return true;
   }
   std::uint64_t mem = 0;
   std::uint64_t rec = 0;
   if (!text::ParseUnsigned(text::Trim(spec.substr(0, colon)), mem) ||
       !text::ParseUnsigned(text::Trim(spec.substr(colon + 1)), rec) ||
-      mem > 100u || rec > 100u) {
+      mem < 1u || mem > 99u || rec < 1u || rec > 99u) {
     return false;
   }
-  if (rec > 0u && rec >= mem) {
+  if (rec >= mem) {
     return false;
   }
   out_mem_pct = static_cast<std::uint8_t>(mem);
@@ -783,12 +1091,14 @@ unsigned CleanOrphanClients(const esp::EspApi& api, bool release_persistent,
   }
 
   bool connected = false;
+  bool reattached_existing = false;
   if (effective_client.hasGuid &&
       (!options.guid.empty() || options.add_or_replace ||
        options.replace_all)) {
     if (session.ConnectExisting(effective_client.guid)) {
       session.SetUnregisterOnDisconnect(false);
       connected = true;
+      reattached_existing = true;
     }
   }
   if (!connected && !session.Connect(effective_client)) {
@@ -809,7 +1119,16 @@ unsigned CleanOrphanClients(const esp::EspApi& api, bool release_persistent,
       }
       qid_ptr = &explicit_qid;
     }
-    if (!session.CreateQueue(esp::DocumentRequiredQueueLifetime(document),
+    bool queue_ready = false;
+    if (reattached_existing && qid_ptr != nullptr) {
+      if (session.OpenQueueById(*qid_ptr)) {
+        queue_ready = true;
+      } else if (LastSessionError(session) != esp::kNotFound) {
+        return RulesPrep::FailedQueue;
+      }
+    }
+    if (!queue_ready &&
+        !session.CreateQueue(esp::DocumentRequiredQueueLifetime(document),
                              qid_ptr)) {
       return RulesPrep::FailedQueue;
     }
@@ -873,22 +1192,22 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
                                     std::string_view raw_rule_ids,
                                     std::string_view command_name) {
   if (options.guid.empty()) {
-    return FailUsage("rule ID mutation requires --guid <client-guid>");
+    return FailUsage(options, "rule ID mutation requires --guid <client-guid>");
   }
   esp::Guid client_id{};
   if (!ParseGuidText(options.guid, client_id)) {
-    return FailUsage("--guid is not a valid GUID");
+    return FailUsage(options, "--guid is not a valid GUID");
   }
   std::vector<esp::Guid> rule_ids;
   for (const std::string& token : text::Split(raw_rule_ids, ',')) {
     esp::Guid rid{};
     if (!ParseGuidText(text::Trim(token), rid)) {
-      return FailUsage(std::format("invalid rule GUID: {}", token));
+      return FailUsage(options, std::format("invalid rule GUID: {}", token));
     }
     rule_ids.push_back(rid);
   }
   if (rule_ids.empty()) {
-    return FailUsage("at least one rule GUID is required");
+    return FailUsage(options, "at least one rule GUID is required");
   }
   esp::EspSession session(api);
   session.SetQuietOutput(options.json);
@@ -944,8 +1263,11 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
 [[nodiscard]] std::optional<model::ParseOutcome> LoadRuleDocument(
     const Options& options, std::string_view command) {
   if (options.rules_path.empty()) {
-    std::fprintf(stderr, "%s\n",
-                 std::format("{} requires --rules <path>", command).c_str());
+    const std::string msg = std::format("{} requires --rules <path>", command);
+    std::fprintf(stderr, "%s\n", msg.c_str());
+    if (options.json) {
+      EmitJsonError(command, esp::kInvalidArg, msg);
+    }
     return std::nullopt;
   }
   return model::ParseRuleFile(options.rules_path);
@@ -958,8 +1280,8 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
     std::uint8_t mem_pct = 0;
     std::uint8_t rec_pct = 0;
     if (!ParseStateCallbackSpec(options.state_callback, mem_pct, rec_pct)) {
-      return FailUsage(std::format("invalid --state-callback spec: {}",
-                                   options.state_callback));
+      return FailUsage(options, std::format("invalid --state-callback spec: {}",
+                                            options.state_callback));
     }
   }
   if (options.rules_path.empty()) {
@@ -981,7 +1303,7 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
     return kExitInvalidArgs;
   }
   if (!parsed->ok) {
-    return FailUsage(std::format("rule parse error: {}", parsed->error));
+    return FailUsage(options, std::format("rule parse error: {}", parsed->error));
   }
   if (options.fresh || (options.guid.empty() && !options.add_or_replace &&
                         !options.replace_all)) {
@@ -1022,6 +1344,7 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
   if (!options.json) {
     ReportSession(session, false);
   }
+  esp::EspResult pump_hr = esp::kOk;
   if (installed && options.duration_set && options.duration_ms > 0) {
     if (!options.json) {
       std::printf("rules-hold %u\n", options.duration_ms);
@@ -1032,17 +1355,18 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
       const unsigned max_events =
           options.max_notifications_set ? options.max_notifications
                                         : std::numeric_limits<unsigned>::max();
-      if (options.iocp) {
-        session.PumpNotificationsIocp(options.duration_ms, max_events);
-      } else {
-        session.PumpNotifications(options.duration_ms, max_events);
-      }
+      pump_hr =
+          options.iocp
+              ? session.PumpNotificationsIocp(options.duration_ms, max_events)
+              : session.PumpNotifications(options.duration_ms, max_events);
       Log::Info(std::format("rules: received {} notifications",
                             session.NotificationsReceived()));
-      const ULONGLONG elapsed = GetTickCount64() - start_tick;
-      if (elapsed < options.duration_ms) {
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds{options.duration_ms - elapsed});
+      if (esp::Succeeded(pump_hr)) {
+        const ULONGLONG elapsed = GetTickCount64() - start_tick;
+        if (elapsed < options.duration_ms) {
+          std::this_thread::sleep_for(
+              std::chrono::milliseconds{options.duration_ms - elapsed});
+        }
       }
     } else {
       Log::Info(
@@ -1053,14 +1377,15 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
     Log::Info("rules: hold complete");
   }
 
+  const bool run_ok = installed && esp::Succeeded(pump_hr);
   const esp::EspResult hr =
-      installed ? esp::kOk : LastSessionError(session, esp::kFail);
+      !installed ? LastSessionError(session, esp::kFail) : pump_hr;
   const std::string cid = FormatGuidValue(session.ClientId());
   const unsigned notif_count = session.NotificationsReceived();
   if (options.json) {
     LogSteps(session);
     JsonWriter jw;
-    jw.BeginEnvelope(installed, "rules", hr);
+    jw.BeginEnvelope(run_ok, "rules", hr);
     jw.Key("client_id").String(cid);
     jw.Key("parsed_rules").Uint64(parsed->document.rules.size());
     jw.Key("notifications").Uint64(notif_count);
@@ -1083,12 +1408,12 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
     jw.EndEnvelope();
     session.Disconnect();
     EmitJsonEnvelope(jw);
-    return installed ? kExitOk : kExitRuntimeError;
+    return run_ok ? kExitOk : kExitRuntimeError;
   }
 
   session.Disconnect();
   Log::Info("rules: session disconnected");
-  return installed ? kExitOk : kExitRuntimeError;
+  return run_ok ? kExitOk : kExitRuntimeError;
 }
 
 [[nodiscard]] int RunMonitor(const esp::EspApi& api, const Options& options,
@@ -1098,8 +1423,8 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
     std::uint8_t mem_pct = 0;
     std::uint8_t rec_pct = 0;
     if (!ParseStateCallbackSpec(options.state_callback, mem_pct, rec_pct)) {
-      return FailUsage(std::format("invalid --state-callback spec: {}",
-                                   options.state_callback));
+      return FailUsage(options, std::format("invalid --state-callback spec: {}",
+                                            options.state_callback));
     }
   }
   const auto parsed = LoadRuleDocument(options, "monitor");
@@ -1110,7 +1435,7 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
     const std::string message =
         std::format("rule parse error: {}", parsed->error);
     Log::Error(message);
-    return FailUsage(message);
+    return FailUsage(options, message);
   }
   if (Log::WouldLog(LogLevel::Info)) {
     Log::Info(std::format("monitor: parsed {} rules from {}",
@@ -1139,18 +1464,22 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
     return kExitRuntimeError;
   }
   Log::Info("monitor: rules installed, pumping");
-  if (options.iocp) {
-    session.PumpNotificationsIocp(options.duration_ms,
-                                  options.max_notifications);
-  } else {
-    session.PumpNotifications(options.duration_ms, options.max_notifications);
-  }
+  const esp::EspResult pump_hr =
+      options.iocp
+          ? session.PumpNotificationsIocp(options.duration_ms,
+                                          options.max_notifications)
+          : session.PumpNotifications(options.duration_ms,
+                                      options.max_notifications);
   const unsigned received = session.NotificationsReceived();
-  const bool ok = options.expect_zero
-                      ? (received == 0u)
-                      : (options.allow_zero ? true : (received > 0u));
+  const bool pump_ok = esp::Succeeded(pump_hr);
+  const bool ok = pump_ok &&
+                  (options.expect_zero
+                       ? (received == 0u)
+                       : (options.allow_zero ? true : (received > 0u)));
   const esp::EspResult hr =
-      ok ? esp::kOk : (options.expect_zero ? esp::kFail : esp::kTimeout);
+      !pump_ok ? pump_hr
+               : (ok ? esp::kOk
+                     : (options.expect_zero ? esp::kFail : esp::kTimeout));
 
   if (options.json) {
     LogSteps(session);
@@ -1200,7 +1529,7 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
   if (!options.guid.empty()) {
     esp::Guid target{};
     if (!ParseGuidText(options.guid, target)) {
-      return FailUsage("clients --guid is not a valid GUID");
+      return FailUsage(options, "clients --guid is not a valid GUID");
     }
     ids.push_back(target);
     count = 1;
@@ -1211,17 +1540,18 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
   }
 
   const bool fetch_desc = options.descriptor || !options.guid.empty();
-  std::vector<esp::DecodedClientDescriptor> descriptors;
+  std::vector<std::optional<esp::DecodedClientDescriptor>> descriptors(
+      ids.size());
   if (ok && fetch_desc) {
-    for (const esp::Guid& id : ids) {
+    for (std::size_t i = 0; i < ids.size(); ++i) {
       esp::ClientDescriptorInfo info{};
-      if (session.QueryClientDescriptor(id, info)) {
+      if (session.QueryClientDescriptor(ids[i], info)) {
         esp::DecodedClientDescriptor d{};
         d.client_id = info.id;
         d.client_id_text = FormatGuidValue(info.id);
         d.client_name = text::ToUtf8(info.name);
         d.altitude = text::ToUtf8(info.altitude);
-        descriptors.push_back(std::move(d));
+        descriptors[i] = std::move(d);
       } else {
         ok = false;
       }
@@ -1238,11 +1568,11 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
     jw.Key("clients").BeginArray();
     for (std::size_t i = 0; i < ids.size(); ++i) {
       const std::string gstr = FormatGuidValue(ids[i]);
-      if (i < descriptors.size()) {
+      if (descriptors[i].has_value()) {
         jw.BeginObject();
         jw.Key("id").String(gstr);
-        jw.Key("name").String(descriptors[i].client_name);
-        jw.Key("altitude").String(descriptors[i].altitude);
+        jw.Key("name").String(descriptors[i]->client_name);
+        jw.Key("altitude").String(descriptors[i]->altitude);
         jw.EndObject();
       } else {
         jw.String(gstr);
@@ -1260,10 +1590,10 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
               count);
   for (std::size_t i = 0; i < ids.size(); ++i) {
     const std::string gstr = FormatGuidValue(ids[i]);
-    if (i < descriptors.size()) {
+    if (descriptors[i].has_value()) {
       std::printf("client %s name=\"%s\" altitude=\"%s\"\n", gstr.c_str(),
-                  descriptors[i].client_name.c_str(),
-                  descriptors[i].altitude.c_str());
+                  descriptors[i]->client_name.c_str(),
+                  descriptors[i]->altitude.c_str());
     } else {
       std::printf("client %s\n", gstr.c_str());
     }
@@ -1276,21 +1606,21 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
 [[nodiscard]] int RunQueues(const esp::EspApi& api, const Options& options) {
   if (options.lifetime_set &&
       (options.collection_lifetime < 1 || options.collection_lifetime > 3)) {
-    return FailUsage("queues --lifetime must be 1..3");
+    return FailUsage(options, "queues --lifetime must be 1..3");
   }
   esp::Guid reattach_id{};
   bool has_reattach = false;
   std::string reattach_err;
   if (!ResolveReattachClientGuid(options, reattach_id, has_reattach,
                                  reattach_err)) {
-    return FailUsage(reattach_err);
+    return FailUsage(options, reattach_err);
   }
 
   esp::Guid explicit_qid{};
   const esp::Guid* qid_ptr = nullptr;
   if (!options.queue_guid.empty()) {
     if (!ParseGuidText(options.queue_guid, explicit_qid)) {
-      return FailUsage("queues --queue-guid is not a valid GUID");
+      return FailUsage(options, "queues --queue-guid is not a valid GUID");
     }
     qid_ptr = &explicit_qid;
   }
@@ -1412,6 +1742,7 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
       target_events.push_back(*resolved);
     } else {
       return FailUsage(
+          options,
           std::format("unknown --event value: {}", options.event_filter));
     }
   } else {
@@ -1498,6 +1829,7 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
                                   const Options& options) {
   if (!options.pattern_set || !options.input_set) {
     return FailUsage(
+        options,
         "match-pattern requires --pattern <wesp_glob> and --input <text>");
   }
   bool matched = false;
@@ -1580,11 +1912,11 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
     return ok ? kExitOk : kExitRuntimeError;
   }
   if (options.guid.empty()) {
-    return FailUsage("unregister requires --guid or --all");
+    return FailUsage(options, "unregister requires --guid or --all");
   }
   esp::Guid id{};
   if (!ParseGuidText(options.guid, id)) {
-    return FailUsage("unregister --guid is not a valid GUID");
+    return FailUsage(options, "unregister --guid is not a valid GUID");
   }
   esp::EspSession session(api);
   session.SetQuietOutput(options.json);
@@ -1608,14 +1940,14 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
 [[nodiscard]] int RunEnumRules(const esp::EspApi& api, const Options& options) {
   if (options.lifetime_set &&
       (options.collection_lifetime < 1 || options.collection_lifetime > 4)) {
-    return FailUsage("enum-rules --lifetime must be 1..4");
+    return FailUsage(options, "enum-rules --lifetime must be 1..4");
   }
   esp::Guid reattach_id{};
   bool has_reattach = false;
   std::string reattach_err;
   if (!ResolveReattachClientGuid(options, reattach_id, has_reattach,
                                  reattach_err)) {
-    return FailUsage(reattach_err);
+    return FailUsage(options, reattach_err);
   }
 
   esp::EspSession session(api);
@@ -1716,7 +2048,7 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
                                  const Options& options) {
   if (options.lifetime_set && !options.all_client &&
       (options.collection_lifetime < 1 || options.collection_lifetime > 4)) {
-    return FailUsage("remove-rules --lifetime must be 1..4");
+    return FailUsage(options, "remove-rules --lifetime must be 1..4");
   }
   const std::string target_rule =
       !options.remove_rule.empty() ? options.remove_rule : options.rule_id;
@@ -1730,7 +2062,7 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
   std::string reattach_err;
   if (!ResolveReattachClientGuid(options, reattach_id, has_reattach,
                                  reattach_err)) {
-    return FailUsage(reattach_err);
+    return FailUsage(options, reattach_err);
   }
 
   esp::EspSession session(api);
@@ -1760,10 +2092,30 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
     return kExitRuntimeError;
   }
 
-  const bool ok = (options.lifetime_set && !options.all_client)
-                      ? session.RemoveRulesForLifetime(
-                            static_cast<int>(options.collection_lifetime))
-                      : session.RemoveAllRules();
+  bool ok = (options.lifetime_set && !options.all_client)
+                ? session.RemoveRulesForLifetime(
+                      static_cast<int>(options.collection_lifetime))
+                : session.RemoveAllRules();
+  if (ok && options.clear_queue) {
+    for (int life = 1; life <= 3; ++life) {
+      int qcount = 0;
+      std::vector<esp::Guid> qids;
+      if (!session.EnumerateEventQueueIds(life, qcount, &qids)) {
+        ok = false;
+        continue;
+      }
+      for (const esp::Guid& qid : qids) {
+        if (session.OpenQueue(qid)) {
+          if (!session.ClearQueue()) {
+            ok = false;
+          }
+          session.CloseQueue();
+        } else {
+          ok = false;
+        }
+      }
+    }
+  }
   const esp::EspResult hr = ok ? esp::kOk : LastSessionError(session);
 
   if (options.json) {
@@ -1797,12 +2149,15 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
     return kExitInvalidArgs;
   }
   if (!parsed->ok) {
-    return FailUsage(std::format("rule parse error: {}", parsed->error));
+    return FailUsage(options,
+                     std::format("rule parse error: {}", parsed->error));
   }
   if (!HasEffectiveTier0Capability(options, ctx, plan)) {
     return Fail(
+        options,
         "persist-rules requires effective Tier 0 full permission; Tier 1 / "
-        "--permission monitoring cannot install persisted rules");
+        "--permission monitoring cannot install persisted rules",
+        esp::kAccessDenied);
   }
   (void)CleanOrphanClients(api, options.fresh, "persist-rules");
   model::RuleDocument document = parsed->document;
@@ -1866,17 +2221,23 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
 }
 
 [[nodiscard]] int RunOpenQueue(const esp::EspApi& api, const Options& options) {
+  if (options.lifetime_set &&
+      (options.collection_lifetime < 1 || options.collection_lifetime > 3)) {
+    return FailUsage(options, "open-queue --lifetime must be 1..3");
+  }
   esp::Guid explicit_qid{};
   bool has_explicit_qid = false;
   bool has_queue_guid_flag = false;
   if (!options.positional.empty()) {
     if (!ParseGuidText(options.positional[0], explicit_qid)) {
-      return FailUsage("open-queue <queue-guid> is not a valid GUID");
+      return FailUsage(options,
+                       "open-queue <queue-guid> is not a valid GUID");
     }
     has_explicit_qid = true;
   } else if (!options.queue_guid.empty()) {
     if (!ParseGuidText(options.queue_guid, explicit_qid)) {
-      return FailUsage("open-queue --queue-guid is not a valid GUID");
+      return FailUsage(options,
+                       "open-queue --queue-guid is not a valid GUID");
     }
     has_queue_guid_flag = true;
   }
@@ -1886,7 +2247,7 @@ void PrintInstalledRuleIds(esp::EspSession& session) {
   std::string reattach_err;
   if (!ResolveReattachClientGuid(options, reattach_id, has_reattach,
                                  reattach_err)) {
-    return FailUsage(reattach_err);
+    return FailUsage(options, reattach_err);
   }
 
   if (has_reattach || has_explicit_qid) {
@@ -2705,10 +3066,7 @@ struct CliContextUpdateStorage {
       }
     }
   }
-  const bool want_ctx_mutation = options.context_set || options.context_remove ||
-                                 !options.context_op.empty() ||
-                                 !options.context_transform.empty();
-  if (want_ctx_mutation) {
+  if (HasCustomContextCliOptions(options)) {
     CliContextUpdateStorage storage;
     std::string ctx_err;
     if (!BuildCliContextUpdate(options, options.context_remove, storage,
@@ -2783,28 +3141,32 @@ struct CliContextUpdateStorage {
       return false;
     }
     return session.CreatePathReference("EspCreateRegistryKeyReference",
-                                       text::ToUtf16(options.path), ref);
+                                       esp::ExpandFilterValue(options.path),
+                                       ref);
   }
   if (kind == "disk") {
     if (options.path.empty()) {
       return false;
     }
     return session.CreatePathReference("EspCreateDiskReference",
-                                       text::ToUtf16(options.path), ref);
+                                       esp::ExpandFilterValue(options.path),
+                                       ref);
   }
   if (kind == "pipe") {
     if (options.path.empty()) {
       return false;
     }
     return session.CreatePathReference("EspCreatePipeReference",
-                                       text::ToUtf16(options.path), ref);
+                                       esp::ExpandFilterValue(options.path),
+                                       ref);
   }
   if (kind == "mailslot") {
     if (options.path.empty()) {
       return false;
     }
     return session.CreatePathReference("EspCreateMailslotReference",
-                                       text::ToUtf16(options.path), ref);
+                                       esp::ExpandFilterValue(options.path),
+                                       ref);
   }
   if (kind == "file" || kind == "stream" || kind == "filestream") {
     if (!options.file_id.empty()) {
@@ -2951,8 +3313,9 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
     const esp::EspApi& api, const Options& options,
     const ProvisioningContext& ctx, const TrustPlan& plan,
     std::string_view caller_cmd, std::string_view explicit_kind) {
+  const bool used_default_doc = options.rules_path.empty();
   std::optional<model::ParseOutcome> parsed;
-  if (options.rules_path.empty()) {
+  if (used_default_doc) {
     parsed = BuildDefaultNotifyRuleDocument(explicit_kind);
   } else {
     parsed = LoadRuleDocument(options, caller_cmd);
@@ -2961,13 +3324,14 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
     return kExitInvalidArgs;
   }
   if (!parsed->ok) {
-    return FailUsage(std::format("rule parse error: {}", parsed->error));
+    return FailUsage(options,
+                     std::format("rule parse error: {}", parsed->error));
   }
   std::vector<unsigned> explicit_props;
   if (!options.properties.empty() &&
       !ParsePropertyIds(explicit_kind.empty() ? "process" : explicit_kind,
                         options.properties, explicit_props)) {
-    return FailUsage("invalid --properties");
+    return FailUsage(options, "invalid --properties");
   }
 
   (void)CleanOrphanClients(api, options.fresh, caller_cmd);
@@ -2989,8 +3353,12 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
     return kExitRuntimeError;
   }
 
-  if (!explicit_kind.empty() || !explicit_props.empty() ||
-      options.context_set || options.context_enum) {
+  // Avoid duplicating the query already carried by BuildDefaultNotifyRuleDocument
+  // when no explicit --properties / --context-* overrides were supplied.
+  const bool need_cli_recipe =
+      !explicit_props.empty() || options.context_set || options.context_enum ||
+      (!explicit_kind.empty() && !used_default_doc);
+  if (need_cli_recipe) {
     model::QueryRecipe cli_recipe{};
     cli_recipe.kind = std::string(explicit_kind);
     cli_recipe.properties = std::move(explicit_props);
@@ -3016,11 +3384,14 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
     }
   }
 
-  session.PumpNotifications(options.duration_ms, 1);
-  bool query_ok =
-      session.NotificationsReceived() > 0 && session.LastNotifyQueryOk();
-  if (session.NotificationsReceived() > 0 && explicit_kind.empty() &&
-      explicit_props.empty() && !options.context_set && !options.context_enum &&
+  const esp::EspResult pump_hr =
+      session.PumpNotifications(options.duration_ms, 1);
+  bool query_ok = esp::Succeeded(pump_hr) &&
+                  session.NotificationsReceived() > 0 &&
+                  session.LastNotifyQueryOk();
+  if (esp::Succeeded(pump_hr) && session.NotificationsReceived() > 0 &&
+      explicit_kind.empty() && explicit_props.empty() && !options.context_set &&
+      !options.context_enum &&
       std::ranges::all_of(parsed->document.rules,
                           [](const model::RuleSpec& s) {
                             return s.queries.empty();
@@ -3029,7 +3400,9 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
   }
 
   const esp::EspResult hr =
-      query_ok ? esp::kOk : LastSessionError(session, esp::kTimeout);
+      esp::Failed(pump_hr)
+          ? pump_hr
+          : (query_ok ? esp::kOk : LastSessionError(session, esp::kTimeout));
   if (options.json) {
     LogSteps(session);
     PrintQueryJson(session, caller_cmd,
@@ -3078,50 +3451,66 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
   if (query_kind == "client") {
     if (options.properties.empty() && options.supported.empty()) {
       return FailUsage(
-          "query --kind client requires --properties or --supported");
+          options, "query --kind client requires --properties or --supported");
     }
     std::vector<unsigned> check_ids;
     if (!options.properties.empty() &&
         (!ParsePropertyIds(query_kind, options.properties, check_ids) ||
          check_ids.empty())) {
-      return FailUsage("invalid --properties");
+      return FailUsage(options, "invalid --properties");
     }
     if (!options.supported.empty() &&
         !ParseSupportedProbeIds(query_kind, options.supported, check_ids)) {
-      return FailUsage("invalid --supported");
+      return FailUsage(options, "invalid --supported");
     }
   } else if (esp::QueryExportForKind(query_kind) == nullptr ||
              !esp::KindHasReferenceCreate(kind)) {
     if (esp::SupportExportForKind(query_kind) == nullptr) {
-      return FailUsage(std::format("unknown query kind: {}", kind));
+      return FailUsage(options, std::format("unknown query kind: {}", kind));
     }
     if (options.supported.empty() && options.properties.empty()) {
-      return FailUsage(std::format(
-          "query --kind {} requires --supported (or --from-notify --rules)",
-          kind));
+      return FailUsage(
+          options,
+          std::format(
+              "query --kind {} requires --supported (or --from-notify --rules)",
+              kind));
     }
     std::vector<unsigned> check_sup;
     if (!options.supported.empty() &&
         !ParseSupportedProbeIds(query_kind, options.supported, check_sup)) {
-      return FailUsage("invalid --supported");
+      return FailUsage(options, "invalid --supported");
     }
   } else {
     std::vector<unsigned> check_ids;
     if (!options.properties.empty() &&
         (!ParsePropertyIds(query_kind, options.properties, check_ids) ||
          check_ids.empty())) {
-      return FailUsage("invalid --properties");
+      return FailUsage(options, "invalid --properties");
     }
     if (!options.supported.empty() &&
         !ParseSupportedProbeIds(query_kind, options.supported, check_ids)) {
-      return FailUsage("invalid --supported");
+      return FailUsage(options, "invalid --supported");
     }
+  }
+
+  esp::Guid reattach_id{};
+  bool has_reattach = false;
+  std::string reattach_err;
+  if (!ResolveReattachClientGuid(options, reattach_id, has_reattach,
+                                 reattach_err)) {
+    return FailUsage(options, reattach_err);
   }
 
   esp::EspSession session(api);
   session.SetQuietOutput(options.json);
-  const bool connected =
-      session.Connect(BuildSessionClientSpec("esptool-query", options));
+  bool connected = false;
+  if (has_reattach) {
+    session.SetUnregisterOnDisconnect(false);
+    connected = session.ConnectExisting(reattach_id);
+  } else {
+    connected =
+        session.Connect(BuildSessionClientSpec("esptool-query", options));
+  }
   if (!connected) {
     const esp::EspResult hr = LastSessionError(session);
     if (options.json) {
@@ -3137,6 +3526,10 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
   bool ok = true;
   esp::ObjectReference ref;
   esp::EventObject view;
+  const bool supported_only =
+      options.properties.empty() && !options.supported.empty() &&
+      !options.duplicate && !HasCustomContextCliOptions(options) &&
+      !options.context_enum && esp::SupportExportForKind(query_kind) != nullptr;
   if (query_kind == "client") {
     std::vector<unsigned> ids;
     if (!options.properties.empty() &&
@@ -3157,7 +3550,7 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
         }
       }
     }
-  } else if (esp::QueryExportForKind(query_kind) == nullptr ||
+  } else if (supported_only || esp::QueryExportForKind(query_kind) == nullptr ||
              !esp::KindHasReferenceCreate(kind)) {
     if (!options.supported.empty()) {
       std::vector<unsigned> sup_ids;
@@ -3182,9 +3575,18 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
     if (ok) {
       if (!session.UnwrapReference(ref, view) || !view) {
         ok = false;
-      } else if (!ApplyOptionalRefOps(session, options, query_kind, ref,
-                                      view)) {
-        ok = false;
+      } else {
+        if (options.properties.empty() && options.supported.empty() &&
+            query_kind != "event") {
+          const unsigned def_prop = 1u;
+          if (!session.QueryKind(query_kind, view, &def_prop, 1u)) {
+            ok = false;
+          }
+        }
+        if (ok && !ApplyOptionalRefOps(session, options, query_kind, ref,
+                                       view)) {
+          ok = false;
+        }
       }
       session.CloseReference(ref);
     }
@@ -3210,17 +3612,38 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
     kind = text::ToLowerAscii(options.positional[0]);
   }
   if (kind.empty()) {
-    return FailUsage("refs requires a kind (process, file, event, ...)");
+    return FailUsage(options,
+                     "refs requires a kind (process, file, event, ...)");
   }
   if (options.from_notify) {
     return RunNotifyDrivenQueryOrRefs(
         api, options, ctx, plan, "refs",
         kind == "event" ? std::string_view{} : std::string_view{kind});
   }
+  if (kind == "fileobject" || kind == "registry-key-object" || kind == "ktm") {
+    std::fprintf(stderr,
+                 "refs --kind %s has no standalone reference create; use "
+                 "--from-notify\n",
+                 kind.c_str());
+  }
 
   esp::EspSession session(api);
   session.SetQuietOutput(options.json);
-  if (!session.Connect(BuildSessionClientSpec("esptool-refs", options))) {
+  bool connected = false;
+  esp::Guid explicit_guid{};
+  const bool has_explicit_guid =
+      !options.guid.empty() && ParseGuidText(options.guid, explicit_guid);
+  if (has_explicit_guid) {
+    // A --guid refs invocation is a reusable simulated-EDR identity: try to
+    // reattach to an existing registered client with that GUID and keep the
+    // client registered (state 2) across invocations so boot-session
+    // EventContextKeys (owned per client GUID by wesp.sys) remain reachable
+    // for a subsequent --guid --context-enum invocation.
+    session.SetUnregisterOnDisconnect(false);
+    connected = session.ConnectExisting(explicit_guid);
+  }
+  if (!connected &&
+      !session.Connect(BuildSessionClientSpec("esptool-refs", options))) {
     const esp::EspResult hr = LastSessionError(session);
     if (options.json) {
       LogSteps(session);
@@ -3272,6 +3695,15 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
       jw.Key("name").String(qp.property_name);
       jw.Key("ok").Bool(qp.ok);
       jw.Key("value").RawValue(qp.json_value);
+      jw.EndObject();
+    }
+    jw.EndArray();
+    jw.Key("supported").BeginArray();
+    for (const auto& sp : session.SupportedProbes()) {
+      jw.BeginObject();
+      jw.Key("kind").String(sp.kind);
+      jw.Key("id").Uint64(sp.property_id);
+      jw.Key("supported").Bool(sp.supported != 0);
       jw.EndObject();
     }
     jw.EndArray();
@@ -3361,11 +3793,11 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
                                  const Options& options) {
   if (options.collection_lifetime_set &&
       (options.collection_lifetime < 1 || options.collection_lifetime > 3)) {
-    return FailUsage("collections --collection-lifetime must be 1..3");
+    return FailUsage(options, "collections --collection-lifetime must be 1..3");
   }
   if (options.collection_type_set &&
       (options.collection_type < 1 || options.collection_type > 3)) {
-    return FailUsage("collections --type must be 1..3");
+    return FailUsage(options, "collections --type must be 1..3");
   }
 
   esp::Guid reattach_id{};
@@ -3373,19 +3805,26 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
   std::string reattach_err;
   if (!ResolveReattachClientGuid(options, reattach_id, has_reattach,
                                  reattach_err)) {
-    return FailUsage(reattach_err);
+    return FailUsage(options, reattach_err);
   }
 
   esp::Guid explicit_col_id{};
   const esp::Guid* open_ptr = nullptr;
   if (!options.collection_id.empty()) {
     if (!ParseGuidOption(options.collection_id, explicit_col_id)) {
-      return FailUsage("collections --collection-id is not a valid GUID");
+      return FailUsage(options,
+                       "collections --collection-id is not a valid GUID");
     }
     open_ptr = &explicit_col_id;
   }
 
   const bool custom_ops = HasCustomCollectionCliOptions(options);
+  if (!has_reattach && options.open_collection && custom_ops) {
+    return FailUsage(
+        options,
+        "collections --open with custom mutations requires --guid "
+        "<client-guid>");
+  }
   esp::EspSession session(api);
   session.SetQuietOutput(options.json);
 
@@ -3531,7 +3970,7 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
   std::string reattach_err;
   if (!ResolveReattachClientGuid(options, reattach_id, has_reattach,
                                  reattach_err)) {
-    return FailUsage(reattach_err);
+    return FailUsage(options, reattach_err);
   }
 
   const bool custom_ctx = HasCustomContextCliOptions(options);
@@ -3540,7 +3979,7 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
     std::string ctx_err;
     if (!BuildCliContextUpdate(options, options.context_remove, custom_storage,
                                ctx_err)) {
-      return FailUsage(ctx_err);
+      return FailUsage(options, ctx_err);
     }
   }
 
@@ -3696,11 +4135,11 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
 
 [[nodiscard]] int RunCallOne(const esp::EspApi& api, const Options& options) {
   if (options.positional.empty()) {
-    return FailUsage("call-one requires <name>");
+    return FailUsage(options, "call-one requires <name>");
   }
   const std::string& export_name = options.positional[0];
   if (!options.raw_exit && api.Find(export_name) == nullptr) {
-    return FailUsage(std::format("unknown export: {}", export_name));
+    return FailUsage(options, std::format("unknown export: {}", export_name));
   }
 
   esp::EspSession session(api);
@@ -3748,11 +4187,20 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
 
 [[nodiscard]] int RunToken(const Options& options) {
   if (options.positional.empty()) {
-    return FailUsage("token requires a subcommand: status|set|clear");
+    return FailUsage(options,
+                     "token requires a subcommand: status|set|clear");
   }
+  ppl::IfeoWespState tag_state;
+  bool tag_applied = false;
+  if (const int rc = MaybeApplyIfeoTagOption(options, tag_state, tag_applied);
+      rc != kExitOk) {
+    return rc;
+  }
+  const std::wstring ifeo_target =
+      tag_applied ? text::ToUtf16(tag_state.image_name) : std::wstring{};
   const std::string& sub = options.positional[0];
   if (sub == "status") {
-    const TrustSnapshot snap = CaptureTrustSnapshot();
+    const TrustSnapshot snap = CaptureTrustSnapshot(ifeo_target);
     if (options.json) {
       JsonWriter jw;
       jw.BeginEnvelope(true, "token", esp::kOk);
@@ -3770,6 +4218,7 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
   if (sub == "set") {
     if (options.permission_none) {
       return FailUsage(
+          options,
           "token set requires full (2) or restricted (1); use token clear to "
           "remove WESP://Permission");
     }
@@ -3779,14 +4228,15 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
           ParsePermission(options.positional[1]);
       if (!parsed) {
         return FailUsage(
+            options,
             std::format("unknown permission: {}", options.positional[1]));
       }
       permission = *parsed;
     }
     if (!ppl::SetWespPermission(permission, error)) {
-      return Fail(error);
+      return Fail(options, error);
     }
-    const TrustSnapshot snap = CaptureTrustSnapshot();
+    const TrustSnapshot snap = CaptureTrustSnapshot(ifeo_target);
     if (options.json) {
       JsonWriter jw;
       jw.BeginEnvelope(true, "token", esp::kOk);
@@ -3801,9 +4251,9 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
   }
   if (sub == "clear") {
     if (!ppl::DeleteWespPermission(error)) {
-      return Fail(error);
+      return Fail(options, error);
     }
-    const TrustSnapshot snap = CaptureTrustSnapshot();
+    const TrustSnapshot snap = CaptureTrustSnapshot(ifeo_target);
     if (options.json) {
       JsonWriter jw;
       jw.BeginEnvelope(true, "token", esp::kOk);
@@ -3816,7 +4266,7 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
     PrintTrustSnapshot(snap);
     return kExitOk;
   }
-  return FailUsage(std::format("unknown token subcommand: {}", sub));
+  return FailUsage(options, std::format("unknown token subcommand: {}", sub));
 }
 
 [[nodiscard]] int RunProvision(const Options& options) {
@@ -3846,6 +4296,7 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
     jw.BeginEnvelope(true, "ifeo-tag", esp::kOk);
     jw.Key("image").String(state.image_name);
     jw.Key("present").Bool(state.key_present && state.value_present);
+    jw.Key("valid_dword").Bool(state.valid_dword);
     jw.Key("permissions").Uint64(state.permissions);
     jw.Key("describe").String(state.Describe());
     jw.Key("compatibility_note").String(state.CompatibilityNote());
@@ -3860,7 +4311,7 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
 
 [[nodiscard]] int RunPpl(const Options& options) {
   if (options.positional.empty()) {
-    return FailUsage("ppl requires a subcommand: status");
+    return FailUsage(options, "ppl requires a subcommand: status");
   }
   const std::string& sub = options.positional[0];
   if (sub == "status") {
@@ -3879,29 +4330,41 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
     std::printf("ppl: %s\n", prot.Describe().c_str());
     return kExitOk;
   }
-  return FailUsage(std::format("unknown ppl subcommand: {}", sub));
+  return FailUsage(options, std::format("unknown ppl subcommand: {}", sub));
 }
 
 [[nodiscard]] int RunServiceCommand(const Options& options,
                                     const CommandEnvironment& env) {
   if (options.positional.empty()) {
     return FailUsage(
+        options,
         "service requires a subcommand: install|uninstall|run|foreground");
   }
   const std::string& sub = options.positional[0];
   const std::wstring service_name = text::ToUtf16(options.service_name);
   const std::wstring pipe_name = text::ToUtf16(options.pipe_name);
   const std::wstring dll_path = text::ToUtf16(options.dll_path);
+  const std::wstring log_path =
+      options.log_set ? text::ToUtf16(options.log_path) : std::wstring{};
+  const std::wstring level_wide = text::ToUtf16(options.level);
+  const std::wstring perm_wide = text::ToUtf16(options.permission);
+  const unsigned svc_perm =
+      (!options.permission.empty() && !options.permission_none)
+          ? ParsePermission(options.permission).value_or(0u)
+          : 0u;
+  const bool svc_provision = !options.no_provision && !options.permission_none;
   std::string error;
 
   if (sub == "install") {
     const std::wstring executable = process::CurrentImagePath();
     if (executable.empty()) {
-      return Fail("could not resolve the executable path");
+      return Fail(options, "could not resolve the executable path");
     }
     if (!ppl::Install(service_name, pipe_name, dll_path, executable,
-                      service_name, options.no_provision, error)) {
-      return Fail(error);
+                      service_name, !svc_provision, error, log_path, level_wide,
+                      options.permission_none ? std::wstring_view{}
+                                              : std::wstring_view{perm_wide})) {
+      return Fail(options, error);
     }
     if (options.json) {
       JsonWriter jw;
@@ -3918,7 +4381,7 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
   }
   if (sub == "uninstall") {
     if (!ppl::Uninstall(service_name, error)) {
-      return Fail(error);
+      return Fail(options, error);
     }
     if (options.json) {
       JsonWriter jw;
@@ -3933,24 +4396,37 @@ void PrintContextJson(const esp::EspSession& session, bool ok,
     return kExitOk;
   }
   if (sub == "foreground") {
-    // Fix RC-09: pass options.pipe_name (NOT options.service_name!) and --dll.
-    const int rc =
-        env.service_foreground
-            ? env.service_foreground(pipe_name, dll_path, !options.no_provision)
-            : ppl::RunForeground(pipe_name, dll_path, !options.no_provision);
+    // Fix RC-09 / ET-03: pass options.pipe_name (NOT options.service_name!),
+    // --dll, --permission, and optional --duration (0 = run indefinitely).
+    const std::uint32_t fg_duration =
+        options.duration_set ? options.duration_ms : 0u;
+    int rc = 0;
+    if (env.service_foreground_timed) {
+      rc = env.service_foreground_timed(pipe_name, dll_path, svc_provision,
+                                        fg_duration);
+    } else if (env.service_foreground) {
+      rc = env.service_foreground(pipe_name, dll_path, svc_provision);
+    } else {
+      rc = ppl::RunForeground(pipe_name, dll_path, svc_provision, fg_duration,
+                              svc_perm);
+    }
+    if (rc != 0 && options.json) {
+      EmitJsonError("service", esp::kFail,
+                    std::format("service foreground failed (error {})", rc));
+    }
     return rc == 0 ? kExitOk : kExitRuntimeError;
   }
   if (sub == "run") {
     const int dispatcher = ppl::RunService(service_name, pipe_name, dll_path,
-                                           !options.no_provision);
+                                           svc_provision, svc_perm);
     if (dispatcher != 0) {
-      std::fprintf(stderr, "service dispatcher failed (error %d)\n",
-                   dispatcher);
-      return kExitRuntimeError;
+      const std::string msg =
+          std::format("service dispatcher failed (error {})", dispatcher);
+      return Fail(options, msg);
     }
     return kExitOk;
   }
-  return FailUsage(std::format("unknown service subcommand: {}", sub));
+  return FailUsage(options, std::format("unknown service subcommand: {}", sub));
 }
 
 void PopulateIpcRequestOptions(const Options& src,
@@ -4102,9 +4578,131 @@ void PopulateIpcRequestOptions(const Options& src,
   return std::nullopt;
 }
 
+[[nodiscard]] bool ValidateRuleIdCsv(std::string_view raw, std::string& error) {
+  error.clear();
+  if (raw.empty()) {
+    error = "at least one rule GUID is required";
+    return false;
+  }
+  std::size_t count = 0;
+  for (const std::string& token : text::Split(raw, ',')) {
+    esp::Guid rid{};
+    if (!ParseGuidText(text::Trim(token), rid)) {
+      error = std::format("invalid rule GUID: {}", token);
+      return false;
+    }
+    ++count;
+  }
+  if (count == 0) {
+    error = "at least one rule GUID is required";
+    return false;
+  }
+  return true;
+}
+
+[[nodiscard]] bool ValidateRefsKindAndArgs(const Options& options,
+                                           std::string_view raw_kind,
+                                           std::string& error) {
+  error.clear();
+  const std::string kind = text::ToLowerAscii(raw_kind);
+  if (kind.empty()) {
+    error = "refs requires a kind (process, file, event, ...)";
+    return false;
+  }
+  if (kind == "fileobject" || kind == "registry-key-object" || kind == "ktm") {
+    return true;
+  }
+  if (kind == "process" || kind == "process-token") {
+    if (!options.pid.empty() && ResolvePid(options.pid) < 0) {
+      error = std::format("invalid --pid: {}", options.pid);
+      return false;
+    }
+    return true;
+  }
+  if (kind == "thread" || kind == "thread-token") {
+    if (!options.tid.empty() && ResolveTid(options.tid) < 0) {
+      error = std::format("invalid --tid: {}", options.tid);
+      return false;
+    }
+    return true;
+  }
+  if (kind == "token") {
+    if (!options.pid.empty() && ResolvePid(options.pid) < 0) {
+      error = std::format("invalid --pid: {}", options.pid);
+      return false;
+    }
+    if (!options.tid.empty() && ResolveTid(options.tid) < 0) {
+      error = std::format("invalid --tid: {}", options.tid);
+      return false;
+    }
+    return true;
+  }
+  if (kind == "desktop") {
+    return true;
+  }
+  if (kind == "volume") {
+    if (options.from_notify) {
+      return true;
+    }
+    esp::Guid vol{};
+    if (!ParseGuidOption(options.volume, vol)) {
+      error = "refs volume requires --volume <guid>";
+      return false;
+    }
+    return true;
+  }
+  if (kind == "registry" || kind == "registry-key" || kind == "disk" ||
+      kind == "pipe" || kind == "mailslot") {
+    if (!options.from_notify && options.path.empty()) {
+      error = std::format("refs {} requires --path <path>", kind);
+      return false;
+    }
+    return true;
+  }
+  if (kind == "file" || kind == "stream" || kind == "filestream") {
+    if (options.from_notify) {
+      return true;
+    }
+    if (!options.file_id.empty()) {
+      esp::Guid vol{};
+      esp::FileIdDescriptorRaw fid{};
+      if (!ParseGuidOption(options.volume, vol)) {
+        error = std::format("refs {} --file-id requires --volume <guid>", kind);
+        return false;
+      }
+      if (!ParseFileIdHex(options.file_id, fid)) {
+        error = std::format("invalid --file-id: {}", options.file_id);
+        return false;
+      }
+      return true;
+    }
+    if (options.path.empty()) {
+      error = std::format("refs {} requires --path <path> or --file-id <hex32> "
+                          "--volume <guid>",
+                          kind);
+      return false;
+    }
+    return true;
+  }
+  if (kind == "event") {
+    if (options.from_notify) {
+      return true;
+    }
+    std::uint64_t event_id = 0;
+    if (!text::ParseUnsigned(options.event_id, event_id) || event_id == 0) {
+      error = "refs event requires --event-id <id> (or --from-notify)";
+      return false;
+    }
+    return true;
+  }
+  error = std::format("unknown refs kind: {}", kind);
+  return false;
+}
+
 [[nodiscard]] int RunIpc(const Options& options) {
   if (options.positional.empty()) {
     return FailUsage(
+        options,
         "ipc requires a subcommand: ping|status|exports|connect|rules|"
         "persist-rules|enum-rules|remove-rules|enable-rule|disable-rule|"
         "delete-rule|monitor|clients|queues|open-queue|unregister|refs|query|"
@@ -4114,7 +4712,7 @@ void PopulateIpcRequestOptions(const Options& src,
   const std::string& sub = options.positional[0];
   const auto mapped = MapIpcSubcommand(sub);
   if (!mapped.has_value()) {
-    return FailUsage(std::format("unknown ipc subcommand: {}", sub));
+    return FailUsage(options, std::format("unknown ipc subcommand: {}", sub));
   }
 
   ipc::Request request;
@@ -4122,93 +4720,268 @@ void PopulateIpcRequestOptions(const Options& src,
   request.has_options = true;
   PopulateIpcRequestOptions(options, request.options);
 
+  auto maybe_extract_reattach_guid = [&]() -> bool {
+    if (request.options.guid.empty() && !options.rules_path.empty()) {
+      esp::Guid cid{};
+      bool has_cid = false;
+      std::string err;
+      if (!ResolveReattachClientGuid(options, cid, has_cid, err)) {
+        (void)FailUsage(options, err);
+        return false;
+      }
+      if (has_cid) {
+        request.options.guid = FormatGuidValue(cid);
+      }
+    }
+    return true;
+  };
+
   if (request.kind == ipc::RequestKind::Rules ||
       request.kind == ipc::RequestKind::PersistRules ||
       request.kind == ipc::RequestKind::Monitor) {
-    // Accept both `--rules <path>` and positional `esptool ipc rules <path>` /
-    // `esptool ipc persist-rules <path>`.
-    std::string rules_file = options.rules_path;
-    if (!options.rules_path.empty() && options.positional.size() >= 2) {
-      return FailUsage(
-          "cannot specify both --rules and a positional rule path");
+    const bool has_rule_id_mut =
+        request.kind == ipc::RequestKind::Rules &&
+        options.rules_path.empty() && options.positional.size() < 2 &&
+        (!options.remove_rule.empty() || !options.enable_rule.empty() ||
+         !options.disable_rule.empty());
+    if (has_rule_id_mut) {
+      if (options.guid.empty()) {
+        return FailUsage(options,
+                         "rule ID mutation requires --guid <client-guid>");
+      }
+      const std::string& raw_ids =
+          !options.remove_rule.empty()
+              ? options.remove_rule
+              : (!options.enable_rule.empty() ? options.enable_rule
+                                              : options.disable_rule);
+      std::string id_err;
+      if (!ValidateRuleIdCsv(raw_ids, id_err)) {
+        return FailUsage(options, id_err);
+      }
+    } else {
+      // Accept both `--rules <path>` and positional `esptool ipc rules <path>` /
+      // `esptool ipc persist-rules <path>`.
+      std::string rules_file = options.rules_path;
+      if (!options.rules_path.empty() && options.positional.size() >= 2) {
+        return FailUsage(
+            options, "cannot specify both --rules and a positional rule path");
+      }
+      if (rules_file.empty() && options.positional.size() >= 2) {
+        rules_file = options.positional[1];
+      }
+      if (rules_file.empty()) {
+        return FailUsage(options,
+                         std::format("ipc {} requires --rules <path>", sub));
+      }
+      std::string raw_xml;
+      std::string io_err;
+      if (!ReadUtf8FileRaw(rules_file, raw_xml, io_err)) {
+        return FailUsage(options, std::format("{}: {}", io_err, rules_file));
+      }
+      if (raw_xml.size() > ipc::kMaxFrameBytes) {
+        return FailUsage(options, "rule file exceeds 4 MiB IPC frame limit");
+      }
+      const model::ParseOutcome check = model::ParseRuleText(raw_xml);
+      if (!check.ok) {
+        return FailUsage(options,
+                         std::format("rule parse error: {}", check.error));
+      }
+      request.payload = std::move(raw_xml);
     }
-    if (rules_file.empty() && options.positional.size() >= 2) {
-      rules_file = options.positional[1];
-    }
-    if (rules_file.empty()) {
-      return FailUsage(std::format("ipc {} requires --rules <path>", sub));
-    }
-    std::string raw_xml;
-    std::string io_err;
-    if (!ReadUtf8FileRaw(rules_file, raw_xml, io_err)) {
-      return FailUsage(std::format("{}: {}", io_err, rules_file));
-    }
-    const model::ParseOutcome check = model::ParseRuleText(raw_xml);
-    if (!check.ok) {
-      return FailUsage(std::format("rule parse error: {}", check.error));
-    }
-    request.payload = std::move(raw_xml);
   } else if (request.kind == ipc::RequestKind::CallOne) {
     if (options.positional.size() < 2) {
-      return FailUsage("ipc call-one requires <name>");
+      return FailUsage(options, "ipc call-one requires <name>");
     }
-    request.options.call_one_target = options.positional[1];
-    request.payload = options.positional[1];
+    const std::string& target = options.positional[1];
+    if (!options.raw_exit) {
+      esp::EspApi catalog_check;
+      if (catalog_check.Find(target) == nullptr) {
+        return FailUsage(options, std::format("unknown export: {}", target));
+      }
+    }
+    request.options.call_one_target = target;
+    request.payload = target;
   } else if (request.kind == ipc::RequestKind::Refs) {
     if (request.options.kind.empty() && options.positional.size() >= 2) {
       request.options.kind = options.positional[1];
     }
     if (request.options.kind.empty()) {
-      return FailUsage("ipc refs requires a kind");
+      return FailUsage(options, "ipc refs requires a kind");
+    }
+    std::string ref_err;
+    if (!ValidateRefsKindAndArgs(options, request.options.kind, ref_err)) {
+      return FailUsage(options, ref_err);
+    }
+    if (options.from_notify && !options.rules_path.empty()) {
+      std::string raw_xml;
+      std::string io_err;
+      if (!ReadUtf8FileRaw(options.rules_path, raw_xml, io_err)) {
+        return FailUsage(
+            options, std::format("{}: {}", io_err, options.rules_path));
+      }
+      const model::ParseOutcome check = model::ParseRuleText(raw_xml);
+      if (!check.ok) {
+        return FailUsage(options,
+                         std::format("rule parse error: {}", check.error));
+      }
+      request.payload = std::move(raw_xml);
+    }
+  } else if (request.kind == ipc::RequestKind::Query) {
+    if (options.from_notify && !options.rules_path.empty()) {
+      std::string raw_xml;
+      std::string io_err;
+      if (!ReadUtf8FileRaw(options.rules_path, raw_xml, io_err)) {
+        return FailUsage(
+            options, std::format("{}: {}", io_err, options.rules_path));
+      }
+      const model::ParseOutcome check = model::ParseRuleText(raw_xml);
+      if (!check.ok) {
+        return FailUsage(options,
+                         std::format("rule parse error: {}", check.error));
+      }
+      request.payload = std::move(raw_xml);
+    } else if (!maybe_extract_reattach_guid()) {
+      return kExitInvalidArgs;
     }
   } else if (request.kind == ipc::RequestKind::MatchPattern) {
     if (!options.pattern_set || !options.input_set) {
-      return FailUsage("ipc match-pattern requires --pattern and --input");
+      return FailUsage(options,
+                       "ipc match-pattern requires --pattern and --input");
+    }
+  } else if (request.kind == ipc::RequestKind::EnumRules) {
+    if (options.descriptor || options.connected) {
+      return FailUsage(
+          options,
+          "ipc enum-rules does not accept --descriptor or --connected");
+    }
+    if (options.lifetime_set &&
+        (options.collection_lifetime < 1 || options.collection_lifetime > 4)) {
+      return FailUsage(options, "ipc enum-rules --lifetime must be 1..4");
+    }
+    if (!maybe_extract_reattach_guid()) {
+      return kExitInvalidArgs;
+    }
+  } else if (request.kind == ipc::RequestKind::RemoveRules) {
+    if (options.lifetime_set && !options.all_client &&
+        (options.collection_lifetime < 1 || options.collection_lifetime > 4)) {
+      return FailUsage(options, "ipc remove-rules --lifetime must be 1..4");
+    }
+    if (!maybe_extract_reattach_guid()) {
+      return kExitInvalidArgs;
+    }
+  } else if (request.kind == ipc::RequestKind::EnableRule ||
+             request.kind == ipc::RequestKind::DisableRule ||
+             request.kind == ipc::RequestKind::DeleteRule) {
+    const std::string& raw_ids =
+        request.kind == ipc::RequestKind::EnableRule
+            ? (!options.enable_rule.empty() ? options.enable_rule
+                                            : options.rule_id)
+            : (request.kind == ipc::RequestKind::DisableRule
+                   ? (!options.disable_rule.empty() ? options.disable_rule
+                                                    : options.rule_id)
+                   : (!options.remove_rule.empty() ? options.remove_rule
+                                                   : options.rule_id));
+    std::string id_err;
+    if (!ValidateRuleIdCsv(raw_ids, id_err)) {
+      return FailUsage(options, id_err);
+    }
+  } else if (request.kind == ipc::RequestKind::Queues) {
+    if (options.lifetime_set &&
+        (options.collection_lifetime < 1 || options.collection_lifetime > 3)) {
+      return FailUsage(options, "ipc queues --lifetime must be 1..3");
+    }
+    if (!maybe_extract_reattach_guid()) {
+      return kExitInvalidArgs;
     }
   } else if (request.kind == ipc::RequestKind::OpenQueue) {
+    if (options.lifetime_set &&
+        (options.collection_lifetime < 1 || options.collection_lifetime > 3)) {
+      return FailUsage(options, "ipc open-queue --lifetime must be 1..3");
+    }
     if (options.positional.size() >= 2) {
       esp::Guid qid{};
       if (!ParseGuidText(options.positional[1], qid)) {
-        return FailUsage("ipc open-queue <queue-guid> is not a valid GUID");
+        return FailUsage(options,
+                         "ipc open-queue <queue-guid> is not a valid GUID");
       }
       request.payload = options.positional[1];
+    }
+    if (!maybe_extract_reattach_guid()) {
+      return kExitInvalidArgs;
     }
   } else if (request.kind == ipc::RequestKind::Collections) {
     if (options.collection_lifetime_set &&
         (options.collection_lifetime < 1 || options.collection_lifetime > 3)) {
-      return FailUsage("ipc collections --collection-lifetime must be 1..3");
+      return FailUsage(options,
+                       "ipc collections --collection-lifetime must be 1..3");
     }
     if (options.collection_type_set &&
         (options.collection_type < 1 || options.collection_type > 3)) {
-      return FailUsage("ipc collections --type must be 1..3");
+      return FailUsage(options, "ipc collections --type must be 1..3");
+    }
+    if (!maybe_extract_reattach_guid()) {
+      return kExitInvalidArgs;
+    }
+  } else if (request.kind == ipc::RequestKind::Context) {
+    if (options.from_notify) {
+      return FailUsage(options, "ipc context does not accept --from-notify");
+    }
+    if (!maybe_extract_reattach_guid()) {
+      return kExitInvalidArgs;
+    }
+  } else if (request.kind == ipc::RequestKind::Status ||
+             request.kind == ipc::RequestKind::Trust) {
+    if (!options.ifeo_tag.empty()) {
+      return FailUsage(options,
+                       std::format("ipc {} does not accept --ifeo-tag", sub));
     }
   } else if (request.kind == ipc::RequestKind::Unregister) {
     if (!options.all && options.guid.empty()) {
-      return FailUsage("ipc unregister requires --guid or --all");
+      return FailUsage(options, "ipc unregister requires --guid or --all");
     }
   }
 
   ipc::PipeClient client;
+  DWORD io_timeout_ms = 15000u;
+  if (request.kind == ipc::RequestKind::Exercise) {
+    io_timeout_ms = 180000u;
+  } else if (request.kind == ipc::RequestKind::Monitor ||
+             request.kind == ipc::RequestKind::Rules ||
+             request.kind == ipc::RequestKind::PersistRules ||
+             request.kind == ipc::RequestKind::Query ||
+             request.kind == ipc::RequestKind::Refs ||
+             request.kind == ipc::RequestKind::Connect) {
+    const std::uint64_t scaled =
+        std::uint64_t{options.duration_ms} + std::uint64_t{15000u};
+    io_timeout_ms = static_cast<DWORD>(
+        std::clamp<std::uint64_t>(scaled, 15000u, 3600000u));
+  }
+  client.SetIoTimeout(io_timeout_ms);
+
   std::string error;
   if (!client.Connect(text::ToUtf16(options.pipe_name), error)) {
-    return Fail(error);
+    return Fail(options, error);
   }
   ipc::Response response;
   if (!client.Exchange(request, response, error)) {
     client.Close();
-    return Fail(error);
+    return Fail(options, error);
   }
   client.Close();
+
+  if (request.kind == ipc::RequestKind::CallOne && options.raw_exit) {
+    return static_cast<int>(static_cast<std::uint32_t>(response.status));
+  }
 
   const bool ok = (response.status == 0);
   if (options.json) {
     const std::string_view trimmed = text::Trim(response.payload);
-    if (!trimmed.empty() && trimmed.front() == '{' && trimmed.back() == '}') {
+    if (!trimmed.empty() && IsValidJsonObject(trimmed)) {
       std::printf("%.*s\n", static_cast<int>(trimmed.size()), trimmed.data());
     } else {
       JsonWriter jw;
       jw.BeginEnvelope(ok, sub, response.status);
-      jw.Key("message").String(response.payload);
+      jw.Key(ok ? "message" : "error").String(response.payload);
       jw.EndEnvelope();
       EmitJsonEnvelope(jw);
     }
@@ -4241,6 +5014,10 @@ void PopulateIpcRequestOptions(const Options& src,
   };
   if (std::ranges::find(kKnownCommands, options.command) ==
       std::end(kKnownCommands)) {
+    if (options.json) {
+      return FailUsage(options,
+                       std::format("unknown command: {}", options.command));
+    }
     std::printf("%s\n", Usage().c_str());
     return kExitInvalidArgs;
   }
@@ -4248,19 +5025,19 @@ void PopulateIpcRequestOptions(const Options& src,
   if (!options.guid.empty()) {
     esp::Guid parsed_guid{};
     if (!ParseGuidText(options.guid, parsed_guid)) {
-      return FailUsage("--guid is not a valid GUID");
+      return FailUsage(options, "--guid is not a valid GUID");
     }
   }
   if (!options.collection_id.empty()) {
     esp::Guid parsed_col{};
     if (!ParseGuidText(options.collection_id, parsed_col)) {
-      return FailUsage("--collection-id is not a valid GUID");
+      return FailUsage(options, "--collection-id is not a valid GUID");
     }
   }
   if (!options.queue_guid.empty()) {
     esp::Guid parsed_queue{};
     if (!ParseGuidText(options.queue_guid, parsed_queue)) {
-      return FailUsage("--queue-guid is not a valid GUID");
+      return FailUsage(options, "--queue-guid is not a valid GUID");
     }
   }
 
@@ -4268,8 +5045,8 @@ void PopulateIpcRequestOptions(const Options& src,
     std::uint8_t mem = 0;
     std::uint8_t rec = 0;
     if (!ParseStateCallbackSpec(options.state_callback, mem, rec)) {
-      return FailUsage(std::format("invalid --state-callback spec: {}",
-                                   options.state_callback));
+      return FailUsage(options, std::format("invalid --state-callback spec: {}",
+                                            options.state_callback));
     }
   }
 
@@ -4279,11 +5056,21 @@ void PopulateIpcRequestOptions(const Options& src,
         (!options.remove_rule.empty() || !options.enable_rule.empty() ||
          !options.disable_rule.empty())) {
       if (options.guid.empty()) {
-        return FailUsage("rule ID mutation requires --guid <client-guid>");
+        return FailUsage(options,
+                         "rule ID mutation requires --guid <client-guid>");
       }
       esp::Guid cid{};
       if (!ParseGuidText(options.guid, cid)) {
-        return FailUsage("--guid is not a valid GUID");
+        return FailUsage(options, "--guid is not a valid GUID");
+      }
+      const std::string& raw_ids =
+          !options.remove_rule.empty()
+              ? options.remove_rule
+              : (!options.enable_rule.empty() ? options.enable_rule
+                                              : options.disable_rule);
+      std::string id_err;
+      if (!ValidateRuleIdCsv(raw_ids, id_err)) {
+        return FailUsage(options, id_err);
       }
       return kExitOk;
     }
@@ -4292,18 +5079,33 @@ void PopulateIpcRequestOptions(const Options& src,
       return kExitInvalidArgs;
     }
     if (!parsed->ok) {
-      return FailUsage(std::format("rule parse error: {}", parsed->error));
+      return FailUsage(options,
+                       std::format("rule parse error: {}", parsed->error));
     }
     return kExitOk;
   }
 
   if (cmd == "enable-rule" || cmd == "disable-rule" || cmd == "delete-rule") {
     if (options.guid.empty()) {
-      return FailUsage(std::format("{} requires --guid <client-guid>", cmd));
+      return FailUsage(
+          options, std::format("{} requires --guid <client-guid>", cmd));
     }
     esp::Guid cid{};
     if (!ParseGuidText(options.guid, cid)) {
-      return FailUsage("--guid is not a valid GUID");
+      return FailUsage(options, "--guid is not a valid GUID");
+    }
+    const std::string& raw_ids =
+        cmd == "enable-rule"
+            ? (!options.enable_rule.empty() ? options.enable_rule
+                                            : options.rule_id)
+            : (cmd == "disable-rule"
+                   ? (!options.disable_rule.empty() ? options.disable_rule
+                                                    : options.rule_id)
+                   : (!options.remove_rule.empty() ? options.remove_rule
+                                                   : options.rule_id));
+    std::string id_err;
+    if (!ValidateRuleIdCsv(raw_ids, id_err)) {
+      return FailUsage(options, id_err);
     }
     return kExitOk;
   }
@@ -4311,80 +5113,116 @@ void PopulateIpcRequestOptions(const Options& src,
   if (cmd == "unregister") {
     if (!options.all) {
       if (options.guid.empty()) {
-        return FailUsage("unregister requires --guid or --all");
+        return FailUsage(options, "unregister requires --guid or --all");
       }
       esp::Guid cid{};
       if (!ParseGuidText(options.guid, cid)) {
-        return FailUsage("unregister --guid is not a valid GUID");
+        return FailUsage(options, "unregister --guid is not a valid GUID");
       }
     }
     return kExitOk;
   }
 
   if (cmd == "call-one" && options.positional.empty()) {
-    return FailUsage("call-one requires <name>");
+    return FailUsage(options, "call-one requires <name>");
   }
   if (cmd == "match-pattern" && (!options.pattern_set || !options.input_set)) {
     return FailUsage(
+        options,
         "match-pattern requires --pattern <wesp_glob> and --input <text>");
   }
-  if (cmd == "refs" && options.kind.empty() && options.positional.empty()) {
-    return FailUsage("refs requires a kind (process, file, event, ...)");
+  if (cmd == "refs") {
+    const std::string kind =
+        !options.kind.empty()
+            ? options.kind
+            : (!options.positional.empty() ? options.positional[0]
+                                           : std::string{});
+    std::string ref_err;
+    if (!ValidateRefsKindAndArgs(options, kind, ref_err)) {
+      return FailUsage(options, ref_err);
+    }
   }
   if (cmd == "enum-rules" || cmd == "remove-rules") {
+    if (cmd == "enum-rules" && (options.descriptor || options.connected)) {
+      return FailUsage(
+          options, "enum-rules does not accept --descriptor or --connected");
+    }
     if (options.lifetime_set && !options.all_client &&
         (options.collection_lifetime < 1 || options.collection_lifetime > 4)) {
-      return FailUsage(std::format("{} --lifetime must be 1..4", cmd));
+      return FailUsage(options, std::format("{} --lifetime must be 1..4", cmd));
     }
     esp::Guid cid{};
     bool has_cid = false;
     std::string err;
     if (!ResolveReattachClientGuid(options, cid, has_cid, err)) {
-      return FailUsage(err);
+      return FailUsage(options, err);
     }
   }
   if (cmd == "queues") {
     if (options.lifetime_set &&
         (options.collection_lifetime < 1 || options.collection_lifetime > 3)) {
-      return FailUsage("queues --lifetime must be 1..3");
+      return FailUsage(options, "queues --lifetime must be 1..3");
+    }
+    esp::Guid cid{};
+    bool has_cid = false;
+    std::string err;
+    if (!ResolveReattachClientGuid(options, cid, has_cid, err)) {
+      return FailUsage(options, err);
+    }
+  }
+  if (cmd == "query" && !options.from_notify) {
+    esp::Guid cid{};
+    bool has_cid = false;
+    std::string err;
+    if (!ResolveReattachClientGuid(options, cid, has_cid, err)) {
+      return FailUsage(options, err);
     }
   }
   if (cmd == "collections") {
     if (options.collection_lifetime_set &&
         (options.collection_lifetime < 1 || options.collection_lifetime > 3)) {
-      return FailUsage("collections --collection-lifetime must be 1..3");
+      return FailUsage(options,
+                       "collections --collection-lifetime must be 1..3");
     }
     if (options.collection_type_set &&
         (options.collection_type < 1 || options.collection_type > 3)) {
-      return FailUsage("collections --type must be 1..3");
+      return FailUsage(options, "collections --type must be 1..3");
     }
     esp::Guid cid{};
     bool has_cid = false;
     std::string err;
     if (!ResolveReattachClientGuid(options, cid, has_cid, err)) {
-      return FailUsage(err);
+      return FailUsage(options, err);
     }
   }
   if (cmd == "context" || cmd == "open-queue") {
+    if (cmd == "context" && options.from_notify) {
+      return FailUsage(options, "context does not accept --from-notify");
+    }
     if (cmd == "context" && HasCustomContextCliOptions(options)) {
       CliContextUpdateStorage tmp_storage;
       std::string ctx_err;
       if (!BuildCliContextUpdate(options, options.context_remove, tmp_storage,
                                  ctx_err)) {
-        return FailUsage(ctx_err);
+        return FailUsage(options, ctx_err);
       }
+    }
+    if (cmd == "open-queue" && options.lifetime_set &&
+        (options.collection_lifetime < 1 || options.collection_lifetime > 3)) {
+      return FailUsage(options, "open-queue --lifetime must be 1..3");
     }
     if (cmd == "open-queue" && !options.positional.empty()) {
       esp::Guid qid{};
       if (!ParseGuidText(options.positional[0], qid)) {
-        return FailUsage("open-queue <queue-guid> is not a valid GUID");
+        return FailUsage(options,
+                         "open-queue <queue-guid> is not a valid GUID");
       }
     }
     esp::Guid cid{};
     bool has_cid = false;
     std::string err;
     if (!ResolveReattachClientGuid(options, cid, has_cid, err)) {
-      return FailUsage(err);
+      return FailUsage(options, err);
     }
   }
   if (cmd == "capabilities" && !options.event_filter.empty()) {
@@ -4396,46 +5234,53 @@ void PopulateIpcRequestOptions(const Options& src,
     const auto resolved = esp::ResolveEventTypeByName(options.event_filter);
     if (!valid_num && (!resolved.has_value() || *resolved == 0)) {
       return FailUsage(
+          options,
           std::format("unknown --event value: {}", options.event_filter));
     }
   }
   if (cmd == "token") {
     if (options.positional.empty()) {
-      return FailUsage("token requires a subcommand: status|set|clear");
+      return FailUsage(options,
+                       "token requires a subcommand: status|set|clear");
     }
     const std::string& sub = options.positional[0];
     if (sub != "status" && sub != "set" && sub != "clear") {
-      return FailUsage(std::format("unknown token subcommand: {}", sub));
+      return FailUsage(options, std::format("unknown token subcommand: {}", sub));
     }
     if (sub == "set") {
       if (options.permission_none) {
-        return FailUsage("token set requires full (2) or restricted (1)");
+        return FailUsage(options,
+                         "token set requires full (2) or restricted (1)");
       }
       if (options.positional.size() >= 2 &&
           !ParsePermission(options.positional[1]).has_value()) {
         return FailUsage(
+            options,
             std::format("unknown permission: {}", options.positional[1]));
       }
     }
   }
   if (cmd == "ppl") {
     if (options.positional.empty()) {
-      return FailUsage("ppl requires a subcommand: status");
+      return FailUsage(options, "ppl requires a subcommand: status");
     }
     if (options.positional[0] != "status") {
       return FailUsage(
+          options,
           std::format("unknown ppl subcommand: {}", options.positional[0]));
     }
   }
   if (cmd == "service") {
     if (options.positional.empty()) {
       return FailUsage(
+          options,
           "service requires a subcommand: install|uninstall|run|foreground");
     }
     const std::string& sub = options.positional[0];
     if (sub != "install" && sub != "uninstall" && sub != "run" &&
         sub != "foreground") {
-      return FailUsage(std::format("unknown service subcommand: {}", sub));
+      return FailUsage(options,
+                       std::format("unknown service subcommand: {}", sub));
     }
   }
   return kExitOk;
@@ -4448,7 +5293,7 @@ void PopulateIpcRequestOptions(const Options& src,
     return PrepareThisProcess(options, plan, env);
   }
   if (CommandNeedsSystemContext(options)) {
-    return RequireTcbOrFail(env);
+    return RequireTcbOrFail(options, env);
   }
   return kExitOk;
 }
@@ -4495,13 +5340,20 @@ void PopulateIpcRequestOptions(const Options& src,
               : "could not load espclient.dll";
       Log::Error(message);
       std::fprintf(stderr, "%s\n", message.c_str());
+      if (options.json) {
+        EmitJsonError(options.command, esp::kModNotFound, message);
+      }
       return kExitInvalidArgs;
     }
   } else {
     api_holder = std::make_unique<esp::EspApi>();
     if (!api_holder->Load(explicit_path)) {
-      Log::Error(api_holder->LastErrorMessage());
-      std::fprintf(stderr, "%s\n", api_holder->LastErrorMessage().c_str());
+      const std::string message = api_holder->LastErrorMessage();
+      Log::Error(message);
+      std::fprintf(stderr, "%s\n", message.c_str());
+      if (options.json) {
+        EmitJsonError(options.command, esp::kModNotFound, message);
+      }
       return kExitInvalidArgs;
     }
   }
@@ -4601,20 +5453,31 @@ ProvisioningContext QueryProvisioningContext() {
 
 int DispatchCommand(const Options& options, const CommandEnvironment& env) {
   if (options.help || options.command.empty()) {
-    std::printf("%s\n", Usage().c_str());
+    if (options.json) {
+      if (options.help) {
+        JsonWriter jw;
+        jw.BeginEnvelope(true, "help", esp::kOk);
+        jw.Key("usage").String(Usage());
+        jw.EndEnvelope();
+        EmitJsonEnvelope(jw);
+      } else {
+        EmitJsonError("", esp::kInvalidArg, "no command specified", Usage());
+      }
+    } else {
+      std::printf("%s\n", Usage().c_str());
+    }
     return options.help ? kExitOk : kExitInvalidArgs;
   }
   if (!options.level.empty()) {
     LogLevel parsed_level = LogLevel::Info;
     if (!ParseLevel(options.level, parsed_level)) {
-      std::fprintf(stderr, "invalid value for --level: %s\n",
-                   options.level.c_str());
-      return kExitInvalidArgs;
+      return FailUsage(options,
+                       std::format("invalid value for --level: {}",
+                                   options.level));
     }
   }
   if (options.log_set && options.log_path.empty()) {
-    std::fprintf(stderr, "could not open the log file: \n");
-    return kExitInvalidArgs;
+    return FailUsage(options, "could not open the log file: ");
   }
 
   if (const int usage_rc = ValidateUsageBeforeHop(options);
@@ -4628,13 +5491,13 @@ int DispatchCommand(const Options& options, const CommandEnvironment& env) {
                                       ? env.provisioning_probe()
                                       : QueryProvisioningContext();
   if (!ctx.probe_ok && CommandNeedsWorker(options)) {
-    return Fail(std::format("trust probe failed: {}", ctx.error));
+    return Fail(options, std::format("trust probe failed: {}", ctx.error));
   }
 
   TrustPlan plan;
   std::string plan_error;
   if (!EvaluateTrustPlan(effective_options, ctx, plan, plan_error)) {
-    return FailUsage(plan_error);
+    return FailUsage(options, plan_error);
   }
   std::optional<esp::Guid> xml_client_guid;
   if (!effective_options.rules_path.empty()) {
@@ -4647,15 +5510,19 @@ int DispatchCommand(const Options& options, const CommandEnvironment& env) {
   if (!ValidateRetailMviGate(
           effective_options, ctx, plan, plan_error,
           xml_client_guid ? &(*xml_client_guid) : nullptr)) {
-    return FailUsage(plan_error);
+    return FailUsage(options, plan_error);
   }
 
   const bool record_explicit_provision =
       options.command == "service" && !options.positional.empty() &&
       options.positional[0] == "install";
+  const bool is_service_runtime =
+      options.command == "service" && !options.positional.empty() &&
+      (options.positional[0] == "foreground" || options.positional[0] == "run");
   if (plan.auto_no_provision_applied && !record_explicit_provision) {
     effective_options.no_provision = true;
-    if (Log::WouldLog(LogLevel::Info)) {
+    if ((CommandNeedsWorker(effective_options) || is_service_runtime) &&
+        Log::WouldLog(LogLevel::Info)) {
       Log::Info(
           "auto-provision: test-signing active on non-PPL process; "
           "automatic --no-provision selected");
@@ -4669,8 +5536,10 @@ int DispatchCommand(const Options& options, const CommandEnvironment& env) {
       !effective_options.rules_path.empty() &&
       !HasEffectiveTier0Capability(effective_options, ctx, plan)) {
     return Fail(
+        options,
         "persist-rules requires effective Tier 0 full permission; Tier 1 / "
-        "--permission monitoring cannot install persisted rules");
+        "--permission monitoring cannot install persisted rules",
+        esp::kAccessDenied);
   }
 
   if (plan.child_required && !effective_options.worker) {

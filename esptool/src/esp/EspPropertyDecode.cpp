@@ -86,7 +86,9 @@ constexpr std::size_t kMaxClientStringChars = 1024;
   if (!readable(bytes, total_len)) {
     return "<unreadable-sid>";
   }
-  auto* mutable_sid = const_cast<SID*>(static_cast<const SID*>(sid_raw));
+  std::array<std::byte, 68> local_sid{};
+  std::memcpy(local_sid.data(), bytes, total_len);
+  auto* mutable_sid = reinterpret_cast<SID*>(local_sid.data());
   if (!IsValidSid(mutable_sid)) {
     return "<invalid-sid>";
   }
@@ -223,16 +225,21 @@ constexpr std::size_t kMaxClientStringChars = 1024;
   }
   ACL header{};
   std::memcpy(&header, bytes, sizeof(ACL));
-  if (header.AclSize < sizeof(ACL) || !readable(bytes, header.AclSize)) {
+  constexpr std::size_t kMaxAclBytes = 64u * 1024u;
+  if (header.AclSize < sizeof(ACL) || header.AclSize > kMaxAclBytes ||
+      !readable(bytes, header.AclSize)) {
     return "<unreadable-acl>";
   }
-  auto* mutable_acl = const_cast<ACL*>(acl);
+  std::vector<std::byte> local_acl(header.AclSize);
+  std::memcpy(local_acl.data(), bytes, header.AclSize);
+  auto* mutable_acl = reinterpret_cast<ACL*>(local_acl.data());
   if (!IsValidAcl(mutable_acl)) {
     return "<invalid-acl>";
   }
   std::string summary =
       std::format("AceCount={} AclSize={}", header.AceCount, header.AclSize);
-  for (DWORD idx = 0; idx < std::min<DWORD>(header.AceCount, 8u); ++idx) {
+  const DWORD shown = std::min<DWORD>(header.AceCount, 8u);
+  for (DWORD idx = 0; idx < shown; ++idx) {
     void* ace_ptr = nullptr;
     if (!GetAce(mutable_acl, idx, &ace_ptr) || ace_ptr == nullptr) {
       break;
@@ -241,6 +248,9 @@ constexpr std::size_t kMaxClientStringChars = 1024;
     summary += std::format(" [ace{}:type={},flags=0x{:02X},size={}]", idx,
                            ace_hdr->AceType, ace_hdr->AceFlags,
                            ace_hdr->AceSize);
+  }
+  if (header.AceCount > shown) {
+    summary += std::format(" ... (+{} more)", header.AceCount - shown);
   }
   return summary;
 }
@@ -586,13 +596,20 @@ DecodedContextKeyEntry DecodeContextKeyInfo(const EspContextKeyInfoRaw& raw,
         raw.key_id, raw.lifetime, EscapeJsonString(entry.string_value));
   } else if (raw.value_type == kContextKeyValueBinary) {
     const std::uint32_t len = raw.value.binary.byte_length;
+    entry.total_byte_length = len;
     const auto* ptr = static_cast<const std::byte*>(raw.value.binary.buffer);
-    if (len > 0 && ptr != nullptr && readable != nullptr && readable(ptr, len)) {
+    const std::size_t preview_len =
+        std::min<std::size_t>(len, kMaxBinaryFormatBytes);
+    if (preview_len > 0 && ptr != nullptr && readable != nullptr &&
+        readable(ptr, preview_len)) {
       const auto* u8 = reinterpret_cast<const std::uint8_t*>(ptr);
-      entry.binary_value.assign(u8, u8 + len);
+      entry.binary_value.assign(u8, u8 + preview_len);
     }
-    const std::string hex =
+    std::string hex =
         FormatHexBytes(entry.binary_value.data(), entry.binary_value.size());
+    if (len > entry.binary_value.size() && !entry.binary_value.empty()) {
+      hex += std::format("...({}B)", len);
+    }
     entry.formatted_value =
         std::format("key={} lifetime={} type=binary size={} hex={}", raw.key_id,
                     raw.lifetime, len, hex);
@@ -842,31 +859,46 @@ DecodedEspProperty DecodeEspProperty(const EspPropertyRaw& raw,
       out.ok = true;
       const std::size_t count =
           std::min<std::size_t>(list.descriptors_count, kMaxEaEntries);
+      const bool truncated = list.descriptors_count > count;
       std::string text = std::format("count={}", list.descriptors_count);
-      std::string json = "[";
+      std::string entries_json = "[";
       for (std::size_t i = 0; i < count; ++i) {
         EspEaDescriptorRaw desc{};
         std::memcpy(&desc, list.descriptors + i, sizeof(desc));
         const std::string ea_name = ReadBoundedCString(desc.ea_name, readable);
         std::string hex;
-        if (desc.ea_value_size > 0 && desc.ea_value != nullptr &&
-            readable(static_cast<const std::byte*>(desc.ea_value),
-                     desc.ea_value_size)) {
-          hex = FormatHexBytes(static_cast<const std::uint8_t*>(desc.ea_value),
-                               desc.ea_value_size);
+        if (desc.ea_value_size > 0 && desc.ea_value != nullptr) {
+          const std::size_t preview_len = std::min<std::size_t>(
+              desc.ea_value_size, kMaxBinaryFormatBytes);
+          if (readable(static_cast<const std::byte*>(desc.ea_value),
+                       preview_len)) {
+            hex = FormatHexBytes(
+                static_cast<const std::uint8_t*>(desc.ea_value), preview_len);
+            if (desc.ea_value_size > preview_len) {
+              hex += std::format("...({}B)", desc.ea_value_size);
+            }
+          }
         }
         text += std::format(" [name=\"{}\" flags=0x{:02X} size={} val={}]",
                             ea_name, desc.flags, desc.ea_value_size, hex);
         if (i > 0) {
-          json += ",";
+          entries_json += ",";
         }
-        json += std::format(
+        entries_json += std::format(
             "{{\"name\":\"{}\",\"flags\":{},\"size\":{},\"hex\":\"{}\"}}",
             EscapeJsonString(ea_name), desc.flags, desc.ea_value_size, hex);
       }
-      json += "]";
+      entries_json += "]";
+      if (truncated) {
+        text +=
+            std::format(" ... (+{} more)", list.descriptors_count - count);
+        out.json_value = std::format(
+            "{{\"truncated\":true,\"total_count\":{},\"shown\":{},\"entries\":{}}}",
+            list.descriptors_count, count, entries_json);
+      } else {
+        out.json_value = std::move(entries_json);
+      }
       out.formatted_value = std::move(text);
-      out.json_value = std::move(json);
       return out;
     }
     case EspVariantType::SecurityDescriptor: {
@@ -924,8 +956,9 @@ DecodedEspProperty DecodeEspProperty(const EspPropertyRaw& raw,
         break;
       }
       out.ok = true;
+      const bool truncated = list.strings_count > count;
       std::string formatted = "[";
-      std::string json = "[";
+      std::string entries_json = "[";
       for (std::size_t i = 0; i < count; ++i) {
         EspUnicodeStringRaw elem{};
         std::memcpy(&elem, list.strings + i, sizeof(elem));
@@ -934,15 +967,25 @@ DecodedEspProperty DecodeEspProperty(const EspPropertyRaw& raw,
         out.string_list.push_back(item);
         if (i > 0) {
           formatted += ", ";
-          json += ",";
+          entries_json += ",";
         }
         formatted += std::format("\"{}\"", item);
-        json += std::format("\"{}\"", EscapeJsonString(item));
+        entries_json += std::format("\"{}\"", EscapeJsonString(item));
+      }
+      if (truncated) {
+        formatted +=
+            std::format(", ... (+{} more)", list.strings_count - count);
       }
       formatted += "]";
-      json += "]";
+      entries_json += "]";
       out.formatted_value = std::move(formatted);
-      out.json_value = std::move(json);
+      if (truncated) {
+        out.json_value = std::format(
+            "{{\"truncated\":true,\"total_count\":{},\"shown\":{},\"entries\":{}}}",
+            list.strings_count, count, entries_json);
+      } else {
+        out.json_value = std::move(entries_json);
+      }
       return out;
     }
     case EspVariantType::Guid: {
@@ -1255,8 +1298,8 @@ std::vector<DecodedCollectionEntry> DecodeCollectionEntries(
       entry.integer_value = raw.integer;
       entry.signed_integer_value = signed_val;
       entry.formatted_value =
-          std::format("{} (0x{:X})", signed_val, raw.integer);
-      entry.json_value = std::format("{}", signed_val);
+          std::format("{} (0x{:X})", raw.integer, raw.integer);
+      entry.json_value = std::format("{}", raw.integer);
     } else if (collection_type == 2) {  // ESP_COLLECTION_TYPE_STRING
       (void)DecodeCountedUnicodeString(raw.string, entry.string_value, readable);
       entry.formatted_value = entry.string_value;
@@ -1264,13 +1307,19 @@ std::vector<DecodedCollectionEntry> DecodeCollectionEntries(
           std::format("\"{}\"", EscapeJsonString(entry.string_value));
     } else if (collection_type == kCollectionTypeBinary) {
       const std::uint32_t len = raw.binary.byte_length;
+      entry.total_byte_length = len;
       const auto* ptr = static_cast<const std::byte*>(raw.binary.buffer);
-      if (len > 0 && ptr != nullptr && readable(ptr, len)) {
+      const std::size_t preview_len =
+          std::min<std::size_t>(len, kMaxBinaryFormatBytes);
+      if (preview_len > 0 && ptr != nullptr && readable(ptr, preview_len)) {
         const auto* u8 = reinterpret_cast<const std::uint8_t*>(ptr);
-        entry.binary_value.assign(u8, u8 + len);
+        entry.binary_value.assign(u8, u8 + preview_len);
       }
-      const std::string hex =
+      std::string hex =
           FormatHexBytes(entry.binary_value.data(), entry.binary_value.size());
+      if (len > entry.binary_value.size() && !entry.binary_value.empty()) {
+        hex += std::format("...({}B)", len);
+      }
       entry.formatted_value = std::format("size={} hex={}", len, hex);
       entry.json_value =
           std::format("{{\"size\":{},\"hex\":\"{}\"}}", len, hex);
@@ -1587,11 +1636,11 @@ std::string FormatBoundedBufferParam(const void* data, std::uint32_t size,
 }
 
 std::string FormatRemoteIpAddressParam(const EspRemoteIpAddressRaw& ip) {
-  if (ip.address_family == 2u) {  // AF_INET
+  if (ip.address_family == 1u) {  // WESP ESP_NETWORK_ADDRESS_FAMILY_IPV4
     return std::format("{}.{}.{}.{}", ip.address[0], ip.address[1],
                        ip.address[2], ip.address[3]);
   }
-  if (ip.address_family == 23u) {  // AF_INET6
+  if (ip.address_family == 2u) {  // WESP ESP_NETWORK_ADDRESS_FAMILY_IPV6
     std::array<std::uint16_t, 8> groups{};
     for (std::size_t i = 0; i < 8; ++i) {
       groups[i] = static_cast<std::uint16_t>(

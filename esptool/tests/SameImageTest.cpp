@@ -179,3 +179,73 @@ TEST_CASE("SpliceWorkerCommandLine and BuildWorkerArguments splice --worker-stag
   CHECK(child_opt.positional[0] == "--literal");
   CHECK(child_opt.positional[1] == "space arg");
 }
+
+TEST_CASE("CA-M12: SpliceWorkerCommandLine and BuildWorkerArguments preserve flag values equal to -- or hop flags") {
+  // 1. SpliceWorkerCommandLine preserves `--context-value --`, `--pattern --worker`,
+  //    `--input --force-hop`, and `--client-name --worker-stage` without stripping or
+  //    misclassifying them, while still splicing before a real `--` separator.
+  const std::wstring raw =
+      L"esptool.exe match-pattern --pattern --worker --input --force-hop "
+      L"--client-name --worker-stage --context-value-type string "
+      L"--context-value -- -- --trailing";
+  const std::wstring spliced = SpliceWorkerCommandLine(raw, L"stage2");
+
+  const auto tokens = TokenizeWin32CommandLine(spliced);
+  std::vector<std::wstring> args;
+  args.reserve(tokens.size());
+  for (const ParsedCommandToken& t : tokens) {
+    args.push_back(t.value);
+  }
+  std::vector<wchar_t*> argv;
+  for (std::wstring& a : args) {
+    argv.push_back(a.data());
+  }
+  Options parsed;
+  std::string err;
+  REQUIRE(ParseOptions(static_cast<int>(argv.size()), argv.data(), parsed, err));
+  CHECK(parsed.worker);
+  CHECK(parsed.worker_stage == "stage2");
+  CHECK(parsed.no_elevate);
+  CHECK(parsed.pattern == "--worker");
+  CHECK(parsed.pattern_input == "--force-hop");
+  CHECK(parsed.client_name == "--worker-stage");
+  CHECK(parsed.context_value == "--");
+  REQUIRE(parsed.positional.size() == 1);
+  CHECK(parsed.positional[0] == "--trailing");
+
+  // 2. BuildWorkerArguments preserves the same tricky values on round-trip.
+  WideArgv parent_argv({
+      L"context",
+      L"--context-key",
+      L"1",
+      L"--context-value-type",
+      L"string",
+      L"--context-value",
+      L"--",
+      L"--client-name",
+      L"--no-elevate",
+      L"--force-hop",
+  });
+  Options parent_opt;
+  REQUIRE(ParseOptions(parent_argv.argc(), parent_argv.argv(), parent_opt, err));
+  const std::vector<std::wstring> worker_tokens =
+      BuildWorkerArguments(parent_opt, L"stage1");
+
+  std::vector<std::wstring> child_storage;
+  child_storage.push_back(L"esptool");
+  for (const std::wstring& w : worker_tokens) {
+    child_storage.push_back(w);
+  }
+  std::vector<wchar_t*> child_ptrs;
+  for (std::wstring& w : child_storage) {
+    child_ptrs.push_back(w.data());
+  }
+  Options child_opt;
+  REQUIRE(ParseOptions(static_cast<int>(child_ptrs.size()), child_ptrs.data(),
+                       child_opt, err));
+  CHECK(child_opt.worker);
+  CHECK(child_opt.no_elevate);
+  CHECK_FALSE(child_opt.force_hop);
+  CHECK(child_opt.context_value == "--");
+  CHECK(child_opt.client_name == "--no-elevate");
+}

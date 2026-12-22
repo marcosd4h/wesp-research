@@ -83,7 +83,8 @@ constexpr std::uint32_t kProcessFlagsMatchModeMask = 0x00000018u;
   return false;
 }
 
-// Rust FFI BOOL validator in espclient.dll enforces (val & 0xFFFFFFFE) == 0.
+// Canonical 0/1 BOOL encoding (espclient.dll coerces BOOL fields via != 0;
+// strict < 2 applies to Flags on the 6 single-flag SKIP_IF_OBJECT_ABSENT configs).
 [[nodiscard]] constexpr bool IsValidConfigBool(std::uint32_t val) noexcept {
   return (val & 0xFFFFFFFEu) == 0u;
 }

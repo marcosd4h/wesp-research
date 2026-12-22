@@ -617,7 +617,9 @@ TEST_CASE("DecodeCollectionEntries and DecodeClientDescriptorRaw decode all vari
 TEST_CASE("G-05/G-14/G-15/G-22: signed INT64 collections, MemoryAddressBasic 8 fields, full TokenPrivileges/Groups with truncation metadata, and StorageBusType/DeviceType names") {
   using namespace esptool::esp;
 
-  // G-05: Signed INT64 integer collection entries (negative, zero, positive, INT64_MIN)
+  // G-05 / BUG-06: INTEGER collection entries store signed two's-complement in
+  // signed_integer_value while serializing unsigned UINT64 in formatted_value
+  // and json_value (matching wesp.sys unsigned u64 and context --json).
   {
     const std::array<std::int64_t, 4> vals = {
         -42LL, -1LL, 0LL, std::numeric_limits<std::int64_t>::min()};
@@ -628,15 +630,59 @@ TEST_CASE("G-05/G-14/G-15/G-22: signed INT64 collections, MemoryAddressBasic 8 f
     const auto decoded = DecodeCollectionEntries(raw.data(), 4, 1);
     REQUIRE(decoded.size() == 4);
     CHECK(decoded[0].signed_integer_value == -42LL);
-    CHECK(decoded[0].formatted_value.starts_with("-42 "));
-    CHECK(decoded[0].json_value == "-42");
+    CHECK(decoded[0].integer_value == static_cast<std::uint64_t>(-42LL));
+    CHECK(decoded[0].formatted_value.starts_with("18446744073709551574 "));
+    CHECK(decoded[0].json_value == "18446744073709551574");
     CHECK(decoded[1].signed_integer_value == -1LL);
-    CHECK(decoded[1].json_value == "-1");
+    CHECK(decoded[1].integer_value == 0xFFFFFFFFFFFFFFFFULL);
+    CHECK(decoded[1].json_value == "18446744073709551615");
     CHECK(decoded[2].signed_integer_value == 0LL);
     CHECK(decoded[2].json_value == "0");
     CHECK(decoded[3].signed_integer_value ==
           std::numeric_limits<std::int64_t>::min());
-    CHECK(decoded[3].json_value == "-9223372036854775808");
+    CHECK(decoded[3].json_value == "9223372036854775808");
+  }
+
+  // CA-H18: oversized binary byte_length in context keys and collection entries
+  // caps preview allocation to 256 bytes and records total_byte_length.
+  {
+    std::array<std::uint8_t, 300> backing{};
+    backing.fill(0xABu);
+    EspContextKeyInfoRaw ck{};
+    ck.key_id = 7;
+    ck.lifetime = 1;
+    ck.value_type = kContextKeyValueBinary;
+    ck.value.binary = {0x80000000u, 0u, backing.data()};
+    const DecodedContextKeyEntry dck = DecodeContextKeyInfo(ck);
+    CHECK(dck.total_byte_length == 0x80000000u);
+    CHECK(dck.binary_value.size() == 256u);
+    CHECK(dck.formatted_value.find("size=2147483648") != std::string::npos);
+
+    EspCollectionEntryRaw ce{};
+    ce.binary = {0x80000000u, 0u, backing.data()};
+    const auto dce = DecodeCollectionEntries(&ce, 1, kCollectionTypeBinary);
+    REQUIRE(dce.size() == 1);
+    CHECK(dce[0].total_byte_length == 0x80000000u);
+    CHECK(dce[0].binary_value.size() == 256u);
+  }
+
+  // CA-M24 / CA-L08: corrupt SID/ACL fail safely, and StringList/EaList emit
+  // truncation metadata when exceeding display caps.
+  {
+    std::array<std::uint8_t, 8> bad_sid = {0xFF, 0x00, 0, 0, 0, 0, 0, 0};
+    CHECK(FormatSidParam(bad_sid.data()) == "<invalid-sid>");
+
+    EspUnicodeStringRaw item{4, 0, 0, L"ab"};
+    std::vector<EspUnicodeStringRaw> many_strings(4100, item);
+    EspStringListRaw sl{4100u, 0u, many_strings.data()};
+    EspPropertyRaw p_sl{
+        1, static_cast<std::uint32_t>(EspVariantType::StringList),
+        reinterpret_cast<std::uintptr_t>(&sl)};
+    const DecodedEspProperty d_sl = DecodeEspProperty(p_sl, "File");
+    REQUIRE(d_sl.ok);
+    CHECK(d_sl.formatted_value.find("(+4 more)") != std::string::npos);
+    CHECK(d_sl.json_value.find("\"truncated\":true") != std::string::npos);
+    CHECK(d_sl.json_value.find("\"total_count\":4100") != std::string::npos);
   }
 
   // G-14: MemoryAddressBasic includes AllocationProtect and PartitionId in text & JSON

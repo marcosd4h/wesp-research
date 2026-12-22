@@ -16,17 +16,12 @@ namespace esptool::esp {
   return result < 0;
 }
 
-// Converts an NTSTATUS value to the corresponding HRESULT.
+// Converts an NTSTATUS value to the corresponding HRESULT (HRESULT_FROM_NT).
 [[nodiscard]] constexpr EspResult NtStatusToResult(
     std::uint32_t status) noexcept {
-  if (status >= kNtStatusErrorMask) {
-    return static_cast<EspResult>(status);
-  }
   constexpr std::uint32_t kFacilityNtBit = 0x10000000u;
-  constexpr std::uint32_t kSeverityCustomer = 0x20000000u;
-  constexpr std::uint32_t kHresultSeverityError = 0x40000000u;
-  return static_cast<EspResult>(status | kFacilityNtBit | kSeverityCustomer |
-                                kHresultSeverityError);
+  return status == 0u ? kOk
+                      : static_cast<EspResult>(status | kFacilityNtBit);
 }
 
 // Human-readable name for the HRESULT values the client library returns.

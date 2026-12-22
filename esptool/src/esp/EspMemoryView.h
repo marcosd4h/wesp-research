@@ -47,6 +47,9 @@ template <typename T>
                                         std::size_t offset,
                                         const std::byte** out,
                                         NotifyReadableFn readable) noexcept {
+  if (out == nullptr) {
+    return false;
+  }
   std::uint64_t value = 0;
   if (!ReadPod(base, offset, &value, readable)) {
     return false;

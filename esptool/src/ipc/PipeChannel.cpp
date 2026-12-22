@@ -19,7 +19,6 @@ namespace esptool::ipc {
 namespace {
 
 constexpr DWORD kPipeBufferSize = 64 * 1024;
-constexpr std::size_t kMaxFrameBytes = 4 * 1024 * 1024;
 constexpr std::size_t kFrameTagBytes = sizeof(std::uint32_t);
 constexpr std::size_t kStandbyInstanceCount = 12;
 constexpr DWORD kBusyWaitMs = 1000;
@@ -839,7 +838,13 @@ bool PipeServer::ServeOne(const RequestHandler& handler, std::string& error) {
           if (handler) {
             handler(request, response);
           }
-          const std::vector<std::byte> frame = Encode(response);
+          std::vector<std::byte> frame = Encode(response);
+          if (frame.size() > kMaxFrameBytes + sizeof(std::uint32_t)) {
+            Response oversize;
+            oversize.status = static_cast<std::int32_t>(0x80070057u);
+            oversize.payload = "response frame exceeds 4 MiB IPC limit";
+            frame = Encode(oversize);
+          }
           if (WriteExactly(pipe.get(), stop_ev, io_timeout,
                            std::span<const std::byte>(frame), error)) {
             wrote_response = true;
@@ -851,10 +856,13 @@ bool PipeServer::ServeOne(const RequestHandler& handler, std::string& error) {
     }
   }
 
-  if (wrote_response && !stop_requested_.load()) {
-    FlushFileBuffers(pipe.get());
+  // Do not call blocking FlushFileBuffers (it ignores stop_event and wedges on
+  // stalled readers). Only call DisconnectNamedPipe when no response was
+  // buffered; otherwise closing `pipe` preserves buffered bytes for the client
+  // to drain cleanly.
+  if (!wrote_response) {
+    DisconnectNamedPipe(pipe.get());
   }
-  DisconnectNamedPipe(pipe.get());
   return !stop_requested_.load() &&
          WaitForSingleObject(stop_ev, 0) != WAIT_OBJECT_0;
 }
@@ -898,6 +906,10 @@ bool PipeClient::Exchange(const Request& request, Response& response,
     return false;
   }
   const std::vector<std::byte> frame = Encode(request);
+  if (frame.size() > kMaxFrameBytes + sizeof(std::uint32_t)) {
+    error = "request frame exceeds 4 MiB IPC limit";
+    return false;
+  }
   if (!WriteExactly(pipe_.get(), nullptr, io_timeout_ms_,
                     std::span<const std::byte>(frame), error)) {
     return false;

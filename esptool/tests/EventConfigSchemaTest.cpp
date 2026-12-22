@@ -608,10 +608,12 @@ TEST_CASE("PropagateNestedDomainInclusions on 3002, 3008, and 3009 sets +1432/+1
 TEST_CASE("G-03 IoBase value slots, G-04 AccessState slots, and G-08 nested domain slots") {
   using namespace esptool::esp;
 
-  // G-03: All 18 minifilter I/O events expose all 5 ESP_IO_OPERATION_CONFIG base value slots.
-  constexpr std::array<std::uint32_t, 18> kIoEvents = {
-      2000, 2001, 2002, 2003, 2004, 3000, 3001, 3002, 3003,
-      3004, 3005, 3006, 3007, 3008, 3009, 4000, 4002, 5000,
+  // G-03 / CA-M16 / CA-L04: All 19 minifilter I/O events expose all 5
+  // ESP_IO_OPERATION_CONFIG base value slots AND all 4 requestor-thread-image
+  // slots (+272/+336/+400/+464).
+  constexpr std::array<std::uint32_t, 19> kIoEvents = {
+      2000, 2001, 2002, 2003, 2004, 3000, 3001, 3002, 3003, 3004,
+      3005, 3006, 3007, 3008, 3009, 4000, 4002, 5000, 6000,
   };
   for (const std::uint32_t ev : kIoEvents) {
     INFO("IO Event: " << ev);
@@ -620,8 +622,23 @@ TEST_CASE("G-03 IoBase value slots, G-04 AccessState slots, and G-08 nested doma
     CHECK(ResolveEventValueSlot(ev, "OperationFlags") != nullptr);
     CHECK(ResolveEventValueSlot(ev, "RequestorModeIsKernelMode") != nullptr);
     CHECK(ResolveEventValueSlot(ev, "IoPriorityHint") != nullptr);
+    const auto rti_fs =
+        ResolveEventFilterSlot(ev, kFilterCtorFileStream, "requestor-thread-image");
+    const auto rti_f =
+        ResolveEventFilterSlot(ev, kFilterCtorFile, "requestor-thread-image");
+    const auto rti_v =
+        ResolveEventFilterSlot(ev, kFilterCtorVolume, "requestor-thread-image");
+    const auto rti_d =
+        ResolveEventFilterSlot(ev, kFilterCtorDisk, "requestor-thread-image");
+    REQUIRE(rti_fs.has_value());
+    REQUIRE(rti_f.has_value());
+    REQUIRE(rti_v.has_value());
+    REQUIRE(rti_d.has_value());
+    CHECK(rti_fs->mode_flags_offset == 272u);
+    CHECK(rti_f->mode_flags_offset == 336u);
+    CHECK(rti_v->mode_flags_offset == 400u);
+    CHECK(rti_d->mode_flags_offset == 464u);
   }
-  CHECK(ResolveEventValueSlot(6000, "IoPriorityHint") != nullptr);
 
   // G-04: All 6 AccessState fields on FoCreate(2000), FoOpen(2001), PipeCreate(5000), MailslotCreate(6000).
   struct AccessStateExpect {
@@ -680,7 +697,7 @@ TEST_CASE("G-01 parent-chain fixes, G-06 objectFlags, G-07 ECP descriptors, G-12
   REQUIRE(session.Connect(esptool::model::ClientSpec{}));
   REQUIRE(session.CreateQueue());
 
-  // 1. G-01: scope="ancestors" defaults to walk flag 0x10 at depth 1 (not dead no-op),
+  // 1. G-01: scope="ancestors" defaults to walk flag 0x08 at depth 1 (not dead no-op),
   //    and parentDepth="3" attaches filter at depth 3 (not depth 1).
   {
     const auto doc = ParseRuleText(
@@ -880,6 +897,139 @@ TEST_CASE("G-01 parent-chain fixes, G-06 objectFlags, G-07 ECP descriptors, G-12
     CHECK(len_k == 77u);
   }
 
+  // 6. CA-M19: modifyKind override is validated against the event's supported
+  //    ESP_EVENT_MODIFY kind.
+  {
+    const auto bad_mk = ParseRuleText(
+        R"(<esptool><rule name="mk-bad" event="FoCreate" action="notify" modifyKind="1">)"
+        R"(<modify type="fo-create" accessToSet="0x80" accessToClear="0x2"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(bad_mk.ok);
+    CHECK(session.InstallRules(bad_mk.document) == InstallStatus::Failed);
+
+    const auto mk_no_mod = ParseRuleText(
+        R"(<esptool><rule name="mk-nomod" event="FoCreate" action="notify" modifyKind="3"/></esptool>)");
+    REQUIRE(mk_no_mod.ok);
+    CHECK(session.InstallRules(mk_no_mod.document) == InstallStatus::Failed);
+
+    const auto ok_mk = ParseRuleText(
+        R"(<esptool><rule name="mk-ok" event="FoCreate" action="notify" modifyKind="3">)"
+        R"(<modify type="fo-create" accessToSet="0x80" accessToClear="0x2"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(ok_mk.ok);
+    CHECK(session.InstallRules(ok_mk.document) == InstallStatus::Complete);
+  }
+
+  // 7. CA-M21: Sibling <filter scope="parent"> roots AND-fold cleanly,
+  //    and objectFlags on parent nested Token applies to sub_bytes (+64).
+  {
+    const auto sib_parent = ParseRuleText(
+        R"(<esptool><rule name="sib-p" event="ProcessCreate" action="notify">)"
+        R"(<filter type="process" scope="parent" property="6" op="gt" value="4"/>)"
+        R"(<filter type="process" scope="parent" property="13" op="eq" value="1"/>)"
+        R"(<filter type="token" scope="parent" skipIfAbsent="true" property="11" op="ge" value="0x2000"/>)"
+        R"(</rule></esptool>)");
+    REQUIRE(sib_parent.ok);
+    REQUIRE(session.InstallRules(sib_parent.document) ==
+            InstallStatus::Complete);
+    const auto* p1 = static_cast<const EspProcessConfigRaw*>(
+        PtrAt(state.last_blob_copy.bytes, 384));
+    REQUIRE(p1 != nullptr);
+    CHECK(p1->base.object_config.filter != nullptr);
+    CHECK(p1->token_config.mode_flags == 1u);
+    CHECK(p1->token_config.object_config.filter != nullptr);
+  }
+
+  // 8. CA-H17: Transitive multi-level subrules (A -> B -> C) stay live and
+  //    escalate DocumentRequiredQueueLifetime to Persisted (3).
+  {
+    const auto nested_sub = ParseRuleText(
+        R"(<esptool>)"
+        R"(<rule name="leaf_c" event="ProcessCreate" subrule="true" action="notify"/>)"
+        R"(<rule name="mid_b" event="ProcessCreate" subrule="true" action="match-subrules"><subrule ref="leaf_c"/></rule>)"
+        R"(<rule name="top_a" event="ProcessCreate" lifetime="persisted" action="match-subrules"><subrule ref="mid_b"/></rule>)"
+        R"(</esptool>)");
+    REQUIRE(nested_sub.ok);
+    CHECK(DocumentRequiredQueueLifetime(nested_sub.document) ==
+          kEventQueueLifetimePersisted);
+    const std::size_t rules_before = session.InstalledRules().size();
+    REQUIRE(session.InstallRules(nested_sub.document) ==
+            InstallStatus::Complete);
+    // All 3 rules (leaf_c, mid_b, top_a) must remain tracked (grandchild not closed).
+    CHECK(session.InstalledRules().size() - rules_before == 3u);
+  }
+
+  // 9. CA-H17: Failed/mismatched EspGetRuleId closes handle and does NOT commit.
+  {
+    REQUIRE(api.BindExport(
+        "EspGetRuleId",
+        reinterpret_cast<FARPROC>(+[](void**, Guid* out) -> EspResult {
+          *out = Guid{};  // Null GUID -> rejected!
+          return kOk;
+        })));
+    const auto bad_id_doc = ParseRuleText(
+        R"(<esptool><rule name="null-id" event="ProcessCreate" action="notify"/></esptool>)");
+    REQUIRE(bad_id_doc.ok);
+    const std::size_t before = session.InstalledRules().size();
+    CHECK(session.InstallRules(bad_id_doc.document) == InstallStatus::Failed);
+    CHECK(session.InstalledRules().size() == before);
+  }
+
   session.Disconnect();
   g_sstate = nullptr;
+}
+
+TEST_CASE("P5-WRE-08: IsValidDomainObjectFlags matches espclient.dll across all 14 domain object configs") {
+  using namespace esptool::esp;
+
+  // 1. 6 single-flag SKIP_IF_OBJECT_ABSENT configs accept strictly Flags < 2 (0 or 1).
+  constexpr std::array<std::int32_t, 6> kSingleFlagCtors = {
+      kFilterCtorThread,     kFilterCtorToken, kFilterCtorFileObject,
+      kFilterCtorFileStream, kFilterCtorDisk,  kFilterCtorKtm,
+  };
+  for (const std::int32_t ctor : kSingleFlagCtors) {
+    INFO("Single-flag ctor: " << ctor);
+    CHECK(IsValidDomainObjectFlags(ctor, 0x00u));
+    CHECK(IsValidDomainObjectFlags(ctor, kObjFlagSkipIfObjectAbsent));
+    CHECK_FALSE(IsValidDomainObjectFlags(ctor, 0x02u));
+    CHECK_FALSE(IsValidDomainObjectFlags(ctor, 0x04u));
+    CHECK_FALSE(IsValidDomainObjectFlags(ctor, 0x08u));
+    CHECK_FALSE(IsValidDomainObjectFlags(ctor, 0x10u));
+    CHECK_FALSE(IsValidDomainObjectFlags(ctor, 0x1Fu));
+    CHECK_FALSE(IsValidDomainObjectFlags(ctor, 0x20u));
+    CHECK_FALSE(IsValidDomainObjectFlags(ctor, 0xFFFFFFFFu));
+  }
+
+  // 2. ESP_PROCESS_CONFIG accepts 0x00..0x1F with 0x08 & 0x10 mutually exclusive.
+  for (std::uint32_t flags = 0x00u; flags <= 0x3Fu; ++flags) {
+    INFO("Process flags: " << flags);
+    const bool expected = (flags < 0x20u) && ((flags & 0x18u) != 0x18u);
+    CHECK(IsValidDomainObjectFlags(kFilterCtorProcess, flags) == expected);
+  }
+  CHECK_FALSE(IsValidDomainObjectFlags(kFilterCtorProcess, 0xFFFFFFFFu));
+
+  // 3. Remaining 7 domain object configs enforce Flags == 0 strictly.
+  constexpr std::array<std::int32_t, 7> kZeroFlagCtors = {
+      kFilterCtorFile,        kFilterCtorVolume,
+      kFilterCtorRegistryKey, kFilterCtorRegistryKeyObject,
+      kFilterCtorDesktop,     kFilterCtorPipe,
+      kFilterCtorMailslot,
+  };
+  for (const std::int32_t ctor : kZeroFlagCtors) {
+    INFO("Zero-flag ctor: " << ctor);
+    CHECK(IsValidDomainObjectFlags(ctor, 0x00u));
+    CHECK_FALSE(IsValidDomainObjectFlags(ctor, 0x01u));
+    CHECK_FALSE(IsValidDomainObjectFlags(ctor, 0x02u));
+    CHECK_FALSE(IsValidDomainObjectFlags(ctor, 0x08u));
+    CHECK_FALSE(IsValidDomainObjectFlags(ctor, 0x10u));
+    CHECK_FALSE(IsValidDomainObjectFlags(ctor, 0x20u));
+    CHECK_FALSE(IsValidDomainObjectFlags(ctor, 0xFFFFFFFFu));
+  }
+
+  // Non-domain constructors (Client, Event, Untyped) also reject non-zero flags.
+  for (const std::int32_t ctor :
+       {kFilterCtorUntyped, kFilterCtorClient, kFilterCtorEvent}) {
+    CHECK(IsValidDomainObjectFlags(ctor, 0x00u));
+    CHECK_FALSE(IsValidDomainObjectFlags(ctor, 0x01u));
+  }
 }

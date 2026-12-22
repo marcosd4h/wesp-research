@@ -502,6 +502,11 @@ using CollectionResolverFn = std::function<bool(
                                             std::uint32_t& out_operator,
                                             bool& out_wrap_substring) noexcept;
 
+// Parses a single numerical transform operator name (numeric 1..9, symbolic
+// name with underscore or hyphen, or operator symbol +, -, *, /, %, &, |, ^, ~).
+[[nodiscard]] bool ParseNumericalTransformOpName(
+    std::string_view name, std::uint32_t& out_type) noexcept;
+
 // Parses a numerical transform specification list ("add:4,bitand:0xff,bitnot").
 [[nodiscard]] bool ParseNumericalTransformSpecs(
     std::string_view spec_csv,
