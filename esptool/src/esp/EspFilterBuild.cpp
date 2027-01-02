@@ -13,6 +13,7 @@
 #include "esp/EspComparandEncode.h"
 #include "esp/EspNtPath.h"
 #include "esp/EspRuleAbi.h"
+#include "esp/EspRulePlan.h"
 #include "esp/EspSession.h"
 #include "esp/EspStatus.h"
 #include "util/StrHelpers.h"
@@ -65,8 +66,7 @@ class UniqueFilterHandle {
 
 [[nodiscard]] std::uint32_t LeafProperty(
     const model::FilterNode& node) noexcept {
-  return node.propertyId != 0 ? node.propertyId
-                              : static_cast<std::uint32_t>(node.operand);
+  return node.propertyId != 0 ? node.propertyId : node.operand;
 }
 
 [[nodiscard]] const char* BinaryFilterExport(model::FilterKind kind) noexcept {
@@ -112,6 +112,22 @@ bool EspSession::ResolveFilterCollection(
     void*& out_collection_abi) {
   out_collection_abi = nullptr;
   Collection collection;
+  // Offline plans encode the same comparison payload without opening a
+  // collection. Its existence and actual type still require a live session.
+  if (planning_document_ != nullptr && !node.collectionName.empty()) {
+    for (const auto& item : planning_document_->collections) {
+      if (item.name == node.collectionName) {
+        if (!item.open && item.type != expected_collection_type) return false;
+        out_collection_abi = this;
+        return true;
+      }
+    }
+    std::array<std::uint8_t, text::kGuidOctets> bytes{};
+    if (!text::ParseGuid(node.collectionName, bytes) ||
+        IsNull(std::bit_cast<Guid>(bytes))) return false;
+    out_collection_abi = this;
+    return true;
+  }
   if (!node.collectionName.empty()) {
     collection = FindNamedCollection(node.collectionName);
     if (collection) {
@@ -147,6 +163,13 @@ bool EspSession::ResolveFilterCollection(
   if (node.value.empty()) {
     return false;
   }
+  // Validate inline entries with the live converter. Only handle creation
+  // depends on the session after the value has been encoded.
+  auto use_preview_handle = [&]() {
+    if (planning_document_ == nullptr) return false;
+    out_collection_abi = this;
+    return true;
+  };
   if (expected_collection_type == kCollectionTypeString) {
     const bool is_reg =
         (node.type == kFilterCtorRegistryKey && LeafProperty(node) == 1) ||
@@ -157,9 +180,10 @@ bool EspSession::ResolveFilterCollection(
         kCollectionStringFlagSupportPatternMatch |
         (node.caseSensitive.value_or(false) ? kCollectionStringFlagCaseSensitive
                                             : 0u);
-    if (!CreateStringCollection(ExpandFilterValue(node.value, is_reg),
-                                collection, sflags) ||
-        !collection) {
+    const auto value = ExpandFilterValue(node.value, is_reg);
+    if (value.empty() || value.size() > kMaxUtf16Bytes / sizeof(wchar_t)) return false;
+    if (use_preview_handle()) return true;
+    if (!CreateStringCollection(value, collection, sflags) || !collection) {
       return false;
     }
     out_collection_abi = collection.abi();
@@ -167,8 +191,9 @@ bool EspSession::ResolveFilterCollection(
   }
   if (expected_collection_type == kCollectionTypeInteger) {
     std::int64_t parsed = 0;
-    if (!ParseComparandSignedInt64(text::Trim(node.value), parsed) ||
-        !CreateIntegerCollection(parsed, collection) || !collection) {
+    if (!ParseComparandSignedInt64(text::Trim(node.value), parsed)) return false;
+    if (use_preview_handle()) return true;
+    if (!CreateIntegerCollection(parsed, collection) || !collection) {
       return false;
     }
     out_collection_abi = collection.abi();
@@ -185,9 +210,8 @@ bool EspSession::ResolveFilterCollection(
         is_ip ? TryEncodeIpBytes(node.value, bytes)
               : (ParseBinaryFilterBytes(node.value, false, bytes) ||
                  TryEncodeIpBytes(node.value, bytes));
-    if (!decoded) {
-      return false;
-    }
+    if (!decoded || bytes.empty()) return false;
+    if (use_preview_handle()) return true;
     if (!CreateBinaryCollection(bytes, collection) || !collection) {
       return false;
     }

@@ -11,6 +11,7 @@ function Invoke-HeldDeny {
         [string[]]$ControlCmdLines,
         [string]$ExpectedDeniedHresult = '0x80070005',
         [string]$ExpectNotifyEvent = '',
+        [string]$ExpectFileLeaf = '',
         [int]$DurationMs = 20000
     )
     Write-Output ""
@@ -43,7 +44,8 @@ function Invoke-HeldDeny {
         Start-Sleep -Milliseconds 150
         if (Test-Path -LiteralPath $holdLog) {
             $lt = Get-Content -LiteralPath $holdLog -Raw -ErrorAction SilentlyContinue
-            if ($lt -and ($lt -match 'rules: holding session|rules: rules installed, pumping')) {
+            if ($lt -and ($lt -match 'rules: holding session|rules: rules installed, pumping') -and
+                (!$ExpectNotifyEvent -or $lt -match '(?m)^\[INFO \] monitor: receive armed\r*$')) {
                 $installed = $true
                 break
             }
@@ -62,32 +64,37 @@ function Invoke-HeldDeny {
         return
     }
     Add-Case ($Title + '_installed') '0' 0 'deny' 'native-block-active'
-    Start-Sleep -Milliseconds 150
-
     try {
-        Invoke-TriggerBatch -TaskTag ('D-' + $Title) -CmdFile $denyCmd -OutFile $denyOut -Lines $DeniedCmdLines -DoneMarker 'DENY_DONE'
+        $denyDone = Invoke-TriggerBatch -TaskTag ('D-' + $Title) -CmdFile $denyCmd -OutFile $denyOut -Lines $DeniedCmdLines -DoneMarker 'DENY_DONE' -ExpectedDeniedHresult $ExpectedDeniedHresult
         $denyText = ''
         if (Test-Path -LiteralPath $denyOut) { $denyText = Get-Content -LiteralPath $denyOut -Raw }
-        $hrAlts = ($ExpectedDeniedHresult -split ',') | ForEach-Object { [regex]::Escape($_.Trim()) }
-        $hrRx = 'operation=DENIED\s+(?:' + ($hrAlts -join '|') + ')'
-        $denyOk = [bool]($denyText -imatch $hrRx)
+        $denyOk = $denyDone
         $denyNote = $(if ($denyText -imatch 'operation=DENIED\s+0x[0-9A-Fa-f]{8}') { $Matches[0] } else { 'deny-miss' })
         Add-Case ($Title + '_denied') '0' ($(if ($denyOk) { 0 } else { 1 })) 'deny' $denyNote
 
-        Invoke-TriggerBatch -TaskTag ('C-' + $Title) -CmdFile $ctrlCmd -OutFile $ctrlOut -Lines $ControlCmdLines -DoneMarker 'CTRL_DONE'
+        if ($ExpectNotifyEvent) {
+            $evOk = $false
+            $until = (Get-Date).AddMilliseconds($DurationMs)
+            while ($denyOk -and (Get-Date) -lt $until) {
+                $current = Get-Content -LiteralPath $holdLog -Raw -ErrorAction SilentlyContinue
+                if (!$current -or !$current.StartsWith($lt, [StringComparison]::Ordinal)) { break }
+                $delivery = $current.Substring($lt.Length)
+                if (Test-SmokeDelivery $delivery $ExpectNotifyEvent '' '' $ExpectFileLeaf) {
+                    $evOk = $true
+                    break
+                }
+                if ($delivery -match 'notification pump received') { break }
+                Start-Sleep -Milliseconds 100
+            }
+            Add-Case ($Title + '_notify_queue') '0' ($(if ($evOk) { 0 } else { 1 })) 'deny' ('expect-event=' + $ExpectNotifyEvent)
+        }
+        $ctrlDone = Invoke-TriggerBatch -TaskTag ('C-' + $Title) -CmdFile $ctrlCmd -OutFile $ctrlOut -Lines $ControlCmdLines -DoneMarker 'CTRL_DONE' -RequireOperation
         $ctrlText = ''
         if (Test-Path -LiteralPath $ctrlOut) { $ctrlText = Get-Content -LiteralPath $ctrlOut -Raw }
-        $ctrlOk = [bool]($ctrlText -imatch 'operation=OK')
+        $ctrlOk = $ctrlDone -and [bool]($ctrlText -imatch 'operation=OK')
         $ctrlNote = $(if ($ctrlText -imatch 'operation=\S+') { $Matches[0] } else { 'ctrl-miss' })
         Add-Case ($Title + '_negative') '0' ($(if ($ctrlOk) { 0 } else { 1 })) 'deny' $ctrlNote
 
-        if ($ExpectNotifyEvent) {
-            Start-Sleep -Milliseconds 300
-            $hLog = ''
-            if (Test-Path -LiteralPath $holdLog) { $hLog = Get-Content -LiteralPath $holdLog -Raw -ErrorAction SilentlyContinue }
-            $evOk = [bool]($hLog -match ('event=' + [regex]::Escape($ExpectNotifyEvent) + '(?:\(|\s|$)'))
-            Add-Case ($Title + '_notify_queue') '0' ($(if ($evOk) { 0 } else { 1 })) 'deny' ('expect-event=' + $ExpectNotifyEvent)
-        }
     } finally {
         $script:ActiveRuleLeaf = ''
         Get-Process -Name esptool -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -162,7 +169,7 @@ function Invoke-DenyCoverageSuite {
         -DeniedCmdLines @("powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-CreateNew.ps1`" -Path `"$bqDenied`"") `
         -ControlCmdLines @("powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-CreateNew.ps1`" -Path `"$bqCtrl`"") `
         -ExpectedDeniedHresult '0x80070005' `
-        -ExpectNotifyEvent '2000'
+        -ExpectNotifyEvent '2000' -ExpectFileLeaf ([IO.Path]::GetFileName($bqDenied))
 
     # Action=6 (ALLOW) overriding Action=5 (BLOCK) with notify="true"
     $allowFile = Join-Path $denyDir 'allow_override_2000.txt'
@@ -362,7 +369,8 @@ function Invoke-DenyCoverageSuite {
     try {
         Invoke-SerializeRules 'deny_boot_9000_installs' 'deny_boot_load_driver_9000.xml' '0x00000000'
     } finally {
-        [void](Invoke-SystemEsp 'deny_boot_9000_cleanup' "--worker unregister --all --no-provision --dll `"$Dll`"" 40)
+        $cleanupCode = (Invoke-SystemEsp 'deny_boot_9000_cleanup' "--worker unregister --all --no-provision --dll `"$Dll`"" 40)
+        Add-Case 'deny_boot_9000_cleanup' '0' $cleanupCode 'cleanup' 'unregister result'
     }
 
     # 8. Intentional negative refusal on 8000 (ObCreateHandle lacks 0x02) & 7000 suppress
@@ -371,7 +379,7 @@ function Invoke-DenyCoverageSuite {
     $out8000 = ''
     $outPath8000 = Join-Path $OutDir 'sys_deny_registry_object_refused.out'
     if (Test-Path -LiteralPath $outPath8000) { $out8000 = Get-Content -LiteralPath $outPath8000 -Raw }
-    $refusedOk = ($code8000 -eq 1) -and ($out8000 -match 'BLOCK \(5\) is unavailable for event type 8000')
+    $refusedOk = (($code8000 | Select-Object -Last 1) -eq 2) -and ($out8000 -match 'incompatible block action or reason')
     Add-Case 'deny_deny_registry_object_refused' '0' ($(if ($refusedOk) { 0 } else { 1 })) 'deny' '8000 BLOCK refused fail-closed'
 
     $regSuppress = New-UniqueRules (Join-Path $RulesDir 'deny_registry_create.xml')

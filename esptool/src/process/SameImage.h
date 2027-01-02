@@ -17,15 +17,26 @@ namespace esptool::process {
 struct LaunchOptions {
   bool inherit_stdio = false;
   bool hidden = false;
+  bool capture_result = false;
+  bool require_stdout = false;
   std::uint32_t wait_ms = 0xFFFFFFFFu;
   bool terminate_on_timeout = false;
   std::uint32_t timeout_exit_code =
       static_cast<std::uint32_t>(esp::kStatusCancelled);
 };
 
-// Result of CreateProcessW on this image.
+// Written to the private output pipe only after the worker invokes an export.
+struct ExerciseResult {
+  std::uint32_t result;
+  std::uint32_t caught;
+};
+
+// Result of CreateProcessW and waiting for the child.
 struct LaunchOutcome {
   bool created = false;
+  bool spawned = false;
+  bool result_confirmed = false;
+  bool caught = false;
   bool timed_out = false;
   std::uint32_t exit_code = 1;
   std::string error;

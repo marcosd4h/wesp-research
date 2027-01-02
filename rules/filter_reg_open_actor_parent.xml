@@ -1,8 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  Exercises RuleDescriptor CurrentProcessConfig (+680 -> +1064) actor parent
-  chain on RegOpenKey (7001), which has no event-blob process slot.
--->
+<!-- RegOpenKey (7001) has no process target. This rule checks the parent
+     of the process that opens the registry key. -->
 <esptool>
   <client name="esptool-reg-actor-parent" altitude="413040"/>
   <rules>

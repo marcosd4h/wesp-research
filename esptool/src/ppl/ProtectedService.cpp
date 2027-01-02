@@ -24,6 +24,7 @@
 #include <thread>
 #include <vector>
 
+#include "cli/Options.h"
 #include "esp/EspApi.h"
 #include "esp/EspCore.h"
 #include "esp/EspEventSchema.h"
@@ -33,6 +34,7 @@
 #include "esp/EspPropertyDecode.h"
 #include "esp/EspRefAbi.h"
 #include "esp/EspRuleAbi.h"
+#include "esp/EspRulePlan.h"
 #include "esp/EspSession.h"
 #include "esp/EspStatus.h"
 #include "ipc/PipeChannel.h"
@@ -275,95 +277,6 @@ void ReportScmStatus(DWORD current_state, DWORD win32_exit_code,
   add(esp::kEventCapNotifyOnCompletion, "NOTIFY_ON_COMPLETION");
   add(esp::kEventCapModify, "MODIFY");
   return out.empty() ? std::format("0x{:X}", caps) : out;
-}
-
-[[nodiscard]] bool ParseIpcPropertyList(std::string_view kind,
-                                        std::string_view raw,
-                                        std::vector<unsigned>& out) {
-  out.clear();
-  if (raw.empty()) {
-    return true;
-  }
-  const auto ctor = esp::ResolveFilterConstructorByName(kind);
-  for (const std::string& part : text::Split(raw, ',')) {
-    const std::string_view t = text::Trim(part);
-    if (t.empty()) {
-      return false;
-    }
-    if (t.size() > 8 &&
-        esp::EqualsAsciiCaseInsensitive(t.substr(0, 8), "context:")) {
-      std::uint64_t key = 0;
-      if (!text::ParseUnsigned(t.substr(8), key) ||
-          key > esp::kContextKeyMaxId) {
-        return false;
-      }
-      out.push_back(
-          esp::MakeContextKeyPropertyId(static_cast<std::uint32_t>(key)));
-      continue;
-    }
-    std::uint64_t num = 0;
-    if (text::ParseUnsigned(t, num)) {
-      if (num == 0 || num > std::numeric_limits<unsigned>::max()) {
-        return false;
-      }
-      out.push_back(static_cast<unsigned>(num));
-      continue;
-    }
-    if (ctor.has_value()) {
-      if (const auto pid = esp::ResolvePropertyByName(*ctor, t)) {
-        out.push_back(*pid);
-        continue;
-      }
-    }
-    return false;
-  }
-  return true;
-}
-
-[[nodiscard]] bool ParseIpcSupportedList(std::string_view kind,
-                                         std::string_view raw,
-                                         std::vector<unsigned>& out) {
-  out.clear();
-  if (raw.empty()) {
-    return true;
-  }
-  const std::string_view all_trim = text::Trim(raw);
-  if (text::EqualsIgnoreCase(all_trim, "all")) {
-    if (const auto ctor = esp::ResolveFilterConstructorByName(kind)) {
-      for (const esp::PropertySchemaEntry& e : esp::kPropertySchemas) {
-        if (e.ctor == *ctor && e.property_id != 0) {
-          out.push_back(e.property_id);
-        }
-      }
-    }
-    return !out.empty();
-  }
-  for (const std::string& part : text::Split(raw, ',')) {
-    const std::string_view t = text::Trim(part);
-    if (t.empty()) {
-      return false;
-    }
-    if (t.size() > 8 &&
-        esp::EqualsAsciiCaseInsensitive(t.substr(0, 8), "context:")) {
-      std::uint64_t key = 0;
-      if (!text::ParseUnsigned(t.substr(8), key) ||
-          key > esp::kContextKeyMaxId) {
-        return false;
-      }
-      out.push_back(
-          esp::MakeContextKeyPropertyId(static_cast<std::uint32_t>(key)));
-      continue;
-    }
-    std::uint64_t num = 0;
-    if (!text::ParseUnsigned(t, num) ||
-        num > std::numeric_limits<unsigned>::max()) {
-      return false;
-    }
-    if (num != 0) {
-      out.push_back(static_cast<unsigned>(num));
-    }
-  }
-  return true;
 }
 
 [[nodiscard]] bool ParseIpcFileId(std::string_view raw,
@@ -922,54 +835,20 @@ void CleanIpcOrphanClients(const esp::EspApi& api, const esp::Guid* skip_self,
   }
 }
 
-[[nodiscard]] bool ClearQueuesOnSession(const esp::EspApi& api,
-                                        esp::EspSession& target,
-                                        bool is_persistent_service_session,
-                                        int first_life, int last_life) {
-  bool ok = true;
-  esp::Guid active_qid{};
-  bool has_active_qid = false;
-  if (is_persistent_service_session && target.QueueHandle()) {
-    has_active_qid = target.GetQueueId(active_qid);
-  }
-  for (int life = first_life; life <= last_life; ++life) {
-    int c = 0;
-    std::vector<esp::Guid> qids;
-    if (!target.EnumerateEventQueueIds(life, c, &qids)) {
-      ok = false;
-      continue;
+[[nodiscard]] bool ClearQueuesOnSession(esp::EspSession& session) {
+  for (int lifetime = 1; lifetime <= 3; ++lifetime) {
+    int count = 0;
+    std::vector<esp::Guid> ids;
+    if (!session.EnumerateEventQueueIds(lifetime, count, &ids)) {
+      return false;
     }
-    for (const esp::Guid& qid : qids) {
-      if (is_persistent_service_session) {
-        if (has_active_qid && GuidEquals(qid, active_qid)) {
-          if (!target.ClearQueue()) {
-            ok = false;
-          }
-        } else {
-          // Use a transient ConnectExisting handle so we never destroy the
-          // persistent service session's own queue_handle_.
-          esp::EspSession helper(api);
-          helper.SetQuietOutput(true);
-          helper.SetUnregisterOnDisconnect(false);
-          if (!helper.ConnectExisting(target.ClientId()) ||
-              !helper.OpenQueueById(qid) || !helper.ClearQueue()) {
-            ok = false;
-          }
-          helper.Disconnect();
-        }
-      } else {
-        if (target.OpenQueue(qid)) {
-          if (!target.ClearQueue()) {
-            ok = false;
-          }
-          target.CloseQueue();
-        } else {
-          ok = false;
-        }
+    for (const auto& id : ids) {
+      if (!session.ClearQueueById(id)) {
+        return false;
       }
     }
   }
-  return ok;
+  return true;
 }
 
 [[nodiscard]] model::ParseOutcome BuildDefaultIpcNotifyRuleDocument(
@@ -1287,8 +1166,7 @@ DWORD ProtectedService::Run() {
         ipc::IpcRequestOptions default_opt{};
         model::ClientSpec client =
             UniqueIpcClientSpec("esptool-service", default_opt);
-        session_connected_ = session_->Connect(client);
-        if (session_connected_) {
+        if (session_->Connect(client)) {
           // Pre-create the service event queue synchronously before serving so
           // incoming IPC requests never race with connection setup.
           (void)session_->CreateQueue();
@@ -1328,7 +1206,7 @@ DWORD ProtectedService::Run() {
       response.payload = "espclient.dll is not loaded";
       return;
     }
-    HandleServiceRequest(*api_, *session_, session_connected_, request,
+    HandleServiceRequest(*api_, *session_, request,
                          response, stop_event_.get(), config_.provision);
   };
 
@@ -1355,7 +1233,6 @@ DWORD ProtectedService::Run() {
       session_->Disconnect();
       session_.reset();
     }
-    session_connected_ = false;
     if (api_) {
       api_->Unload();
       api_.reset();
@@ -1511,9 +1388,11 @@ bool Uninstall(const std::wstring& service_name, std::string& error) {
 }
 
 void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
-                          bool connected, const ipc::Request& request,
+                          const ipc::Request& request,
                           ipc::Response& response, HANDLE stop_event,
                           bool service_provision) {
+  session.BeginRequest();
+  const bool connected = static_cast<bool>(session.ClientHandle());
   response.status = esp::kOk;
   response.payload.clear();
   const ipc::IpcRequestOptions& opt = request.options;
@@ -1526,6 +1405,12 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
   auto execute_rule_id_mutation = [&](std::uint32_t update_type,
                                       std::string_view raw_rids,
                                       std::string_view cmd_label) {
+    std::vector<esp::Guid> rids;
+    if (!cli::ParseRuleIds(raw_rids, rids)) {
+      response.status = esp::kInvalidArg;
+      response.payload = "expected a nonempty list of rule GUIDs";
+      return;
+    }
     esp::EspSession* target = &session;
     std::unique_ptr<esp::EspSession> sub;
     if (!opt.guid.empty()) {
@@ -1545,27 +1430,6 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
         return;
       }
       target = sub.get();
-    }
-    std::vector<esp::Guid> rids;
-    for (const std::string& tok : text::Split(raw_rids, ',')) {
-      esp::Guid g{};
-      if (!ParseGuidStr(text::Trim(tok), g)) {
-        response.status = esp::kInvalidArg;
-        response.payload = "invalid rule GUID";
-        if (sub) {
-          sub->Disconnect();
-        }
-        return;
-      }
-      rids.push_back(g);
-    }
-    if (rids.empty()) {
-      response.status = esp::kInvalidArg;
-      response.payload = "at least one rule GUID is required";
-      if (sub) {
-        sub->Disconnect();
-      }
-      return;
     }
     bool ok = false;
     if (update_type == esp::kRuleUpdateTypeEnable) {
@@ -1605,7 +1469,71 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
     }
   };
 
-  switch (request.kind) {
+  const bool query = request.kind == ipc::RequestKind::Refs ||
+                     request.kind == ipc::RequestKind::Query;
+  const bool notify_query = query && opt.from_notify;
+  const int selectors = !opt.enable_rule.empty() + !opt.disable_rule.empty() +
+                        !opt.remove_rule.empty() + !opt.rule_id.empty();
+  const bool explicit_write = opt.context_set || opt.context_remove;
+  const bool has_context = opt.context_enum || HasCustomIpcContextOptions(opt);
+  const auto invalid_id = [](std::string_view value) {
+    esp::Guid id{};
+    return !value.empty() && (!ParseGuidStr(value, id) || esp::IsNull(id));
+  };
+  // A structured request may arrive without the CLI. Validate the decoded
+  // selection before opening a client or updating any session state.
+  if (invalid_id(opt.guid) || invalid_id(opt.mvi_guid) ||
+      invalid_id(opt.queue_guid)) {
+    response.status = esp::kInvalidArg;
+    response.payload = "expected a nonzero client or queue GUID";
+  } else if (request.kind == ipc::RequestKind::Unregister && opt.all &&
+             !opt.guid.empty()) {
+    response.status = esp::kInvalidArg;
+    response.payload = "select either --guid or --all";
+  } else if (selectors && request.kind != ipc::RequestKind::Rules &&
+             request.kind != ipc::RequestKind::RemoveRules &&
+             request.kind != ipc::RequestKind::EnableRule &&
+             request.kind != ipc::RequestKind::DisableRule &&
+             request.kind != ipc::RequestKind::DeleteRule) {
+    response.status = esp::kInvalidArg;
+    response.payload = "rule selectors require a rule mutation command";
+  } else if (query && !cli::ValidateQuerySelection(
+                 opt.kind, request.kind == ipc::RequestKind::Refs,
+                 notify_query, opt.duplicate, has_context, opt.properties,
+                 opt.supported, response.payload)) {
+    response.status = esp::kInvalidArg;
+  } else if ((query || request.kind == ipc::RequestKind::Context) &&
+      (opt.context_enum || notify_query) && HasCustomIpcContextOptions(opt) &&
+      !explicit_write) {
+    response.status = esp::kInvalidArg;
+    response.payload = "context updates require --context-set or --context-remove";
+  } else if (opt.require_all_properties &&
+             (!query || (!notify_query && opt.kind.empty()))) {
+    response.status = esp::kInvalidArg;
+    response.payload = "--require-all-properties requires a property family";
+  } else if (request.kind == ipc::RequestKind::Monitor && opt.expect_zero &&
+             (opt.duration_ms == 0 || opt.max_notifications == 0)) {
+    response.status = esp::kInvalidArg;
+    response.payload = "--expect-zero requires positive --duration and --max";
+  } else if (selectors > 1 || (opt.expect_zero && opt.allow_zero) ||
+             (opt.context_set && opt.context_remove)) {
+    response.status = esp::kInvalidArg;
+    response.payload = "conflicting request options";
+  }
+  if (esp::Failed(response.status)) {
+    if (want_json) {
+      JsonWriter jw;
+      jw.BeginEnvelope(false, CommandLabelForKind(request.kind), response.status);
+      jw.Key("error").String(response.payload);
+      jw.EndEnvelope();
+      emit_json(jw);
+    }
+    return;
+  }
+  // Notification queries share the complete rules path through submission.
+  // Keep request.kind unchanged so replies carry the requested operation.
+  const auto dispatch = notify_query ? ipc::RequestKind::Rules : request.kind;
+  switch (dispatch) {
     case ipc::RequestKind::Ping: {
       if (want_json) {
         JsonWriter jw;
@@ -1688,6 +1616,16 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
                          all_resolved ? esp::kOk : esp::kModNotFound);
         jw.Key("resolved").Uint64(api.ResolvedCount());
         jw.Key("total").Uint64(api.PeExportCount());
+        jw.Key("missing_count").Uint64(api.Missing().size());
+        jw.Key("exports").BeginArray();
+        for (const auto& descriptor : api.Exports()) {
+          jw.BeginObject();
+          jw.Key("name").String(descriptor.name);
+          jw.Key("arity").Uint64(descriptor.arity);
+          jw.Key("resolved").Bool(descriptor.address != nullptr);
+          jw.EndObject();
+        }
+        jw.EndArray();
         jw.EndEnvelope();
         emit_json(jw);
       } else {
@@ -1785,15 +1723,13 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
         if (outcome.invoked) {
           ++invoked;
         }
-        if (outcome.invoked &&
+        if (outcome.invoked && outcome.stage != "exception" &&
             esp::Succeeded(static_cast<esp::EspResult>(outcome.result))) {
           ++succeeded;
         } else if (outcome.invoked) {
           ++failed;
         }
-        const auto raw_u32 = static_cast<std::uint32_t>(outcome.result);
-        if (outcome.invoked &&
-            (raw_u32 & esp::kNtStatusErrorMask) == esp::kNtStatusErrorMask) {
+        if (outcome.stage == "exception") {
           ++faulted;
         }
       }
@@ -1811,6 +1747,21 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
         jw.Key("succeeded").Uint64(succeeded);
         jw.Key("failed").Uint64(failed);
         jw.Key("seh_fault_count").Uint64(faulted);
+        jw.Key("exports").BeginArray();
+        for (const auto& outcome : outcomes) {
+          const auto hr = static_cast<esp::EspResult>(outcome.result);
+          jw.BeginObject();
+          jw.Key("name").String(outcome.name);
+          jw.Key("arity").Uint64(outcome.arity);
+          jw.Key("stage").String(outcome.stage);
+          jw.Key("resolved").Bool(outcome.resolved);
+          jw.Key("invoked").Bool(outcome.invoked);
+          jw.Key("result").String(esp::HexResult(hr));
+          jw.Key("fault").Bool(outcome.stage == "exception");
+          jw.Key("detail").String(outcome.detail);
+          jw.EndObject();
+        }
+        jw.EndArray();
         jw.EndEnvelope();
         emit_json(jw);
       } else {
@@ -1843,21 +1794,31 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
         (void)sub.Connect(UniqueIpcClientSpec("esptool-ipc-c1", opt));
       }
       esp::Guid out_guid{};
+      bool caught = false;
       const std::int64_t raw =
-          esp::EspExercise::CallOne(api, sub, target, &out_guid);
+          esp::EspExercise::CallOne(api, sub, target, &out_guid, &caught);
       sub.Disconnect();
       const auto hr = static_cast<esp::EspResult>(raw);
-      response.status = esp::Succeeded(hr) ? esp::kOk : hr;
+      response.status = caught && esp::Succeeded(hr) ? esp::kFail : hr;
       if (want_json) {
         JsonWriter jw;
-        jw.BeginEnvelope(esp::Succeeded(hr), "call-one", hr);
+        jw.BeginEnvelope(!caught && esp::Succeeded(hr), "call-one", hr);
         jw.Key("export").String(target);
+        jw.Key("fault").Bool(caught);
         jw.Key("detail").String(esp::DescribeResult(hr));
+        if (!caught && esp::Succeeded(hr) && !esp::IsNull(out_guid)) {
+          jw.Key("guid").String(FormatGuidVal(out_guid));
+        }
         jw.EndEnvelope();
         emit_json(jw);
       } else {
         response.payload = std::format("{} {} {}", target, esp::HexResult(hr),
                                        esp::DescribeResult(hr));
+        if (caught) {
+          response.payload += " fault=true";
+        } else if (esp::Succeeded(hr) && !esp::IsNull(out_guid)) {
+          response.payload += std::format(" guid={}", FormatGuidVal(out_guid));
+        }
       }
       break;
     }
@@ -1895,6 +1856,14 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
     case ipc::RequestKind::Rules:
     case ipc::RequestKind::PersistRules:
     case ipc::RequestKind::Monitor: {
+      if (selectors != 0 &&
+          (request.kind != ipc::RequestKind::Rules || !request.payload.empty() ||
+           !opt.rule_id.empty() || opt.all_client || opt.lifetime_set ||
+           opt.clear_queue)) {
+        response.status = esp::kInvalidArg;
+        response.payload = "rule mutation requires one action and no XML";
+        break;
+      }
       std::string qopt_err;
       if (!ValidateIpcQueueOptions(opt, qopt_err)) {
         response.status = esp::kInvalidArg;
@@ -1939,7 +1908,30 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
           break;
         }
       }
-      const model::ParseOutcome parsed = model::ParseRuleText(request.payload);
+      const std::string raw_kind = text::ToLowerAscii(opt.kind);
+      std::string explicit_kind =
+          request.kind == ipc::RequestKind::Refs && raw_kind == "event"
+              ? std::string{}
+              : raw_kind;
+      if (notify_query && explicit_kind.empty() && !opt.properties.empty()) {
+        explicit_kind = "process";
+      }
+      const auto family = esp::CanonicalQueryKind(explicit_kind);
+      if (notify_query && (opt.context_enum || HasCustomIpcContextOptions(opt)) &&
+          (family == "client" || family == "event")) {
+        response.status = esp::kInvalidArg;
+        response.payload = "notification context requires an object reference";
+        break;
+      }
+      const bool used_default_doc = notify_query && request.payload.empty();
+      if (used_default_doc && (family == "client" || family == "event")) {
+        response.status = esp::kInvalidArg;
+        response.payload = "this notification query requires a rule document";
+        break;
+      }
+      const auto parsed = used_default_doc
+                              ? BuildDefaultIpcNotifyRuleDocument(explicit_kind)
+                              : model::ParseRuleText(request.payload);
       if (!parsed.ok) {
         response.status = esp::kInvalidArg;
         response.payload = std::format("parse error: {}", parsed.error);
@@ -1947,31 +1939,41 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
       }
       model::RuleDocument doc = parsed.document;
       if (request.kind == ipc::RequestKind::PersistRules) {
+        if (std::ranges::any_of(doc.rules, [](const auto& rule) {
+              return rule.modifier_override &&
+                     *rule.modifier_override < esp::kRuleLifetimePersisted;
+            })) {
+          response.status = esp::kInvalidArg;
+          response.payload = "persist-rules requires a persisted lifetime";
+          break;
+        }
         for (model::RuleSpec& s : doc.rules) {
           if (s.lifetime != model::RuleLifetime::PersistedEarlyBoot) {
             s.lifetime = model::RuleLifetime::Persisted;
           }
         }
       }
-      const bool has_persisted_rule =
-          std::ranges::any_of(doc.rules, [](const model::RuleSpec& spec) {
-            const std::uint32_t rl = spec.modifier_override.value_or(
-                static_cast<std::uint32_t>(spec.lifetime));
-            return rl >= esp::kRuleLifetimePersisted;
-          });
-
-      model::ClientSpec cspec = doc.client;
+      std::vector<unsigned> explicit_props;
+      IpcContextUpdateStorage context;
+      const bool update_context = notify_query && HasCustomIpcContextOptions(opt);
+      if (notify_query && !opt.properties.empty() &&
+          !cli::ParsePropertyIds(explicit_kind, opt.properties, explicit_props)) {
+        response.status = esp::kInvalidArg;
+        response.payload = "invalid --properties";
+        break;
+      }
+      if (update_context &&
+          !BuildIpcContextUpdate(opt, opt.context_remove, context,
+                                 response.payload)) {
+        response.status = esp::kInvalidArg;
+        break;
+      }
+      auto& cspec = doc.client;
       if (opt.client_name_set) {
         cspec.name = opt.client_name;
       }
       if (!opt.altitude.empty()) {
         cspec.altitude = opt.altitude;
-      }
-      const std::wstring wide_cname = text::ToUtf16(cspec.name);
-      if (wide_cname.empty() || wide_cname.size() > 256) {
-        response.status = esp::kInvalidArg;
-        response.payload = "client name must be 1..256 characters";
-        break;
       }
       if (!opt.guid.empty()) {
         esp::Guid override_id{};
@@ -1993,12 +1995,39 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
         cspec.hasGuid = true;
       } else if (!cspec.hasGuid && opt.mvi_guid_requested) {
         GUID raw{};
-        if (SUCCEEDED(CoCreateGuid(&raw))) {
-          cspec.guid = std::bit_cast<esp::Guid>(raw);
-          cspec.guid.data1 = kMviClientGuidData1;
-          cspec.hasGuid = true;
+        const HRESULT generated = CoCreateGuid(&raw);
+        if (FAILED(generated)) {
+          response.status = generated;
+          response.payload = "could not generate a client GUID";
+          break;
         }
+        cspec.guid = std::bit_cast<esp::Guid>(raw);
+        cspec.guid.data1 = kMviClientGuidData1;
+        cspec.hasGuid = true;
       }
+
+      const auto plan = esp::BuildRulePlan(doc);
+      if (!plan.ok) {
+        response.status = esp::kInvalidArg;
+        response.payload = plan.error;
+        break;
+      }
+      const bool needs_queue = esp::DocumentNeedsQueue(doc);
+      const bool requires_queue =
+          request.kind == ipc::RequestKind::Monitor || notify_query ||
+          opt.clear_queue || has_state_cb || qid_ptr != nullptr || opt.iocp ||
+          opt.queue_buffers_set || opt.max_workers_set;
+      if (!needs_queue && requires_queue) {
+        response.status = esp::kInvalidArg;
+        response.payload = "requested operation requires a notification queue";
+        break;
+      }
+      const bool has_persisted_rule =
+          std::ranges::any_of(doc.rules, [](const model::RuleSpec& spec) {
+            const std::uint32_t rl = spec.modifier_override.value_or(
+                static_cast<std::uint32_t>(spec.lifetime));
+            return rl >= esp::kRuleLifetimePersisted;
+          });
 
       if (opt.fresh) {
         const esp::Guid self_cid =
@@ -2008,11 +2037,10 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
 
       // Use a dedicated sub-session whenever client identity/persistence
       // differs from the persistent service session.
-      const bool use_sub_session =
+      const bool use_sub_session = notify_query ||
           request.kind == ipc::RequestKind::PersistRules ||
-          has_persisted_rule || !opt.guid.empty() || doc.client.hasGuid ||
-          !opt.mvi_guid.empty() || opt.mvi_guid_requested ||
-          opt.client_name_set || !opt.altitude.empty();
+          has_persisted_rule || cspec.hasGuid || opt.client_name_set ||
+          !opt.altitude.empty();
       std::unique_ptr<esp::EspSession> sub_holder;
       esp::EspSession* target_session = &session;
       bool reattached_existing = false;
@@ -2033,19 +2061,16 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
           target_session->Disconnect();
           break;
         }
-        if (request.kind == ipc::RequestKind::PersistRules ||
-            has_persisted_rule) {
-          target_session->SetUnregisterOnDisconnect(false);
-        }
-      } else if (!connected && !session.ClientHandle()) {
-        model::ClientSpec svc_spec = UniqueIpcClientSpec("esptool-service", opt);
-        if (session.Connect(svc_spec)) {
-          (void)session.CreateQueue();
+      } else if (!connected) {
+        if (!session.Connect(UniqueIpcClientSpec("esptool-service", opt))) {
+          response.status = LastFailureOrDefault(session);
+          response.payload = "EspConnectClient failed";
+          break;
         }
       }
 
       ScopedIpcQueueOptions scoped_qopts(*target_session, opt);
-      const bool needs_queue = esp::DocumentNeedsQueue(doc);
+      target_session->SetRequireAllProperties(opt.require_all_properties);
       if (needs_queue) {
         bool queue_ready = target_session->QueueHandle() &&
                            qid_ptr == nullptr &&
@@ -2057,9 +2082,6 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
           } else if (LastFailureOrDefault(*target_session) != esp::kNotFound) {
             response.status = LastFailureOrDefault(*target_session);
             response.payload = "EspOpenEventQueue failed";
-            if (sub_holder) {
-              sub_holder->Disconnect();
-            }
             break;
           }
         }
@@ -2068,12 +2090,6 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
                 esp::DocumentRequiredQueueLifetime(doc), qid_ptr)) {
           response.status = LastFailureOrDefault(*target_session);
           response.payload = "EspCreateEventQueue failed";
-          if (sub_holder) {
-            if (!reattached_existing) {
-              sub_holder->SetUnregisterOnDisconnect(true);
-            }
-            sub_holder->Disconnect();
-          }
           break;
         }
       }
@@ -2093,12 +2109,6 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
                                                          sc_rec_pct)) {
           response.status = LastFailureOrDefault(*target_session);
           response.payload = "EspSetEventQueueStateChangeCallback failed";
-          if (sub_holder) {
-            if (!reattached_existing) {
-              sub_holder->SetUnregisterOnDisconnect(true);
-            }
-            sub_holder->Disconnect();
-          }
           break;
         }
         // Always clean up state callback on the persistent service queue so
@@ -2107,20 +2117,16 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
           state_cb_guard.active = true;
         }
       }
-      if (needs_queue && opt.clear_queue) {
-        (void)target_session->ClearQueue();
+      if (opt.clear_queue && !target_session->ClearQueue()) {
+        response.status = LastFailureOrDefault(*target_session);
+        response.payload = "EspClearEventQueue failed";
+        break;
       }
 
       if (!opt.add_or_replace && !opt.replace_all) {
         if (!target_session->RemoveAllRules()) {
           response.status = LastFailureOrDefault(*target_session);
           response.payload = "EspRemoveAllRulesForClient failed";
-          if (sub_holder) {
-            if (!reattached_existing) {
-              sub_holder->SetUnregisterOnDisconnect(true);
-            }
-            sub_holder->Disconnect();
-          }
           break;
         }
       }
@@ -2132,13 +2138,88 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
                                        : esp::kRuleUpdateFlagsNone;
       const esp::InstallStatus installed =
           target_session->InstallRules(doc, utype, uflags);
+      // Existing registrations are never owned by the temporary session.
+      // Retain a new registration only after a persistent rule commits.
+      // A mixed document can partially succeed on transient rules alone.
+      if (std::ranges::any_of(target_session->RuleResults(), [](const auto& row) {
+            return row.committed && row.lifetime >= esp::kRuleLifetimePersisted;
+          })) {
+        target_session->SetUnregisterOnDisconnect(false);
+      }
+      const bool persist = request.kind == ipc::RequestKind::PersistRules;
       if (installed != esp::InstallStatus::Complete) {
         response.status = LastFailureOrDefault(*target_session);
-        if (sub_holder && !reattached_existing) {
-          sub_holder->SetUnregisterOnDisconnect(true);
+      }
+      const bool verified = persist && installed != esp::InstallStatus::Failed &&
+                            target_session->VerifyPersistedRules();
+      if (installed == esp::InstallStatus::Complete && persist && !verified) {
+        response.status = LastFailureOrDefault(*target_session);
+      } else if (installed == esp::InstallStatus::Complete && notify_query) {
+        auto& sub = *target_session;
+        sub.SetNotifyQueryMode();
+        if (update_context) {
+          sub.SetNotifyContextUpdate(context.update);
         }
-      } else if (request.kind == ipc::RequestKind::Monitor ||
-                 (opt.duration_set && opt.duration_ms > 0)) {
+        const bool need_cli_recipe =
+            !explicit_props.empty() || update_context || opt.context_enum ||
+            (!explicit_kind.empty() && !used_default_doc);
+        if (need_cli_recipe) {
+          model::QueryRecipe cli_recipe{};
+          cli_recipe.kind = explicit_kind;
+          cli_recipe.properties = std::move(explicit_props);
+          cli_recipe.context_set = update_context;
+          cli_recipe.context_enum = opt.context_enum;
+          sub.AddNotifyQueryRecipe(0, std::move(cli_recipe));
+        }
+        const bool wants_reg = std::ranges::any_of(
+            parsed.document.rules, [](const model::RuleSpec& s) {
+              return s.eventType == esp::kEventRegSetValueKey;
+            });
+        const bool wants_ktm = std::ranges::any_of(
+            parsed.document.rules, [](const model::RuleSpec& s) {
+              return s.eventType == esp::kEventKtmTransactionCommit;
+            });
+        const bool wants_fo = std::ranges::any_of(
+            parsed.document.rules, [](const model::RuleSpec& s) {
+              return s.eventType == esp::kEventFoCreate;
+            });
+        std::wstring fo_path;
+        UniqueHandle child_process;
+        if (wants_reg) {
+          (void)SpawnIpcRegSetValueTrigger();
+        } else if (wants_ktm) {
+          (void)SpawnIpcKtmCommitTrigger();
+        } else if (wants_fo) {
+          if (SpawnIpcFoCreateTrigger(fo_path)) {
+            sub.SetNotifyFallbackPath(fo_path);
+          }
+        } else {
+          DWORD child_pid = 0;
+          if (SpawnIpcProcessCreateTrigger(child_pid, child_process)) {
+            sub.SetNotifyFallbackPid(static_cast<int>(child_pid));
+          }
+        }
+        const esp::EspResult pump_hr =
+            opt.iocp
+                ? sub.PumpNotificationsIocp(opt.duration_ms, 1, stop_event)
+                : sub.PumpNotifications(opt.duration_ms, 1, stop_event);
+        if (esp::Failed(pump_hr)) {
+          response.status = pump_hr;
+        } else if (sub.NotificationsReceived() == 0) {
+          response.status = esp::kTimeout;
+        } else if (!sub.LastNotifyQueryOk()) {
+          response.status = LastFailureOrDefault(sub);
+        }
+        if (child_process) {
+          TerminateProcess(child_process.get(), 0);
+          WaitForSingleObject(child_process.get(), kIpcNotifyChildWaitMs);
+        }
+        if (!fo_path.empty()) {
+          DeleteFileW(fo_path.c_str());
+        }
+      } else if (installed == esp::InstallStatus::Complete &&
+                 (request.kind == ipc::RequestKind::Monitor ||
+                  (opt.duration_set && opt.duration_ms > 0))) {
         const unsigned max_ev =
             request.kind == ipc::RequestKind::Monitor
                 ? opt.max_notifications
@@ -2146,15 +2227,18 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
                        ? opt.max_notifications
                        : std::numeric_limits<unsigned>::max());
         const bool hold_full = request.kind != ipc::RequestKind::Monitor;
-        const esp::EspResult pump_hr = HoldOrPumpWithStop(
+        const auto pump_hr = HoldOrPumpWithStop(
             *target_session, needs_queue, opt.iocp, opt.duration_ms, max_ev,
             hold_full, stop_event);
         if (esp::Failed(pump_hr)) {
           response.status = pump_hr;
         } else if (request.kind == ipc::RequestKind::Monitor) {
           const unsigned got = target_session->NotificationsReceived();
-          if (opt.expect_zero) {
-            if (got != 0u) {
+          if (target_session->PumpStats().armed == 0) {
+            response.status = esp::kFail;
+          } else if (opt.expect_zero) {
+            if (got != 0u ||
+                target_session->PumpStats().stop_reason != "timeout") {
               response.status = esp::kFail;
             }
           } else if (!opt.allow_zero && got == 0u) {
@@ -2163,39 +2247,37 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
         }
       }
 
-      const auto rule_summaries = target_session->InstalledRuleSummaries();
-      std::vector<std::string> rule_ids;
-      for (const esp::Rule& r : target_session->InstalledRules()) {
-        esp::Guid rid{};
-        if (target_session->GetRuleId(r, rid)) {
-          rule_ids.push_back(FormatGuidVal(rid));
-        }
-      }
+      const auto& rule_summaries = target_session->InstalledRuleSummaries();
       const std::string cid_str = FormatGuidVal(target_session->ClientId());
       const unsigned notif_count = target_session->NotificationsReceived();
 
-      if (sub_holder) {
-        sub_holder->Disconnect();
-      }
-
-      const char* cmd_label =
-          request.kind == ipc::RequestKind::PersistRules
-              ? "persist-rules"
-              : (request.kind == ipc::RequestKind::Monitor ? "monitor"
-                                                           : "rules");
+      const auto cmd_label = CommandLabelForKind(request.kind);
+      const std::string out_kind =
+          explicit_kind.empty() ? "notify"
+                                : std::string(family);
       if (want_json) {
         JsonWriter jw;
         jw.BeginEnvelope(response.status == esp::kOk, cmd_label,
                          response.status);
         jw.Key("client_id").String(cid_str);
         jw.Key("parsed_rules").Uint64(doc.rules.size());
-        if (request.kind == ipc::RequestKind::Monitor) {
-          jw.Key("received").Uint64(notif_count);
+        jw.Key("received").Uint64(notif_count);
+        target_session->WritePumpDiagnostics(jw);
+        target_session->WriteRuleResults(jw);
+        if (persist) {
+          jw.Key("count").Uint64(rule_summaries.size());
+          jw.Key("verified").Bool(verified);
+        }
+        if (notify_query) {
+          const auto& sub = *target_session;
+          jw.Key("kind").String(out_kind);
+          jw.Key("context_key_count").Uint64(sub.DecodedContextKeys().size());
+          sub.WriteQueryResults(jw);
         }
         jw.Key("notifications").Uint64(notif_count);
         jw.Key("rule_ids").BeginArray();
-        for (const std::string& rid : rule_ids) {
-          jw.String(rid);
+        for (const auto& rule : rule_summaries) {
+          jw.String(FormatGuidVal(rule.id));
         }
         jw.EndArray();
         jw.Key("by_rule").BeginArray();
@@ -2211,6 +2293,21 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
         jw.EndEnvelope();
         emit_json(jw);
       } else {
+        if (notify_query) {
+          const auto& sub = *target_session;
+          const bool query_ok = esp::Succeeded(response.status);
+          std::string txt = std::format(
+              "{} kind={} {} properties={}",
+              request.kind == ipc::RequestKind::Refs ? "refs" : "query",
+              out_kind, query_ok ? "ok" : "fail",
+              sub.QueriedProperties().size());
+          for (const auto& qp : sub.QueriedProperties()) {
+            txt += std::format("\nprop {}:{} ({}) = {}", qp.family,
+                               qp.property_id, qp.property_name, qp.json_value);
+          }
+          response.payload = std::move(txt);
+          break;
+        }
         std::string txt = std::format(
             "parsed {} rules, install {}, client-id={}", doc.rules.size(),
             installed == esp::InstallStatus::Complete
@@ -2221,6 +2318,12 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
         if (request.kind == ipc::RequestKind::Monitor ||
             (opt.duration_set && opt.duration_ms > 0)) {
           txt += std::format("\nreceived {} notifications", notif_count);
+        }
+        if (persist) {
+          txt += verified ? "\nverified" : "\nverification incomplete";
+        }
+        if (esp::Failed(response.status)) {
+          txt += std::format("\nfailed {}", esp::HexResult(response.status));
         }
         response.payload = std::move(txt);
       }
@@ -2292,6 +2395,16 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
     case ipc::RequestKind::EnableRule:
     case ipc::RequestKind::DisableRule:
     case ipc::RequestKind::DeleteRule: {
+      if (!request.payload.empty() ||
+          (!opt.enable_rule.empty() && request.kind != ipc::RequestKind::EnableRule) ||
+          (!opt.disable_rule.empty() && request.kind != ipc::RequestKind::DisableRule) ||
+          (!opt.remove_rule.empty() && request.kind != ipc::RequestKind::DeleteRule &&
+           request.kind != ipc::RequestKind::RemoveRules) ||
+          (selectors != 0 && (opt.all_client || opt.lifetime_set || opt.clear_queue))) {
+        response.status = esp::kInvalidArg;
+        response.payload = "conflicting rule selectors or scope";
+        break;
+      }
       std::string raw_rids;
       if (request.kind == ipc::RequestKind::EnableRule) {
         raw_rids = !opt.enable_rule.empty() ? opt.enable_rule : opt.rule_id;
@@ -2351,7 +2464,7 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
                           static_cast<int>(opt.collection_lifetime))
                     : target->RemoveAllRules();
       if (ok && opt.clear_queue) {
-        if (!ClearQueuesOnSession(api, *target, sub == nullptr, 1, 3)) {
+        if (!ClearQueuesOnSession(*target)) {
           ok = false;
         }
       }
@@ -2500,8 +2613,11 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
         const std::uint32_t create_life =
             opt.lifetime_set ? opt.collection_lifetime
                              : esp::kEventQueueLifetimeClientSession;
-        if (sub->CreateQueue(create_life, qid_ptr) && opt.clear_queue) {
-          (void)sub->ClearQueue();
+        if (!sub->CreateQueue(create_life, qid_ptr) ||
+            (opt.clear_queue && !sub->ClearQueue())) {
+          response.status = LastFailureOrDefault(*sub);
+          response.payload = "queue creation or clear failed";
+          break;
         }
         target = sub.get();
       }
@@ -2515,49 +2631,47 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
       esp::Guid active_svc_qid{};
       bool has_active_svc_qid = false;
       bool cleared_active_svc_queue = false;
-      if (sub == nullptr && target->QueueHandle()) {
-        has_active_svc_qid = target->GetQueueId(active_svc_qid);
+      if (opt.clear_queue && target->QueueHandle()) {
+        if (sub && qid_ptr != nullptr) {
+          active_svc_qid = *qid_ptr;
+          has_active_svc_qid = true;
+          cleared_active_svc_queue = true;
+        } else {
+          has_active_svc_qid = target->GetQueueId(active_svc_qid);
+        }
       }
       for (int life = first_l; life <= last_l; ++life) {
         int c = 0;
         std::vector<esp::Guid> qids;
         if (!target->EnumerateEventQueueIds(life, c, &qids)) {
           ok = false;
+          break;
         }
         total += c;
         if (opt.clear_queue) {
           for (const esp::Guid& qid : qids) {
-            if (sub == nullptr) {
-              if (has_active_svc_qid && GuidEquals(qid, active_svc_qid)) {
-                cleared_active_svc_queue = true;
-                if (!target->ClearQueue()) {
-                  ok = false;
-                }
-              } else {
-                esp::EspSession helper(api);
-                helper.SetQuietOutput(true);
-                helper.SetUnregisterOnDisconnect(false);
-                if (!helper.ConnectExisting(target->ClientId()) ||
-                    !helper.OpenQueueById(qid) || !helper.ClearQueue()) {
-                  ok = false;
-                }
-                helper.Disconnect();
+            if (has_active_svc_qid && GuidEquals(qid, active_svc_qid)) {
+              if (cleared_active_svc_queue) {
+                continue;
               }
-            } else if (target->OpenQueue(qid)) {
-              if (!target->ClearQueue()) {
-                ok = false;
-              }
-              target->CloseQueue();
+              cleared_active_svc_queue = true;
+              ok = target->ClearQueue();
             } else {
-              ok = false;
+              ok = target->ClearQueueById(qid);
             }
+            if (!ok) {
+              break;
+            }
+          }
+          if (!ok) {
+            break;
           }
         }
         for (const esp::Guid& qid : qids) {
           queue_items.emplace_back(life, FormatGuidVal(qid));
         }
       }
-      if (sub == nullptr && opt.clear_queue && target->QueueHandle() &&
+      if (ok && !sub && opt.clear_queue && target->QueueHandle() &&
           !cleared_active_svc_queue &&
           (!opt.lifetime_set ||
            opt.collection_lifetime == esp::kEventQueueLifetimeClientSession)) {
@@ -2612,10 +2726,11 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
       bool has_positional_qid = false;
       bool has_flag_qid = false;
       const std::string_view raw_qid = text::Trim(request.payload);
-      if (!raw_qid.empty()) {
-        if (!ParseGuidStr(raw_qid, explicit_qid)) {
+      if (!request.payload.empty()) {
+        if (!opt.queue_guid.empty() || !ParseGuidStr(raw_qid, explicit_qid) ||
+            esp::IsNull(explicit_qid)) {
           response.status = esp::kInvalidArg;
-          response.payload = "open-queue <queue-guid> is not a valid GUID";
+          response.payload = "open-queue expects a single nonzero queue GUID";
           break;
         }
         has_positional_qid = true;
@@ -2864,187 +2979,9 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
           raw_kind.empty() ? "all"
                            : std::string(esp::CanonicalQueryKind(raw_kind));
 
-      // Notify-driven execution (`ipc query --from-notify` / `ipc refs --from-notify`).
-      if (opt.from_notify) {
-        const std::string explicit_kind =
-            (request.kind == ipc::RequestKind::Refs && raw_kind == "event")
-                ? std::string{}
-                : raw_kind;
-        const bool used_default_doc = request.payload.empty();
-        const model::ParseOutcome parsed =
-            used_default_doc
-                ? BuildDefaultIpcNotifyRuleDocument(explicit_kind)
-                : model::ParseRuleText(request.payload);
-        if (!parsed.ok) {
-          response.status = esp::kInvalidArg;
-          response.payload = std::format("rule parse error: {}", parsed.error);
-          break;
-        }
-        std::vector<unsigned> explicit_props;
-        if (!opt.properties.empty() &&
-            !ParseIpcPropertyList(
-                explicit_kind.empty() ? "process" : explicit_kind,
-                opt.properties, explicit_props)) {
-          response.status = esp::kInvalidArg;
-          response.payload = "invalid --properties";
-          break;
-        }
-
-        esp::EspSession sub(api);
-        sub.SetQuietOutput(true);
-        ApplyIpcQueueOptions(sub, opt);
-        model::ClientSpec cspec = parsed.document.client;
-        if (opt.client_name_set && !opt.client_name.empty()) {
-          cspec.name = opt.client_name;
-        }
-        if (!opt.altitude.empty()) {
-          cspec.altitude = opt.altitude;
-        }
-        if (!opt.guid.empty()) {
-          esp::Guid override_id{};
-          if (!ParseGuidStr(opt.guid, override_id)) {
-            response.status = esp::kInvalidArg;
-            response.payload = "--guid is not a valid GUID";
-            break;
-          }
-          cspec.guid = override_id;
-          cspec.hasGuid = true;
-        }
-        bool sub_conn = false;
-        if (cspec.hasGuid && !opt.guid.empty()) {
-          if (sub.ConnectExisting(cspec.guid)) {
-            sub.SetUnregisterOnDisconnect(false);
-            sub_conn = true;
-          }
-        }
-        if (!sub_conn && !sub.Connect(cspec)) {
-          response.status = LastFailureOrDefault(sub);
-          response.payload = "EspConnectClient failed";
-          sub.Disconnect();
-          break;
-        }
-        bool prep_ok =
-            sub.CreateQueue(esp::DocumentRequiredQueueLifetime(parsed.document)) &&
-            sub.RemoveAllRules() &&
-            (sub.InstallRules(parsed.document, esp::kRuleUpdateTypeAdd,
-                              esp::kRuleUpdateFlagsNone) ==
-             esp::InstallStatus::Complete);
-        bool query_ok = false;
-        if (prep_ok) {
-          const bool need_cli_recipe =
-              !explicit_props.empty() || opt.context_set || opt.context_enum ||
-              (!explicit_kind.empty() && !used_default_doc);
-          if (need_cli_recipe) {
-            model::QueryRecipe cli_recipe{};
-            cli_recipe.kind = explicit_kind;
-            cli_recipe.properties = std::move(explicit_props);
-            cli_recipe.context_set = opt.context_set;
-            cli_recipe.context_enum = opt.context_enum;
-            sub.AddNotifyQueryRecipe(0, std::move(cli_recipe));
-          }
-          const bool wants_reg = std::ranges::any_of(
-              parsed.document.rules, [](const model::RuleSpec& s) {
-                return s.eventType == esp::kEventRegSetValueKey;
-              });
-          const bool wants_ktm = std::ranges::any_of(
-              parsed.document.rules, [](const model::RuleSpec& s) {
-                return s.eventType == esp::kEventKtmTransactionCommit;
-              });
-          const bool wants_fo = std::ranges::any_of(
-              parsed.document.rules, [](const model::RuleSpec& s) {
-                return s.eventType == esp::kEventFoCreate;
-              });
-          std::wstring fo_path;
-          UniqueHandle child_process;
-          if (wants_reg) {
-            (void)SpawnIpcRegSetValueTrigger();
-          } else if (wants_ktm) {
-            (void)SpawnIpcKtmCommitTrigger();
-          } else if (wants_fo) {
-            if (SpawnIpcFoCreateTrigger(fo_path)) {
-              sub.SetNotifyFallbackPath(fo_path);
-            }
-          } else {
-            DWORD child_pid = 0;
-            if (SpawnIpcProcessCreateTrigger(child_pid, child_process)) {
-              sub.SetNotifyFallbackPid(static_cast<int>(child_pid));
-            }
-          }
-          const esp::EspResult pump_hr =
-              opt.iocp
-                  ? sub.PumpNotificationsIocp(opt.duration_ms, 1, stop_event)
-                  : sub.PumpNotifications(opt.duration_ms, 1, stop_event);
-          if (esp::Failed(pump_hr)) {
-            response.status = pump_hr;
-            query_ok = false;
-          } else {
-            query_ok =
-                sub.NotificationsReceived() > 0 && sub.LastNotifyQueryOk();
-            if (sub.NotificationsReceived() > 0 && explicit_kind.empty() &&
-                opt.properties.empty() && !opt.context_set &&
-                !opt.context_enum &&
-                std::ranges::all_of(parsed.document.rules,
-                                    [](const model::RuleSpec& s) {
-                                      return s.queries.empty();
-                                    })) {
-              query_ok = sub.QueryFromNotification();
-            }
-          }
-          if (child_process) {
-            TerminateProcess(child_process.get(), 0);
-            WaitForSingleObject(child_process.get(), kIpcNotifyChildWaitMs);
-          }
-          if (!fo_path.empty()) {
-            DeleteFileW(fo_path.c_str());
-          }
-        }
-        if (!query_ok && response.status == esp::kOk) {
-          response.status = LastFailureOrDefault(sub, esp::kTimeout);
-        }
-        const std::string out_kind =
-            explicit_kind.empty() ? "notify" : canon_kind;
-        if (want_json) {
-          JsonWriter jw;
-          jw.BeginEnvelope(
-              query_ok,
-              request.kind == ipc::RequestKind::Refs ? "refs" : "query",
-              response.status);
-          jw.Key("kind").String(out_kind);
-          jw.Key("properties").BeginArray();
-          for (const auto& qp : sub.QueriedProperties()) {
-            jw.BeginObject();
-            jw.Key("family").String(qp.family);
-            jw.Key("id").Uint64(qp.property_id);
-            jw.Key("name").String(qp.property_name);
-            jw.Key("type").Uint64(qp.type);
-            jw.Key("type_name").String(qp.type_name);
-            jw.Key("ok").Bool(qp.ok);
-            jw.Key("value").RawValue(qp.json_value);
-            jw.EndObject();
-          }
-          jw.EndArray();
-          jw.Key("supported").BeginArray();
-          jw.EndArray();
-          jw.EndEnvelope();
-          emit_json(jw);
-        } else {
-          std::string txt = std::format(
-              "{} kind={} {} properties={}",
-              request.kind == ipc::RequestKind::Refs ? "refs" : "query",
-              out_kind, query_ok ? "ok" : "fail",
-              sub.QueriedProperties().size());
-          for (const auto& qp : sub.QueriedProperties()) {
-            txt += std::format("\nprop {}:{} ({}) = {}", qp.family,
-                               qp.property_id, qp.property_name, qp.json_value);
-          }
-          response.payload = std::move(txt);
-        }
-        sub.Disconnect();
-        break;
-      }
-
       esp::EspSession sub(api);
       sub.SetQuietOutput(true);
+      sub.SetRequireAllProperties(opt.require_all_properties);
       bool sub_connected = false;
       if (!opt.guid.empty()) {
         esp::Guid cid{};
@@ -3069,12 +3006,20 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
       std::string explicit_error;
       int ipc_obj_type = 0;
       std::uint64_t ipc_obj_id = 0;
+      const bool supported_only =
+          opt.properties.empty() && !opt.supported.empty() && !opt.duplicate &&
+          !HasCustomIpcContextOptions(opt) && !opt.context_enum;
       if (request.kind == ipc::RequestKind::Query && raw_kind.empty()) {
         ok = sub.QueryAllProperties();
       } else if (canon_kind == "client") {
+        if (opt.properties.empty() && opt.supported.empty()) {
+          response.status = esp::kInvalidArg;
+          response.payload = "query --kind client requires --properties or --supported";
+          break;
+        }
         std::vector<unsigned> ids;
         if (!opt.properties.empty()) {
-          if (!ParseIpcPropertyList(canon_kind, opt.properties, ids) ||
+          if (!cli::ParsePropertyIds(canon_kind, opt.properties, ids) ||
               ids.empty()) {
             response.status = esp::kInvalidArg;
             response.payload = "invalid --properties";
@@ -3087,7 +3032,7 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
         }
         if (!opt.supported.empty()) {
           std::vector<unsigned> sids;
-          if (!ParseIpcSupportedList(canon_kind, opt.supported, sids)) {
+          if (!cli::ParseSupportedProbeIds(canon_kind, opt.supported, sids)) {
             response.status = esp::kInvalidArg;
             response.payload = "invalid --supported";
             sub.Disconnect();
@@ -3101,8 +3046,7 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
           }
         }
       } else if (request.kind == ipc::RequestKind::Query &&
-                 ((opt.properties.empty() && !opt.supported.empty()) ||
-                  !esp::KindHasReferenceCreate(raw_kind))) {
+                 (supported_only || !esp::KindHasReferenceCreate(raw_kind))) {
         if (esp::SupportExportForKind(canon_kind) == nullptr) {
           response.status = esp::kInvalidArg;
           response.payload = std::format("unknown query kind: {}", raw_kind);
@@ -3111,7 +3055,7 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
         }
         if (!opt.supported.empty()) {
           std::vector<unsigned> sids;
-          if (!ParseIpcSupportedList(canon_kind, opt.supported, sids)) {
+          if (!cli::ParseSupportedProbeIds(canon_kind, opt.supported, sids)) {
             response.status = esp::kInvalidArg;
             response.payload = "invalid --supported";
             sub.Disconnect();
@@ -3158,7 +3102,7 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
             }
             if (!opt.properties.empty()) {
               std::vector<unsigned> ids;
-              if (!ParseIpcPropertyList(canon_kind, opt.properties, ids) ||
+              if (!cli::ParsePropertyIds(canon_kind, opt.properties, ids) ||
                   ids.empty()) {
                 response.status = esp::kInvalidArg;
                 response.payload = "invalid --properties";
@@ -3181,7 +3125,7 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
             }
             if (!opt.supported.empty()) {
               std::vector<unsigned> sids;
-              if (!ParseIpcSupportedList(canon_kind, opt.supported, sids)) {
+              if (!cli::ParseSupportedProbeIds(canon_kind, opt.supported, sids)) {
                 response.status = esp::kInvalidArg;
                 response.payload = "invalid --supported";
                 sub.CloseReference(ref);
@@ -3239,28 +3183,7 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
           }
           jw.EndArray();
         }
-        jw.Key("properties").BeginArray();
-        for (const auto& qp : sub.QueriedProperties()) {
-          jw.BeginObject();
-          jw.Key("family").String(qp.family);
-          jw.Key("id").Uint64(qp.property_id);
-          jw.Key("name").String(qp.property_name);
-          jw.Key("type").Uint64(qp.type);
-          jw.Key("type_name").String(qp.type_name);
-          jw.Key("ok").Bool(qp.ok);
-          jw.Key("value").RawValue(qp.json_value);
-          jw.EndObject();
-        }
-        jw.EndArray();
-        jw.Key("supported").BeginArray();
-        for (const auto& sp : sub.SupportedProbes()) {
-          jw.BeginObject();
-          jw.Key("kind").String(sp.kind);
-          jw.Key("id").Uint64(sp.property_id);
-          jw.Key("supported").Bool(sp.supported != 0);
-          jw.EndObject();
-        }
-        jw.EndArray();
+        sub.WriteQueryResults(jw);
         jw.EndEnvelope();
         emit_json(jw);
       } else if (!explicit_error.empty()) {
@@ -3346,13 +3269,15 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
               if (open_ptr != nullptr) {
                 target_col = *open_ptr;
               } else {
-                if (opt.collection_lifetime_set && !opt.all_client) {
-                  (void)sub.EnumerateCollectionIds(
-                      static_cast<int>(opt.collection_lifetime), total, &ids);
+                const bool listed = opt.collection_lifetime_set && !opt.all_client
+                    ? sub.EnumerateCollectionIds(
+                          static_cast<int>(opt.collection_lifetime), total, &ids)
+                    : sub.EnumerateAllCollectionsForClient(total, &ids);
+                if (!listed) {
+                  response.status = LastFailureOrDefault(sub);
+                } else if (ids.empty()) {
+                  response.status = esp::kNotFound;
                 } else {
-                  (void)sub.EnumerateAllCollectionsForClient(total, &ids);
-                }
-                if (!ids.empty()) {
                   target_col = ids.front();
                 }
               }
@@ -3365,7 +3290,7 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
               ok = RunCustomIpcCollectionSpec(sub, opt, false, open_ptr,
                                               created_id);
             }
-            if (opt.enum_ids) {
+            if (ok && opt.enum_ids) {
               if (opt.collection_lifetime_set && !opt.all_client) {
                 if (!sub.EnumerateCollectionIds(
                         static_cast<int>(opt.collection_lifetime), total,
@@ -3387,11 +3312,13 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
                   open_ptr != nullptr
                       ? *open_ptr
                       : (!ids.empty() ? ids.front() : esp::Guid{});
-              if (!esp::IsNull(target)) {
-                esp::Collection opened_col{};
-                if (!sub.OpenNamedCollection(target, opened_col)) {
-                  ok = false;
-                }
+              if (esp::IsNull(target)) {
+                response.status = esp::kNotFound;
+                ok = false;
+              } else {
+                esp::Collection opened{};
+                ok = sub.OpenNamedCollection(target, opened) &&
+                     sub.EnumerateCollectionEntries(opened);
               }
             }
           }
@@ -3424,12 +3351,18 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
                    : sub.ExerciseCollections();
         }
       }
-      if (!ok) {
+      if (!ok && esp::Succeeded(response.status)) {
         response.status = LastFailureOrDefault(sub);
       }
       if (want_json) {
         JsonWriter jw;
         jw.BeginEnvelope(ok, "collections", response.status);
+        jw.Key("client_id").String(FormatGuidVal(sub.ClientId()));
+        jw.Key("reattached").Bool(!opt.guid.empty());
+        jw.Key("entries_read").Bool(std::ranges::any_of(
+            sub.Steps(), [](const auto& step) {
+              return step.ok && step.step == "EspEnumerateCollectionEntries";
+            }));
         jw.Key("count").Uint64(sub.CollectionEntries().size());
         jw.Key("entries").BeginArray();
         for (const auto& ce : sub.CollectionEntries()) {
@@ -3497,7 +3430,7 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
               ok = false;
             }
           }
-        } else if (!opt.guid.empty() && opt.context_enum && !opt.context_set) {
+        } else if (opt.context_enum) {
           int count = 0;
           ok = sub.EnumerateClientContextKeys(count);
         } else {
@@ -3510,6 +3443,8 @@ void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
       if (want_json) {
         JsonWriter jw;
         jw.BeginEnvelope(ok, "context", response.status);
+        jw.Key("client_id").String(FormatGuidVal(sub.ClientId()));
+        jw.Key("reattached").Bool(!opt.guid.empty());
         jw.Key("count").Uint64(sub.DecodedContextKeys().size());
         jw.Key("keys").BeginArray();
         for (const auto& ck : sub.DecodedContextKeys()) {

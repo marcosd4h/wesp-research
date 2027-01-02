@@ -73,7 +73,6 @@ class ProtectedService {
   UniqueHandle ready_event_;
   std::atomic<bool> stop_requested_{false};
   std::mutex session_mutex_;
-  bool session_connected_ = false;
   std::unique_ptr<esp::EspApi> api_;
   std::unique_ptr<esp::EspSession> session_;
 };
@@ -89,10 +88,21 @@ class ProtectedService {
 // Dispatches a single IPC service request against the provided EspApi and
 // EspSession without requiring SCM or pipe state.
 void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
-                          bool connected, const ipc::Request& request,
+                          const ipc::Request& request,
                           ipc::Response& response,
                           HANDLE stop_event = nullptr,
                           bool service_provision = true);
+
+// Keep callers that supplied a startup snapshot source-compatible. Readiness
+// now follows the actual client handle, including connections made on retry.
+inline void HandleServiceRequest(const esp::EspApi& api, esp::EspSession& session,
+                                 bool, const ipc::Request& request,
+                                 ipc::Response& response,
+                                 HANDLE stop_event = nullptr,
+                                 bool service_provision = true) {
+  HandleServiceRequest(api, session, request, response, stop_event,
+                       service_provision);
+}
 
 // Creates a demand-start Win32 service that runs the supplied binary with
 // quoted --service, --pipe, and optional --dll/--log/--level/--permission args.

@@ -144,8 +144,7 @@ union alignas(8) EspContextKeyValueRaw {
 static_assert(sizeof(EspContextKeyValueRaw) == 16, "context value union 16");
 static_assert(alignof(EspContextKeyValueRaw) == 8, "context value align 8");
 
-// ESP_CONTEXT_KEY_UPDATE (40 bytes, 8-byte aligned, verified against
-// espclient.dll id=392, 393, 233, 234).
+// ESP_CONTEXT_KEY_UPDATE (40 bytes, 8-byte aligned).
 struct alignas(8) EspContextKeyUpdateRaw {
   std::int32_t key_id = kContextKeyId;
   std::uint32_t lifetime = kContextKeyLifetimeClientSession;
@@ -275,7 +274,7 @@ static_assert(offsetof(EspContextKeyUpdateRaw, value_kind) == 20,
 static_assert(offsetof(EspContextKeyUpdateRaw, value) == 24, "value at +24");
 
 // Validates an ESP_CONTEXT_KEY_UPDATE structure prior to FFI submission.
-// allow_binding_key is false for direct EspSet*ContextKey exports (id=233, 234)
+// allow_binding_key is false for direct EspSet*ContextKey exports
 // and true when embedded inside a rule's ESP_CONTEXT_KEY_CONFIG.
 [[nodiscard]] inline bool ValidateContextKeyUpdate(
     const EspContextKeyUpdateRaw& update, bool allow_binding_key) noexcept {

@@ -259,9 +259,8 @@ static_assert(offsetof(RuleDescriptor, tail) == 1120,
 static_assert(sizeof(RuleDescriptor) >= 1128, "rule descriptor minimum");
 static_assert(sizeof(RuleDescriptor) == 1152, "rule descriptor padded size");
 
-// Official ESP_ACCESS_MASK_MODIFICATION (8B, esptypes.h / espclient id=273 /
-// wesp.sys ID=1880): mask = (mask | access_to_set) & ~access_to_clear;
-// requires (access_to_set & access_to_clear) == 0.
+// ESP_ACCESS_MASK_MODIFICATION (8 bytes). Set and clear masks must be
+// disjoint. The result is (mask | access_to_set) & ~access_to_clear.
 struct alignas(4) EspAccessMaskModificationRaw {
   std::uint32_t access_to_set = 0;
   std::uint32_t access_to_clear = 0;
@@ -295,7 +294,7 @@ struct alignas(4) EspFsQueryOpenModifyRaw {
 static_assert(sizeof(EspFsQueryOpenModifyRaw) == kEventModifyFsQueryOpenBytes,
               "ESP_FS_QUERY_OPEN_FILE_MODIFY must be 4 bytes");
 
-// Official ESP_RULE_UPDATE_ENTRY (24B, esptypes.h / espclient id=1146):
+// ESP_RULE_UPDATE_ENTRY (24 bytes).
 // UpdateType 1=ADD / 2=ADD_OR_REPLACE read ESP_RULE at +8;
 // UpdateType 3=REMOVE / 4=ENABLE / 5=DISABLE read 16B GUID at +8..+23.
 struct alignas(8) RuleUpdateEntry {

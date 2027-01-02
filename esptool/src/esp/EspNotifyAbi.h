@@ -11,11 +11,11 @@ namespace esptool::esp {
 // Retained for PropertyQueryStore default process query count check.
 constexpr std::uint32_t kProcessQueryCountRequired = 3;
 
-// Official ESP_EVENT_NOTIFICATION_FLAGS (wesp-event-notifications.md).
+// ESP_EVENT_NOTIFICATION_FLAGS.
 constexpr std::uint32_t kNotificationFlagsNone = 0x00000000u;
 constexpr std::uint32_t kNotificationFlagDisconnected = 0x00000001u;
 
-// Official ESP_EVENT_OBJECT_TYPE (1..14; wesp-event-object-references.md).
+// ESP_EVENT_OBJECT_TYPE (1..14).
 enum class EspEventObjectType : std::uint32_t {
   None = 0,
   Thread = 1,
@@ -34,7 +34,7 @@ enum class EspEventObjectType : std::uint32_t {
   Token = 14,
 };
 
-// Official ESP_VARIANT_TYPE (0..32; wesp-property-queries.md).
+// ESP_VARIANT_TYPE (0..32).
 enum class EspVariantType : std::uint32_t {
   Error = 0,
   ContextKeyInfo = 1,

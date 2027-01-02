@@ -1,8 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  Exercises IoOperationConfig base value slots (RequestorModeIsKernelMode,
-  IrpFlags, OperationFlags, IoPriorityHint) on FoWrite (2003).
--->
+<!-- Check the common I/O fields RequestorModeIsKernelMode, IrpFlags,
+     OperationFlags and IoPriorityHint on FoWrite (2003). -->
 <esptool>
   <client name="esptool-fowrite-iobase" altitude="413140"/>
   <rules>

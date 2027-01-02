@@ -37,6 +37,17 @@ using esptool::esp::kOk;
 
 namespace {
 
+struct DispatchCounts {
+  unsigned registrations = 0;
+  unsigned connections = 0;
+  unsigned enumerations = 0;
+  unsigned unregistrations = 0;
+  unsigned queues = 0;
+};
+DispatchCounts g_dispatch_calls;
+
+int g_context_writes = 0;
+int g_bulk_removals = 0;
 int g_dispatch_handle_seed = 0x4000;
 
 void* NextMockPtr() noexcept {
@@ -47,15 +58,21 @@ void* NextMockPtr() noexcept {
 void __fastcall StubFreeMemory(void* ptr) { std::free(ptr); }
 
 EspResult __fastcall StubRegisterClient(ClientRegisterDescriptor*) {
+  ++g_dispatch_calls.registrations;
   return kOk;
 }
 EspResult __fastcall StubConnectClient(Guid*, void** out) {
+  ++g_dispatch_calls.connections;
   *out = NextMockPtr();
   return kOk;
 }
 EspResult __fastcall StubDisconnectClient(void**) { return kOk; }
-EspResult __fastcall StubUnregisterClient(Guid*) { return kOk; }
+EspResult __fastcall StubUnregisterClient(Guid*) {
+  ++g_dispatch_calls.unregistrations;
+  return kOk;
+}
 EspResult __fastcall StubCreateQueue(void**, void*, void** out) {
+  ++g_dispatch_calls.queues;
   *out = NextMockPtr();
   return kOk;
 }
@@ -89,6 +106,7 @@ EspResult __fastcall StubArmNotif(void**, void*) { return kOk; }
 void __fastcall StubFreeNotif(void*) {}
 
 EspResult __fastcall StubEnumClients(int* count, void** list) {
+  ++g_dispatch_calls.enumerations;
   *count = 1;
   auto* g = static_cast<Guid*>(std::calloc(1, sizeof(Guid)));
   g->data1 = 0x12345678u;
@@ -96,7 +114,10 @@ EspResult __fastcall StubEnumClients(int* count, void** list) {
   return kOk;
 }
 
-EspResult __fastcall StubSetClientCtx(void**, const void*) { return kOk; }
+EspResult __fastcall StubSetClientCtx(void**, const void*) {
+  ++g_context_writes;
+  return kOk;
+}
 EspResult __fastcall StubEnumClientCtx(void**, int* count, void** list) {
   *count = 1;
   auto* info = static_cast<EspContextKeyInfoRaw*>(
@@ -187,7 +208,7 @@ EspResult __fastcall StubMatchPattern(
   if (input == nullptr || pattern == nullptr || matched == nullptr) {
     return esptool::esp::kInvalidArg;
   }
-  // Mirror espclient id=238 strict validation: {0, non-NULL} -> 0x80070057
+  // The client rejects {0, non-NULL} with 0x80070057.
   if ((input->byte_length == 0 && input->buffer != nullptr) ||
       (pattern->byte_length == 0 && pattern->buffer != nullptr)) {
     return esptool::esp::kInvalidArg;
@@ -257,8 +278,9 @@ EspResult __fastcall StubCreatePathRef(void**, const void*, void** out) {
   *out = NextMockPtr();
   return kOk;
 }
-EspResult __fastcall StubProcPropSupported(void**, unsigned,
+EspResult __fastcall StubProcPropSupported(void**, unsigned id,
                                            std::uint32_t* supported) {
+  if (id == 9999) return esptool::esp::kFail;
   *supported = 1u;
   return kOk;
 }
@@ -348,7 +370,10 @@ EspResult __fastcall StubUpdateRules(void**, std::uint32_t flags,
   }
   return kOk;
 }
-EspResult __fastcall StubRemoveAllRules(void**) { return kOk; }
+EspResult __fastcall StubRemoveAllRules(void**) {
+  ++g_bulk_removals;
+  return kOk;
+}
 
 std::unique_ptr<EspApi> MakeBoundApi(const std::wstring&) {
   auto api = std::make_unique<EspApi>();
@@ -534,6 +559,48 @@ CommandEnvironment MakeHostMockEnv() {
   };
   env.require_tcb = []() { return 0; };
   env.esp_api_factory = &MakeBoundApi;
+  return env;
+}
+
+using DispatchArgs = std::initializer_list<std::wstring_view>;
+
+int DispatchWithMocks(const CommandEnvironment& env, bool ipc, DispatchArgs args) {
+  g_dispatch_calls = {};
+  g_bulk_removals = 0;
+  g_context_writes = 0;
+  g_update_rule_entries.clear();
+  g_update_rule_flags.clear();
+  esptool::test::WideArgv words(args);
+  wchar_t prefix[] = L"ipc";
+  std::vector<wchar_t*> argv(words.argv(), words.argv() + words.argc());
+  if (ipc) argv.insert(argv.begin() + 1, prefix);
+  Options parsed;
+  std::string error;
+  if (!esptool::cli::ParseOptions(static_cast<int>(argv.size()), argv.data(),
+                                  parsed, error)) {
+    return esptool::cli::kExitInvalidArgs;
+  }
+  // An invalid IPC request must fail before transport. Never address a real
+  // endpoint even if a regression allows a connection attempt.
+  parsed.pipe_name = "esptool_preflight_unused_" + std::to_string(GetCurrentProcessId());
+  parsed.json = true;
+  return DispatchCommand(parsed, env);
+}
+
+CommandEnvironment MakeQueueFailureEnv() {
+  auto env = MakeHostMockEnv();
+  env.esp_api_factory = [](const std::wstring& path) {
+    auto api = MakeBoundApi(path);
+    REQUIRE(api->BindExport("EspQueryClientProperties",
+        reinterpret_cast<FARPROC>(&StubQueryProcProps)));
+    // Stop a failed preflight before any notification trigger can run.
+    REQUIRE(api->BindExport("EspCreateEventQueue", reinterpret_cast<FARPROC>(
+        +[](void**, void*, void**) -> EspResult {
+          ++g_dispatch_calls.queues;
+          return esptool::esp::kAccessDenied;
+        })));
+    return api;
+  };
   return env;
 }
 
@@ -770,21 +837,21 @@ TEST_CASE("DispatchCommand enforces exit 2 on missing/invalid rules, --permissio
       CHECK(DispatchCommand(mon_rules, env) == 1);
     }
 
-    // persist-rules fails closed when --client-name "" is explicitly supplied!
+    // Empty explicit names are rejected during preflight, before registration.
     {
       Options empty_cname;
       empty_cname.command = "persist-rules";
       empty_cname.client_name_set = true;
       empty_cname.client_name.clear();
       empty_cname.rules_path = good_xml.utf8();
-      CHECK(DispatchCommand(empty_cname, env) == 1);
+      CHECK(DispatchCommand(empty_cname, env) == 2);
     }
   }
   CHECK_FALSE(std::filesystem::exists(bad_raw_path));
   CHECK_FALSE(std::filesystem::exists(good_raw_path));
 }
 
-TEST_CASE("DispatchCommand covers Phase-3 RC-06/RC-07 commands, match-pattern offline/escape/empty rules, query failure exit 1, and exercise fault detection") {
+TEST_CASE("Command dispatch covers inspection, pattern matching, rule removal, query failures and export faults") {
   CommandEnvironment env = MakeHostMockEnv();
 
   // 1. clients --connected --descriptor --json
@@ -924,6 +991,19 @@ TEST_CASE("DispatchCommand covers Phase-3 RC-06/RC-07 commands, match-pattern of
           "EspClearEventQueue",
           reinterpret_cast<FARPROC>(+[](void**) -> EspResult {
             return esptool::esp::kStatusAccessViolation;
+          }));
+      return api;
+    };
+    // An API return with these bits is distinct from a raised exception.
+    CHECK(DispatchCommand(ex_opt, fault_env) == 0);
+    fault_env.esp_api_factory = [](const std::wstring& p) {
+      auto api = MakeBoundApi(p);
+      (void)api->BindExport(
+          "EspClearEventQueue",
+          reinterpret_cast<FARPROC>(+[](void**) -> EspResult {
+            RaiseException(static_cast<DWORD>(esptool::esp::kStatusAccessViolation),
+                           0, 0, nullptr);
+            return esptool::esp::kFail;
           }));
       return api;
     };
@@ -1116,7 +1196,7 @@ TEST_CASE("Pre-hop validation rejects missing/bad rules and retail MVI mismatch 
   // Non-existent `--rules` file returns exit 2 before worker hop.
   Options bad_rules;
   bad_rules.command = "rules";
-  bad_rules.rules_path = "Z:\\nonexistent_esptool_p4_test_rules.xml";
+  bad_rules.rules_path = "Z:\\nonexistent_esptool_missing_test_rules.xml";
   CHECK(DispatchCommand(bad_rules, env) == 2);
   CHECK(hop_calls == 0);
 
@@ -1150,6 +1230,9 @@ TEST_CASE("Stateful --guid ConnectExisting reattaches across enum-rules, remove-
     opt.lifetime_set = true;
     opt.collection_lifetime_set = true;
     opt.json = true;
+    CHECK(DispatchCommand(opt, env) == 2);
+    opt.lifetime_set = false;
+    opt.collection_lifetime_set = false;
     CHECK(DispatchCommand(opt, env) == 0);
   }
   {
@@ -1189,7 +1272,7 @@ TEST_CASE("Stateful --guid ConnectExisting reattaches across enum-rules, remove-
 
 TEST_CASE("RunIpc enforces exit 0/1/2 and supports positional ipc rules and ipc persist-rules") {
   const std::filesystem::path ipc_raw_path =
-      esptool::test::UniqueTempPath(L"esptool_p4_ipc_rule", L".xml");
+      esptool::test::UniqueTempPath(L"esptool_ipc_rule", L".xml");
   std::vector<esptool::ipc::RequestKind> seen_kinds;
   {
     esptool::test::ScopedTempFile rule_file(
@@ -1203,7 +1286,7 @@ TEST_CASE("RunIpc enforces exit 0/1/2 and supports positional ipc rules and ipc 
     const std::string rule_path_utf8 = rule_file.utf8();
 
     const std::string pipe_short =
-        "esptool_p4_cmd_ipc_" + std::to_string(GetCurrentProcessId());
+        "esptool_cmd_ipc_" + std::to_string(GetCurrentProcessId());
     const std::wstring pipe_wide(pipe_short.begin(), pipe_short.end());
 
     esptool::ipc::PipeServer server;
@@ -1353,7 +1436,7 @@ TEST_CASE("RunConnect fails with exit 1 on CreateQueue/ConnectAndArm failure, gl
   // 2. Global `--guid` / `--collection-id` pre-hop validation returns exit 2:
   {
     const std::filesystem::path guid_raw_path =
-        esptool::test::UniqueTempPath(L"esptool_p4_guid_check", L".xml");
+        esptool::test::UniqueTempPath(L"esptool_guid_check", L".xml");
     {
       esptool::test::ScopedTempFile xml_file(
           guid_raw_path,
@@ -1649,7 +1732,7 @@ TEST_CASE("DispatchCommand covers service foreground --pipe fix, ESP_RULE_UPDATE
   }
 }
 
-TEST_CASE("G-16/G-17/G-18/G-20: DispatchCommand wires custom context ops, collections mutations, queue options, and volume/desktop refs") {
+TEST_CASE("Command dispatch forwards context updates, collection changes, queue options and volume and desktop references") {
   using namespace esptool::esp;
 
   static EspContextKeyUpdateRaw g_last_client_ctx{};
@@ -1745,7 +1828,7 @@ TEST_CASE("G-16/G-17/G-18/G-20: DispatchCommand wires custom context ops, collec
     return api;
   };
 
-  // G-16: `context` with string, binary, modify+transform, and remove
+  // `context` with string, binary, modify+transform, and remove
   {
     g_last_client_ctx = {};
     Options ctx_str;
@@ -1815,7 +1898,7 @@ TEST_CASE("G-16/G-17/G-18/G-20: DispatchCommand wires custom context ops, collec
     CHECK(g_last_obj_ctx.value.u64_val == 10ULL);
   }
 
-  // G-17: `collections` with lifetime, custom GUID, stringFlags, signed INT64 add, replace-all
+  // `collections` with lifetime, custom GUID, stringFlags, signed INT64 add, replace-all
   {
     g_last_col_desc = {};
     g_last_col_upd_flags = 0;
@@ -1851,7 +1934,7 @@ TEST_CASE("G-16/G-17/G-18/G-20: DispatchCommand wires custom context ops, collec
     CHECK(g_last_col_desc.string_flags == kCollectionStringFlagCaseSensitive);
   }
 
-  // G-18: `--queue-guid`, `--max-workers`, `--queue-buffers` on `connect` & bad GUID rejection
+  // `--queue-guid`, `--max-workers`, `--queue-buffers` on `connect` & bad GUID rejection
   {
     Options bad_qg;
     bad_qg.command = "connect";
@@ -1894,10 +1977,10 @@ TEST_CASE("G-16/G-17/G-18/G-20: DispatchCommand wires custom context ops, collec
   }
 }
 
-TEST_CASE("ET-03 & NEW-ET-07: service foreground forwards --duration and --state-callback enforces 1..99 with recovery < memory") {
+TEST_CASE("Foreground service honors duration and validates memory and recovery thresholds") {
   CommandEnvironment env = MakeHostMockEnv();
 
-  // ET-03: `service foreground --duration 150` forwards duration_ms = 150,
+  // `service foreground --duration 150` forwards duration_ms = 150,
   // and omitted --duration forwards duration_ms = 0 (infinite).
   {
     DWORD seen_duration = 0xFFFFFFFFu;
@@ -1925,7 +2008,7 @@ TEST_CASE("ET-03 & NEW-ET-07: service foreground forwards --duration and --state
     CHECK(seen_duration == 150u);
   }
 
-  // NEW-ET-07: `--state-callback` enforces wesp.sys Opcode 6 bounds:
+  // `--state-callback` enforces wesp.sys Opcode 6 bounds:
   // both memory and recovery thresholds in 1..99 and recovery < memory.
   {
     const std::filesystem::path rule_path =
@@ -1953,10 +2036,10 @@ TEST_CASE("ET-03 & NEW-ET-07: service foreground forwards --duration and --state
   }
 }
 
-TEST_CASE("CA-H19 / BUG-02..10 / CA-M01..M10 / CA-L14: CLI & IPC regression suite") {
+TEST_CASE("CLI and IPC preserve JSON errors, queue reuse, reference queries and client alignment") {
   using namespace esptool::esp;
 
-  // 1. CA-M01 / BUG-08 / BUG-CLI-05: --json on usage errors, unknown command,
+  // 1. --json on usage errors, unknown command,
   //    inapplicable flags, bad --dll, and TCB denial emits valid JSON on stdout.
   {
     CommandEnvironment env = MakeHostMockEnv();
@@ -2002,7 +2085,7 @@ TEST_CASE("CA-H19 / BUG-02..10 / CA-M01..M10 / CA-L14: CLI & IPC regression suit
     bad_col.json = true;
     CHECK(DispatchCommand(bad_col, env) == 2);
 
-    // BUG-CLI-10: ipc call-one <nonexistent> exits 2 pre-pipe with JSON envelope.
+    // ipc call-one <nonexistent> exits 2 pre-pipe with JSON envelope.
     Options bad_ipc_call;
     bad_ipc_call.command = "ipc";
     bad_ipc_call.positional = {"call-one", "EspDoesNotExist123"};
@@ -2011,7 +2094,7 @@ TEST_CASE("CA-H19 / BUG-02..10 / CA-M01..M10 / CA-L14: CLI & IPC regression suit
     CHECK(ic_rc == 2);
     CHECK(ic_out.starts_with("{\"ok\":false,\"command\":\"ipc\""));
 
-    // CA-L14: status --json includes "valid_dword" inside ifeo_wesp object.
+    // status --json includes "valid_dword" inside ifeo_wesp object.
     Options st;
     st.command = "status";
     st.json = true;
@@ -2020,11 +2103,11 @@ TEST_CASE("CA-H19 / BUG-02..10 / CA-M01..M10 / CA-L14: CLI & IPC regression suit
     CHECK(st_out.find("\"valid_dword\"") != std::string::npos);
   }
 
-  // 2. CA-M02: RunIpc --json wraps a non-JSON payload that happens to begin with '{'
+  // 2. RunIpc --json wraps a non-JSON payload that happens to begin with '{'
   //    and end with '}' (e.g. two GUIDs) into a valid JSON envelope.
   {
     const std::string pipe_short =
-        "esptool_cam02_ipc_" + std::to_string(GetCurrentProcessId());
+        "esptool_json_response_ipc_" + std::to_string(GetCurrentProcessId());
     const std::wstring pipe_wide(pipe_short.begin(), pipe_short.end());
     esptool::ipc::PipeServer server;
     server.SetTimeouts(5000, 5000);
@@ -2064,7 +2147,7 @@ TEST_CASE("CA-H19 / BUG-02..10 / CA-M01..M10 / CA-L14: CLI & IPC regression suit
         "{\"ok\":false,\"command\":\"status\",\"hresult\":\"0x80004005\",\"data\":{\"error\":"));
   }
 
-  // 3. BUG-02 / BUG-03 / BUG-04 / BUG-05 / BUG-07 / BUG-10 / CA-M07 / CA-M10:
+  // 3. Check queue reuse, client reattachment, reference queries and removal scope.
   {
     static int g_reg_calls = 0;
     static int g_conn_calls = 0;
@@ -2216,10 +2299,10 @@ TEST_CASE("CA-H19 / BUG-02..10 / CA-M01..M10 / CA-L14: CLI & IPC regression suit
       return api;
     };
 
-    // BUG-02: monitor --guid <cid> --queue-guid <qid> tries OpenQueue first.
+    // monitor --guid <cid> --queue-guid <qid> tries OpenQueue first.
     {
       const std::filesystem::path rp =
-          esptool::test::UniqueTempPath(L"esptool_bug02", L".xml");
+          esptool::test::UniqueTempPath(L"esptool_queue_reuse", L".xml");
       esptool::test::ScopedTempFile rf(
           rp,
           "<esptool><rule name=\"m\" event=\"ProcessCreate\" action=\"notify\"/></esptool>");
@@ -2246,7 +2329,7 @@ TEST_CASE("CA-H19 / BUG-02..10 / CA-M01..M10 / CA-L14: CLI & IPC regression suit
       g_open_q_result = kOk;
     }
 
-    // BUG-03: query --kind file --supported all succeeds without --path!
+    // query --kind file --supported all succeeds without --path!
     {
       g_file_ref_calls = 0;
       Options q;
@@ -2258,7 +2341,7 @@ TEST_CASE("CA-H19 / BUG-02..10 / CA-M01..M10 / CA-L14: CLI & IPC regression suit
       CHECK(g_file_ref_calls == 0);
     }
 
-    // BUG-04: query --kind client --guid <cid> reattaches via ConnectClient (no RegisterClient).
+    // query --kind client --guid <cid> reattaches via ConnectClient (no RegisterClient).
     {
       g_reg_calls = 0;
       g_conn_calls = 0;
@@ -2273,7 +2356,7 @@ TEST_CASE("CA-H19 / BUG-02..10 / CA-M01..M10 / CA-L14: CLI & IPC regression suit
       CHECK(g_conn_calls == 1);
     }
 
-    // BUG-05: refs registry-key --path "$reg:HKLM\\Software" expands $reg: prefix.
+    // refs registry-key --path "$reg:HKLM\\Software" expands $reg: prefix.
     {
       g_last_reg_path.clear();
       Options r;
@@ -2285,7 +2368,7 @@ TEST_CASE("CA-H19 / BUG-02..10 / CA-M01..M10 / CA-L14: CLI & IPC regression suit
       CHECK(g_last_reg_path == L"\\Registry\\Machine\\Software");
     }
 
-    // BUG-07 & CA-M10(b): refs --supported emits "supported":[...], and
+    // refs --supported emits "supported":[...], and
     // --context-key + --context-value without --context-set invokes EspSetEventObjectContextKey.
     {
       g_obj_ctx_calls = 0;
@@ -2303,7 +2386,7 @@ TEST_CASE("CA-H19 / BUG-02..10 / CA-M01..M10 / CA-L14: CLI & IPC regression suit
       CHECK(g_obj_ctx_calls == 1);
     }
 
-    // BUG-10: remove-rules --clear-queue invokes EspClearEventQueue (lifetimes 1..3).
+    // remove-rules --clear-queue invokes EspClearEventQueue (lifetimes 1..3).
     {
       g_clear_q_calls = 0;
       Options rr;
@@ -2315,7 +2398,7 @@ TEST_CASE("CA-H19 / BUG-02..10 / CA-M01..M10 / CA-L14: CLI & IPC regression suit
       CHECK(g_clear_q_calls >= 1);
     }
 
-    // CA-M07: clients --descriptor --json keeps 1:1 alignment when client[0] descriptor fails.
+    // clients --descriptor --json keeps 1:1 alignment when client[0] descriptor fails.
     {
       Options cl;
       cl.command = "clients";
@@ -2332,4 +2415,256 @@ TEST_CASE("CA-H19 / BUG-02..10 / CA-M01..M10 / CA-L14: CLI & IPC regression suit
       CHECK(pos_name > pos2);
     }
   }
+}
+
+TEST_CASE("Explicit selections never broaden into unrequested updates") {
+  auto env = MakeHostMockEnv();
+  auto invoke = [&](std::initializer_list<std::wstring_view> args) {
+    esptool::test::WideArgv argv(args);
+    Options parsed;
+    std::string error;
+    if (!esptool::cli::ParseOptions(argv.argc(), argv.argv(), parsed, error)) {
+      return esptool::cli::kExitInvalidArgs;
+    }
+    return DispatchCommand(parsed, env);
+  };
+  constexpr auto id = L"{11223344-5566-7788-99AA-BBCCDDEEFF00}";
+  g_context_writes = 0;
+  g_bulk_removals = 0;
+  CHECK(invoke({L"remove-rules", L"--guid", id, L"--rule-id="}) == 2);
+  CHECK(invoke({L"remove-rules", L"--guid", id, L"--remove-rule", L" "}) == 2);
+  CHECK(invoke({L"ipc", L"remove-rules", L"--guid", id, L"--rule-id="}) == 2);
+  CHECK(invoke({L"remove-rules", L"--guid", id, L"--enable-rule", id}) == 2);
+  CHECK(invoke({L"unregister", L"--all", L"--guid", id}) == 2);
+  CHECK(invoke({L"remove-rules", L"--guid", id, L"--rule-id", id, L"--all-client"}) == 2);
+  CHECK(invoke({L"ipc", L"remove-rules", L"--guid", id, L"--rule-id", id, L"--clear-queue"}) == 2);
+  esptool::test::ScopedTempFile no_queue(
+      esptool::test::UniqueTempPath(L"esptool_noqueue", L".xml"),
+      "<esptool><rule name=\"noq\" event=\"FoCreate\" action=\"no-notify\"/></esptool>");
+  for (auto verb : {"rules", "plan", "monitor", "persist-rules"}) {
+    Options request;
+    request.command = verb;
+    request.rules_path = no_queue.utf8();
+    request.clear_queue = request.command != "monitor";
+    request.fresh = true;
+    CHECK(DispatchCommand(request, env) == 2);
+  }
+  CHECK(invoke({L"monitor", L"--rules", L"x.xml", L"--expect-zero", L"--max", L"0"}) == 2);
+  CHECK(g_bulk_removals == 0);
+  CHECK(invoke({L"query", L"--kind", L"client", L"--from-notify", L"--rules", L"x.xml", L"--context-enum"}) == 2);
+  Options failed_probe;
+  failed_probe.command = "refs";
+  failed_probe.kind = "process";
+  failed_probe.pid = "self";
+  failed_probe.supported = "9999";
+  failed_probe.json = true;
+  const auto [code, json] = CaptureDispatchStdout(failed_probe, env);
+  CHECK(code == 1);
+  CHECK(json.find("\"supported\":null") != std::string::npos);
+  CHECK(json.find("\"keys\":[") != std::string::npos);
+  CHECK(json.find("\"context_keys\":[") != std::string::npos);
+  CHECK(invoke({L"context", L"--guid", id, L"--context-enum", L"--context-key", L"7"}) == 2);
+  CHECK(invoke({L"context", L"--context-enum"}) == 0);
+  CHECK(g_context_writes == 0);
+  CHECK(invoke({L"query", L"--kind", L"process", L"--pid", L"self", L"--supported", L"pid"}) == 0);
+  CHECK(invoke({L"query", L"--kind", L"process", L"--pid", L"self", L"--supported", L"6"}) == 0);
+  CHECK(invoke({L"query", L"--kind", L"process", L"--supported", L"0"}) == 2);
+  CHECK(invoke({L"query", L"--kind", L"process", L"--supported", L"context:7"}) == 2);
+}
+
+TEST_CASE("Offline commands never probe trust, launch workers or load a DLL") {
+  auto env = MakeHostMockEnv();
+  int calls = 0;
+  env.provisioning_probe = [&]() { ++calls; return ProvisioningContext{}; };
+  env.esp_api_factory = [&](const std::wstring&) {
+    ++calls;
+    return std::unique_ptr<EspApi>{};
+  };
+  for (const char* command : {"validate", "plan"}) {
+    Options check;
+    check.command = command;
+    check.json = true;
+    check.fresh = true;
+    check.force_hop = true;
+    check.rules_path = (esptool::test::RulesDirPath() / "monitor_process_create.xml").string();
+    CHECK(DispatchCommand(check, env) == 0);
+    check.rules_path.clear();
+    CHECK(DispatchCommand(check, env) == 2);
+  }
+  CHECK(calls == 0);
+}
+
+TEST_CASE("Direct and IPC preflight reject ambiguous scope before client operations") {
+  const auto env = MakeQueueFailureEnv();
+  constexpr auto client = L"{11223344-5566-7788-99AA-BBCCDDEEFF00}";
+  constexpr auto rule = L"{22334455-6677-8899-AABB-CCDDEEFF0011}";
+  constexpr auto zero = L"{00000000-0000-0000-0000-000000000000}";
+  esptool::test::ScopedTempFile xml(
+      esptool::test::UniqueTempPath(L"esp_notify", L".xml"),
+      R"(<esptool><rule event="ProcessCreate" action="notify"/></esptool>)");
+  esptool::test::ScopedTempFile silent(
+      esptool::test::UniqueTempPath(L"esp_silent", L".xml"),
+      R"(<esptool><rule event="ProcessCreate" action="no-notify"/></esptool>)");
+  const std::wstring too_long(257, L'1');
+  for (bool ipc : {false, true}) {
+    CAPTURE(ipc);
+    const auto reject = [&](DispatchArgs args) {
+      std::string command;
+      for (auto token : args) command += esptool::text::ToUtf8(token) + " ";
+      CAPTURE(command);
+      CHECK(DispatchWithMocks(env, ipc, args) == 2);
+      CHECK(g_dispatch_calls.enumerations == 0);
+      CHECK(g_dispatch_calls.unregistrations == 0);
+      CHECK(g_dispatch_calls.registrations == 0);
+      CHECK(g_dispatch_calls.connections == 0);
+      CHECK(g_dispatch_calls.queues == 0);
+      CHECK(g_bulk_removals == 0);
+      CHECK(g_update_rule_entries.empty());
+      CHECK(g_context_writes == 0);
+    };
+    reject({L"remove-rules", L"--guid", client, rule});
+    for (const auto* option : {L"--client-name", L"--rules", L"--properties", L"--altitude"}) {
+      for (const auto* selector : {L"--rule-id=", L"--remove-rule="}) {
+        reject({L"remove-rules", L"--guid", client, option, std::wstring(selector) + rule});
+      }
+      reject({L"remove-rules", L"--guid", client, option, L"--lifetime=1"});
+    }
+    reject({L"remove-rules", L"--guid", client, L"--", L"--rule-id", rule});
+    reject({L"remove-rules", L"--guid", client, L"--rule-id", rule, L"extra"});
+    reject({L"enable-rule", L"--guid", client, L"--rule-id", rule, L"extra"});
+    reject({L"delete-rule", L"--guid", client, L"--rule-id", zero});
+    reject({L"open-queue", zero});
+    reject({L"open-queue", L"--queue-guid", zero});
+    reject({L"open-queue", client, rule});
+    reject({L"open-queue", client, L"--queue-guid", rule});
+    for (const auto* verb : {L"monitor", L"persist-rules"}) {
+      reject({verb, L"--rules", xml.c_str(), L"--rule-id", rule, L"--fresh"});
+      reject({verb, L"--rules", xml.c_str(), L"--remove-rule", rule, L"--fresh"});
+    }
+    for (const auto& ids : {std::wstring(L",") + rule, std::wstring(rule) + L",",
+                            std::wstring(rule) + L",," + rule,
+                            std::wstring(rule) + L",  ," + rule}) {
+      reject({L"remove-rules", L"--guid", client, L"--rule-id", ids});
+      reject({L"rules", L"--guid", client, L"--remove-rule", ids});
+    }
+    reject({L"query", L"--kind", L"client", L"--properties", L"1",
+            L"--context-set", L"--context-key", L"7"});
+    reject({L"query", L"--kind", L"event", L"--supported", L"1",
+            L"--context-set", L"--context-key", L"7"});
+    reject({L"query", L"--kind", L"client", L"--duplicate"});
+    reject({L"query", L"--kind", L"event", L"--supported", L"1", L"--duplicate"});
+    reject({L"query", L"--kind", L"process", L"--pid", L"self",
+            L"--supported", L"pid,,6"});
+    for (const auto* command : {L"query", L"refs"}) {
+      reject({command, L"--from-notify", L"--rules", xml.c_str(), L"--kind",
+              L"unknown-family", L"--fresh"});
+      for (const auto* value : {L",", L",pid", L"pid, ", L"pid,,6", L"0"}) {
+        reject({command, L"--from-notify", L"--rules", xml.c_str(), L"--kind",
+                L"process", L"--properties", value, L"--fresh"});
+      }
+    }
+    reject({L"rules", L"--rules", xml.c_str(), L"--guid", zero, L"--fresh"});
+    reject({L"rules", L"--rules", xml.c_str(), L"--queue-guid", zero, L"--fresh"});
+    reject({L"rules", L"--rules", xml.c_str(), L"--altitude", too_long, L"--fresh"});
+    reject({L"rules", L"--rules", xml.c_str(), L"--client-name", too_long, L"--fresh"});
+    reject({L"rules", L"--rules", xml.c_str(), L"--client-name", L"", L"--fresh"});
+    reject({L"rules", L"--rules", silent.c_str(), L"--max-workers", L"1", L"--fresh"});
+  }
+
+  // The same dispatcher must still distinguish targeted and bulk removal.
+  REQUIRE(DispatchWithMocks(env, false,
+      {L"remove-rules", L"--guid", client, L"--rule-id", rule}) == 0);
+  CHECK(g_bulk_removals == 0);
+  REQUIRE(g_update_rule_entries.size() == 1);
+  CHECK(g_update_rule_entries.front().operation == esptool::esp::kRuleUpdateTypeRemove);
+  CHECK(g_update_rule_entries.front().rule_id.data1 == 0x22334455u);
+  CHECK(DispatchWithMocks(env, false, {L"remove-rules", L"--guid", client}) == 0);
+  CHECK(g_bulk_removals == 1);
+  CHECK(g_update_rule_entries.empty());
+  CHECK(DispatchWithMocks(env, false,
+      {L"context", L"--context-set", L"--context-key", L"7"}) == 0);
+  CHECK(g_context_writes == 1);
+}
+
+TEST_CASE("Client preflight uses effective UTF-16 names and altitudes for XML and CLI") {
+  const auto env = MakeQueueFailureEnv();
+  esptool::test::ScopedTempFile xml(
+      esptool::test::UniqueTempPath(L"esp_client", L".xml"),
+      R"(<esptool><rule event="ProcessCreate" action="no-notify"/></esptool>)");
+  esptool::test::ScopedTempFile bad_guid(
+      esptool::test::UniqueTempPath(L"esp_zero_client", L".xml"),
+      R"(<esptool><client guid="{00000000-0000-0000-0000-000000000000}"/>)"
+      R"(<rule event="ProcessCreate" action="no-notify"/></esptool>)");
+  esptool::test::ScopedTempFile long_xml(
+      esptool::test::UniqueTempPath(L"esp_long_client", L".xml"),
+      "<esptool><client name=\"" + std::string(257, 'x') +
+          "\"/><rule event=\"ProcessCreate\" action=\"no-notify\"/></esptool>");
+  const auto boundary = std::wstring(254, L'x') + L"\U0001F600";
+  const std::wstring altitude(256, L'1');
+  for (const auto* command : {L"validate", L"plan", L"rules"}) {
+    const auto invoke = [&](DispatchArgs args) { return DispatchWithMocks(env, false, args); };
+    CHECK(invoke({command, L"--rules", bad_guid.c_str(), L"--fresh"}) == 2);
+    CHECK(g_dispatch_calls.enumerations == 0);
+    CHECK(invoke({command, L"--rules", long_xml.c_str(), L"--fresh"}) == 2);
+    CHECK(g_dispatch_calls.enumerations == 0);
+    CHECK(invoke({command, L"--rules", xml.c_str(), L"--client-name", boundary + L"x"}) == 2);
+    CHECK(invoke({command, L"--rules", xml.c_str(), L"--client-name", L""}) == 2);
+    CHECK(invoke({command, L"--rules", xml.c_str(), L"--altitude", altitude + L"1"}) == 2);
+    CHECK(invoke({command, L"--rules", xml.c_str(), L"--max-workers", L"1"}) == 2);
+    CHECK(invoke({command, L"--rules", xml.c_str(), L"--guid",
+                  L"00000000-0000-0000-0000-000000000000"}) == 2);
+    CHECK(invoke({command, L"--rules", long_xml.c_str(), L"--client-name", boundary,
+                  L"--altitude", altitude}) == 0);
+  }
+}
+
+TEST_CASE("A failed queue releases only an owned registration with no persisted commit") {
+  auto env = MakeQueueFailureEnv();
+  esptool::test::ScopedTempFile xml(
+      esptool::test::UniqueTempPath(L"esp_queue_failure", L".xml"),
+      R"(<esptool><rule event="ProcessCreate" action="notify"/></esptool>)");
+  for (const auto* command : {L"rules", L"persist-rules"}) {
+    CHECK(DispatchWithMocks(env, false, {command, L"--rules", xml.c_str()}) == 1);
+    CHECK(g_dispatch_calls.registrations == 1);
+    CHECK(g_dispatch_calls.connections == 1);
+    CHECK(g_dispatch_calls.queues == 1);
+    CHECK(g_dispatch_calls.unregistrations == 1);
+    CHECK(g_bulk_removals == 0);
+    CHECK(g_update_rule_entries.empty());
+    CHECK(DispatchWithMocks(env, false, {command, L"--rules", xml.c_str(), L"--guid",
+          L"{11223344-5566-7788-99AA-BBCCDDEEFF00}"}) == 1);
+    CHECK(g_dispatch_calls.registrations == 0);
+    CHECK(g_dispatch_calls.connections == 1);
+    CHECK(g_dispatch_calls.queues == 1);
+    CHECK(g_dispatch_calls.unregistrations == 0);
+    CHECK(g_bulk_removals == 0);
+    CHECK(g_update_rule_entries.empty());
+  }
+
+  // Reject the second rule. Only persist-rules promotes the first commit.
+  env.esp_api_factory = [](const std::wstring& path) {
+    auto api = MakeBoundApi(path);
+    REQUIRE(api->BindExport("EspGetRuleId", reinterpret_cast<FARPROC>(
+        +[](void** handle, Guid* id) -> EspResult {
+          id->data1 = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(handle));
+          return kOk;
+        })));
+    REQUIRE(api->BindExport("EspUpdateRules", reinterpret_cast<FARPROC>(
+        +[](void** owner, std::uint32_t flags, std::uint32_t count,
+            const void* raw) -> EspResult {
+          (void)StubUpdateRules(owner, flags, count, raw);
+          return g_update_rule_entries.size() == 1 ? kOk : esptool::esp::kAccessDenied;
+        })));
+    return api;
+  };
+  esptool::test::ScopedTempFile mixed(
+      esptool::test::UniqueTempPath(L"esp_partial", L".xml"),
+      R"(<esptool><rule name="first" event="ProcessCreate" action="no-notify"/>)"
+      R"(<rule name="second" event="FoCreate" lifetime="persisted" action="no-notify"/></esptool>)");
+  CHECK(DispatchWithMocks(env, false, {L"rules", L"--rules", mixed.c_str()}) == 1);
+  CHECK(g_update_rule_entries.size() == 2);
+  CHECK(g_dispatch_calls.unregistrations == 1);
+  CHECK(DispatchWithMocks(env, false, {L"persist-rules", L"--rules", mixed.c_str()}) == 1);
+  CHECK(g_update_rule_entries.size() == 2);
+  CHECK(g_dispatch_calls.unregistrations == 0);
 }

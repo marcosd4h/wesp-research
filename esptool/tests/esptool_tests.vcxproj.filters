@@ -146,6 +146,9 @@
     <ClCompile Include="..\src\esp\EspRuleInstall.cpp">
       <Filter>Core Sources</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\esp\EspRulePlan.cpp">
+      <Filter>Core Sources</Filter>
+    </ClCompile>
     <ClCompile Include="..\src\esp\EspSession.cpp">
       <Filter>Core Sources</Filter>
     </ClCompile>
@@ -251,6 +254,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="..\src\esp\EspRuleAbi.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\esp\EspRulePlan.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="..\src\esp\EspSession.h">

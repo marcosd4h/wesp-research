@@ -1,4 +1,4 @@
-# Guest-side status reader for summary.tsv, summary.json, and rules.manifest.json.
+# Status reader for summary.tsv, summary.json, and rules.manifest.json.
 param([string]$OutName = 'results')
 
 $ErrorActionPreference = 'Continue'

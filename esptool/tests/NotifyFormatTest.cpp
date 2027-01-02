@@ -55,7 +55,7 @@ TEST_CASE("LookupPropertyName, EventFamilyName, and EventTypePascalName match 14
   using esptool::esp::LookupPropertyName;
   using esptool::esp::MakeContextKeyPropertyId;
 
-  // Official schema property names (replacing misattributed legacy table)
+  // Property names from the event schema.
   CHECK(LookupPropertyName("Process", 1) == "CommandLine");
   CHECK(LookupPropertyName("Process", 2) == "CreateTime");
   CHECK(LookupPropertyName("Process", 6) == "Pid");
@@ -72,7 +72,7 @@ TEST_CASE("LookupPropertyName, EventFamilyName, and EventTypePascalName match 14
   CHECK(LookupPropertyName("Process", MakeContextKeyPropertyId(7)) ==
         "ContextKey_7");
 
-  // Phantom "Handle" family was deleted; unknown families fall back to Prop_<id>
+  // An unknown family such as "Handle" falls back to Prop_<id>.
   CHECK(LookupPropertyName("Handle", 1) == "Prop_1");
   CHECK(LookupPropertyName("Unknown", 42) == "Prop_42");
 
@@ -213,7 +213,7 @@ TEST_CASE("DecodeNotificationKeys prefers requestor_process/thread over current_
   CHECK(keys.tid == 2222u);
 }
 
-TEST_CASE("FormatQueueNotification and FormatQueueNotificationJson emit extended G-09 param_fields and properties") {
+TEST_CASE("Text and JSON notifications include extended parameters and properties") {
   using namespace esptool::esp;
 
   const std::array<std::uint8_t, 4> img_hash = {0x12, 0x34, 0x56, 0x78};
@@ -253,7 +253,7 @@ TEST_CASE("FormatQueueNotification and FormatQueueNotificationJson emit extended
         std::string::npos);
 }
 
-TEST_CASE("CA-M24/CA-L06: DecodeNotificationKeys uses exact role equality and FormatQueueNotificationJson fallback includes queue_id/rule_id") {
+TEST_CASE("Notification keys use exact roles and JSON fallback includes queue and rule IDs") {
   using namespace esptool::esp;
 
   // Build ObDuplicateHandle where target_process_dest has PID=9999 and
@@ -313,7 +313,7 @@ TEST_CASE("CA-M24/CA-L06: DecodeNotificationKeys uses exact role equality and Fo
   // target_process.parent[1] in object_slots).
   CHECK(keys.pid == 4321u);
 
-  // CA-L06: decode-failure fallback must include queue_id and rule_id keys.
+  // decode-failure fallback must include queue_id and rule_id keys.
   const std::string fallback_json = FormatQueueNotificationJson(nullptr, 5);
   CHECK(fallback_json.find("\"queue_id\":") != std::string::npos);
   CHECK(fallback_json.find("\"rule_id\":") != std::string::npos);

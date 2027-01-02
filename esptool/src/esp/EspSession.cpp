@@ -130,6 +130,83 @@ void DecodeContextKeyArray(const void* raw_keys, int count,
 
 EspSession::~EspSession() { Disconnect(); }
 
+void EspSession::BeginRequest() {
+  steps_.clear();
+  warnings_.clear();
+  queried_properties_.clear();
+  decoded_context_keys_.clear();
+  supported_probes_.clear();
+  decoded_collection_entries_.clear();
+  enumerated_collection_ids_.clear();
+  rule_results_.clear();
+  notify_queries_.clear();
+  notify_context_update_.reset();
+  notify_fallback_pid_ = 0;
+  notify_fallback_path_.clear();
+  notify_query_mode_ = false;
+  require_all_properties_ = false;
+  last_notify_query_ok_ = true;
+  state_changes_received_.store(0u, std::memory_order_relaxed);
+  queue_disconnected_ = false;
+  pump_ = {};
+  ResetRuleHitCounts();
+}
+
+void EspSession::WritePumpDiagnostics(JsonWriter& jw) const {
+  jw.Key("queue_id");
+  if (IsNull(pump_.queue_id)) {
+    jw.Null();
+  } else {
+    jw.String(text::FormatGuid(
+        std::bit_cast<std::array<std::uint8_t, 16>>(pump_.queue_id)));
+  }
+  jw.Key("armed").Uint64(pump_.armed);
+  jw.Key("skipped_unrelated").Uint64(pump_.skipped_unrelated);
+  jw.Key("completed").Uint64(pump_.completed);
+  jw.Key("rearmed").Uint64(pump_.rearmed);
+  jw.Key("rearm_failures").Uint64(pump_.rearm_failures);
+  jw.Key("stop_reason").String(pump_.stop_reason);
+  jw.Key("first_failure").String(JsonWriter::FormatHresult(pump_.first_failure));
+}
+
+void EspSession::WriteQueryResults(JsonWriter& jw) const {
+  jw.Key("properties").BeginArray();
+  for (const auto& qp : QueriedProperties()) {
+    jw.BeginObject();
+    jw.Key("family").String(qp.family);
+    jw.Key("id").Uint64(qp.property_id);
+    jw.Key("name").String(qp.property_name);
+    jw.Key("type").Uint64(qp.type);
+    jw.Key("type_name").String(qp.type_name);
+    jw.Key("ok").Bool(qp.ok);
+    jw.Key("value").RawValue(qp.json_value);
+    jw.EndObject();
+  }
+  jw.EndArray();
+  jw.Key("keys").BeginArray();
+  for (const auto& key : DecodedContextKeys()) {
+    jw.RawValue(key.json_value);
+  }
+  jw.EndArray();
+
+  jw.Key("supported").BeginArray();
+  for (const auto& probe : supported_probes_) {
+    jw.BeginObject();
+    jw.Key("kind").String(probe.kind);
+    jw.Key("id").Uint64(probe.property_id);
+    jw.Key("ok").Bool(probe.ok);
+    jw.Key("hresult").String(JsonWriter::FormatHresult(probe.status));
+    jw.Key("supported");
+    if (probe.ok) {
+      jw.Bool(probe.supported != 0);
+    } else {
+      jw.Null();
+    }
+    jw.EndObject();
+  }
+  jw.EndArray();
+}
+
 void EspSession::Record(std::string step, EspResult result,
                         std::optional<bool> ok) {
   StepResult entry;
@@ -341,7 +418,7 @@ void EspSession::Disconnect() {
   dynamic_queries_.clear();
   queue_disconnected_ = false;
   last_notify_query_ok_ = true;
-  last_pump_result_ = kOk;
+  notify_context_update_.reset();
   state_changes_received_.store(0u, std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
@@ -577,6 +654,11 @@ bool EspSession::RemoveRulesForLifetime(int lifetime) {
   }
   const EspResult result = fn(AsSharedWrapper(client_handle_), lifetime);
   Record("EspRemoveRulesForClient", result);
+  if (Succeeded(result)) {
+    std::erase_if(installed_rule_summaries_, [lifetime](const auto& item) {
+      return item.lifetime == static_cast<std::uint32_t>(lifetime);
+    });
+  }
   return Succeeded(result);
 }
 
@@ -622,8 +704,8 @@ bool EspSession::DeletePersistedEventQueue(const Guid& queue_id) {
   if (!client_handle_ || IsNull(queue_id)) {
     return false;
   }
-  // In WESP, persisted queues are reference-counted Weak<EventQueue> entries
-  // released when unreferenced by persisted rules and closed.
+  // A persisted queue can be released once no persisted rule references
+  // it and all open handles have closed.
   const auto open_fn = RequireTyped<OpenEventQueueFn>("EspOpenEventQueue");
   const auto close_fn = RequireTyped<CloseOutFn>("EspCloseEventQueue");
   if (open_fn == nullptr || close_fn == nullptr) {
@@ -756,7 +838,6 @@ bool EspSession::ArmNotification(Notification target) {
   if (arm_fn == nullptr || !queue_handle_ || !target) {
     return false;
   }
-  TrackOwnedNotification(target);
   const EspResult result =
       arm_fn(AsSharedWrapper(queue_handle_), target.abi());
   const bool armed = Succeeded(result) || result == kIoPending;
@@ -800,6 +881,7 @@ bool EspSession::ArmNotifications(std::uint32_t count) {
       notification_ = owned_notifications_[i];
     }
     ++armed;
+    ++pump_.armed;
   }
   while (armed < target_count) {
     Notification extra;
@@ -807,6 +889,7 @@ bool EspSession::ArmNotifications(std::uint32_t count) {
       return false;
     }
     ++armed;
+    ++pump_.armed;
   }
   return true;
 }
@@ -834,6 +917,41 @@ bool EspSession::ClearQueue() {
   const EspResult result = fn(AsSharedWrapper(queue_handle_));
   Record("EspClearEventQueue", result);
   return Succeeded(result);
+}
+
+bool EspSession::ClearQueueById(const Guid& id) {
+  if (!client_handle_ || IsNull(id)) {
+    Record("EspOpenEventQueue", kInvalidArg);
+    return false;
+  }
+  if (queue_handle_ && api_.Resolve("EspGetEventQueueId") != nullptr) {
+    Guid active{};
+    if (!GetQueueId(active)) {
+      return false;
+    }
+    if (active == id) {
+      return ClearQueue();
+    }
+  }
+  const auto open = RequireTyped<OpenEventQueueFn>("EspOpenEventQueue");
+  const auto clear = RequireTyped<ClearEventQueueFn>("EspClearEventQueue");
+  const auto close = RequireTyped<CloseOutFn>("EspCloseEventQueue");
+  if (!open || !clear || !close) {
+    Record("clear-queue", kModNotFound);
+    return false;
+  }
+  Guid copy = id;
+  Queue other;
+  if (!Adopt("EspOpenEventQueue", other, [&](void** slot) {
+        return open(AsSharedWrapper(client_handle_), &copy, slot);
+      })) {
+    return false;
+  }
+  const EspResult cleared = clear(AsSharedWrapper(other));
+  const EspResult closed = close(AsSharedWrapper(other));
+  Record("EspClearEventQueue", cleared);
+  Record("EspCloseEventQueue", closed);
+  return Succeeded(cleared) && Succeeded(closed);
 }
 
 bool EspSession::CreateStringCollection(const std::wstring& value,
@@ -987,59 +1105,17 @@ bool EspSession::ExerciseCollections() {
       !collection) {
     return false;
   }
-  const auto enum_fn = RequireTyped<EnumerateCollectionEntriesFn>(
-      "EspEnumerateCollectionEntries");
-  if (enum_fn != nullptr) {
-    int count = 0;
-    void* raw_entries = nullptr;
-    const EspResult enum_res =
-        enum_fn(AsSharedWrapper(collection), &count, &raw_entries);
-    UniqueEspBuffer entries = AdoptEspBuffer(raw_entries);
-    Record("EspEnumerateCollectionEntries", enum_res);
-    if (!quiet_output_) {
-      std::printf("collection-entries %d\n", count);
-    }
-    if (Succeeded(enum_res) && entries != nullptr && count > 0) {
-      decoded_collection_entries_ = DecodeCollectionEntries(
-          entries.get(), static_cast<std::uint32_t>(count),
-          kCollectionTypeString, IsCommittedReadable);
-      if (!quiet_output_) {
-        for (std::size_t idx = 0; idx < decoded_collection_entries_.size();
-             ++idx) {
-          std::printf("collection-entry[%zu] %s\n", idx,
-                      decoded_collection_entries_[idx].formatted_value.c_str());
-        }
-      }
-    }
-  }
-  if (const auto fn =
-          RequireTyped<GetCollectionTypeFn>("EspGetCollectionType")) {
-    int type = 0;
-    Record("EspGetCollectionType", fn(AsSharedWrapper(collection), &type));
-  }
-  if (const auto fn = RequireTyped<GetCollectionIdFn>("EspGetCollectionId")) {
-    Guid id{};
-    Record("EspGetCollectionId", fn(AsSharedWrapper(collection), &id));
-  }
-  const bool cleared = ClearCollectionEntries(collection);
-  if (enum_fn != nullptr) {
-    int count_after = 0;
-    void* raw_entries = nullptr;
-    const EspResult enum_res =
-        enum_fn(AsSharedWrapper(collection), &count_after, &raw_entries);
-    UniqueEspBuffer entries = AdoptEspBuffer(raw_entries);
-    Record("EspEnumerateCollectionEntries", enum_res);
-    if (!quiet_output_) {
-      std::printf("collection-entries-after-clear %d\n", count_after);
-    }
-  }
+  const bool read = EnumerateCollectionEntries(collection, kCollectionTypeString);
+  Guid id{};
+  const bool identified = GetCollectionId(collection, id);
+  const bool cleared = ClearAndVerifyCollection(collection);
   const void* closed_raw = collection.get();
   const EspResult close_res = close_fn(AsSharedWrapper(collection));
   Record("EspCloseCollection", close_res);
   std::erase_if(collections_, [closed_raw](const Collection& item) {
     return !item || item.get() == closed_raw;
   });
-  return cleared && Succeeded(close_res);
+  return read && identified && cleared && Succeeded(close_res);
 }
 
 bool EspSession::SetClientContextKey(const EspContextKeyUpdateRaw& update) {
@@ -1157,19 +1233,55 @@ void EspSession::HandleQueueNotification(const Notification notification) {
   queue_cv_.notify_one();
 }
 
+void EspSession::StopPump(std::string_view reason, EspResult result) {
+  if (Failed(pump_.first_failure)) {
+    return;
+  }
+  pump_.stop_reason = reason;
+  pump_.first_failure = result;
+  if (Failed(result)) {
+    Record(std::format("pump:{}", reason), result);
+  }
+}
+
+bool EspSession::PumpReady(unsigned long long deadline, HANDLE stop_event) {
+  if (stop_event != nullptr) {
+    const DWORD wait = WaitForSingleObject(stop_event, 0);
+    if (wait == WAIT_FAILED) {
+      StopPump("wait_failed", HRESULT_FROM_WIN32(GetLastError()));
+      return false;
+    }
+    if (wait == WAIT_OBJECT_0) {
+      StopPump("cancelled");
+      return false;
+    }
+  }
+  if (GetTickCount64() >= deadline) {
+    StopPump("timeout");
+    return false;
+  }
+  return true;
+}
+
 bool EspSession::ConsumeNotification(unsigned long long deadline,
                                      unsigned max_notifications,
                                      HANDLE stop_event) {
   Notification delivered{};
   {
     std::unique_lock<std::mutex> lock(queue_mutex_);
-    while (delivered_queue_.empty()) {
-      if (stop_event != nullptr &&
-          WaitForSingleObject(stop_event, 0) == WAIT_OBJECT_0) {
+    for (;;) {
+      // Check the deadline and stop handle even if deliveries never run out.
+      if (!PumpReady(deadline, stop_event)) {
         return false;
+      }
+      if (!delivered_queue_.empty()) {
+        delivered = delivered_queue_.front();
+        delivered_queue_.pop_front();
+        break;
       }
       const ULONGLONG now = GetTickCount64();
       if (now >= deadline) {
+        StopPump("timeout");
         return false;
       }
       const ULONGLONG remaining = deadline - now;
@@ -1178,52 +1290,100 @@ bool EspSession::ConsumeNotification(unsigned long long deadline,
       (void)queue_cv_.wait_for(lock, std::chrono::milliseconds{slice},
                                [&] { return !delivered_queue_.empty(); });
     }
-    delivered = delivered_queue_.front();
-    delivered_queue_.pop_front();
   }
   return EmitCompleteAndRearm(delivered, max_notifications);
+}
+
+EspSession::DeliveryMatch EspSession::MatchDelivery(
+    const NotificationKeys& keys) noexcept {
+  if (IsNull(keys.rule_id)) return {};
+  for (auto& root : installed_rule_summaries_) {
+    const auto* queries = &root.queries;
+    if (root.id != keys.rule_id) {
+      const auto child = std::ranges::find_if(root.child_queries, [&](const auto& item) {
+        return item.first == keys.rule_id;
+      });
+      if (child == root.child_queries.end()) continue;
+      queries = &child->second;
+    }
+    // Installed summaries survive BeginRequest and upserts. Only this
+    // request's successful top-level submissions authorize command recipes.
+    if (IsNotificationRequest() &&
+        (root.event_type != keys.event_type || IsNull(root.id) ||
+         !std::ranges::any_of(rule_results_, [&](const RuleResult& result) {
+           return result.committed && result.id == root.id &&
+                  result.event_type == keys.event_type;
+         }))) {
+      continue;
+    }
+    return {&root, queries};
+  }
+  return {};
 }
 
 bool EspSession::EmitCompleteAndRearm(Notification delivered,
                                       unsigned max_notifications) {
   const auto* bytes = static_cast<const std::byte*>(delivered.get());
-  if (bytes != nullptr && IsDisconnectedNotification(bytes)) {
+  if (IsDisconnectedNotification(bytes)) {
     queue_disconnected_ = true;
     queue_connected_ = false;
-    Log::Info("notification queue disconnected sentinel received");
     Record("notification:disconnected", kOk);
+    StopPump("disconnected");
     return false;
   }
-  ++notifications_received_;
-  if (bytes != nullptr) {
-    NotificationKeys nkeys;
-    if (DecodeNotificationKeys(bytes, nkeys) && !IsNull(nkeys.rule_id)) {
-      for (InstalledRuleSummary& item : installed_rule_summaries_) {
-        if (item.id == nkeys.rule_id) {
-          ++item.hits;
+  NotificationKeys keys;
+  const bool decoded = bytes && DecodeNotificationKeys(bytes, keys);
+  const auto match = decoded ? MatchDelivery(keys) : DeliveryMatch{};
+  if (decoded && IsNull(pump_.queue_id)) {
+    pump_.queue_id = keys.event_queue_id;
+  }
+  if (IsNotificationRequest() && !decoded) {
+    last_notify_query_ok_ = false;
+    StopPump("query_failed", kInvalidArg);
+  } else if (IsNotificationRequest() && !match.root) {
+    ++pump_.skipped_unrelated;
+  } else {
+    ++pump_.received;
+    if (match.root) ++match.root->hits;
+    Log::Info(bytes ? FormatQueueNotification(bytes, pump_.received)
+                    : FormatEmptyNotificationLine(pump_.received));
+    Record("notification", kOk);
+    if (IsNotificationRequest() || (match.queries && !match.queries->empty())) {
+      const auto start = steps_.size();
+      if (!QueryDelivery(keys, match)) {
+        last_notify_query_ok_ = false;
+        if (IsNotificationRequest() || require_all_properties_) {
+          StopPump("query_failed", LastFailedStepSince(start));
         }
+      }
+      if (!quiet_output_) {
+        std::fflush(stdout);
       }
     }
   }
-  const std::string line =
-      bytes == nullptr
-          ? FormatEmptyNotificationLine(notifications_received_)
-          : FormatQueueNotification(bytes, notifications_received_);
-  Log::Info(line);
-  Record("notification", kOk);
-  if (!notify_queries_.empty()) {
-    if (!QueryFromNotification(delivered)) {
-      last_notify_query_ok_ = false;
-    }
-  }
-
+  // A failed property read still leaves the delivery to acknowledge.
+  const auto complete_start = steps_.size();
   if (!CompleteNotification(delivered)) {
+    StopPump("completion_failed",
+             LastFailedStepSince(complete_start, kModNotFound));
     return false;
   }
-  if (notifications_received_ >= max_notifications) {
+  ++pump_.completed;
+  if (Failed(pump_.first_failure)) {
     return false;
   }
-  return ArmNotification(delivered);
+  if (pump_.received >= max_notifications) {
+    StopPump("limit");
+    return false;
+  }
+  const auto arm_start = steps_.size();
+  if (!ArmNotification(delivered)) {
+    ++pump_.rearm_failures;
+    StopPump("rearm_failed", LastFailedStepSince(arm_start, kModNotFound));
+    return false;
+  }
+  ++pump_.rearmed;
+  return true;
 }
 
 EspResult EspSession::LastFailedStepSince(
@@ -1240,86 +1400,97 @@ EspResult EspSession::LastFailedStepSince(
 EspResult EspSession::PumpNotifications(unsigned milliseconds,
                                         unsigned max_notifications,
                                         HANDLE stop_event) {
-  notifications_received_ = 0;
+  return Pump(false, milliseconds, max_notifications, stop_event);
+}
+
+EspResult EspSession::PumpNotificationsIocp(unsigned milliseconds,
+                                            unsigned max_notifications,
+                                            HANDLE stop_event) {
+  return Pump(true, milliseconds, max_notifications, stop_event);
+}
+
+EspResult EspSession::Pump(bool use_iocp, unsigned milliseconds,
+                           unsigned max_notifications, HANDLE stop_event) {
+  pump_ = {};
   queue_disconnected_ = false;
-  last_pump_result_ = kOk;
+  last_notify_query_ok_ = true;
   ResetRuleHitCounts();
   if (!queue_handle_) {
-    Warn(
-        "PumpNotifications has no created event queue; holding without "
-        "pumping");
-    if (milliseconds > 0) {
-      if (stop_event != nullptr) {
-        (void)WaitForSingleObject(stop_event, milliseconds);
-      } else {
-        std::this_thread::sleep_for(std::chrono::milliseconds{milliseconds});
+    StopPump("no_queue");
+    if (stop_event != nullptr) {
+      const DWORD wait = WaitForSingleObject(stop_event, milliseconds);
+      if (wait == WAIT_FAILED) {
+        StopPump("wait_failed", HRESULT_FROM_WIN32(GetLastError()));
+      } else if (wait == WAIT_OBJECT_0) {
+        StopPump("cancelled");
       }
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds{milliseconds});
     }
-    return kOk;
+    return LastPumpResult();
+  }
+  if (api_.Resolve("EspGetEventQueueId")) {
+    (void)GetQueueId(pump_.queue_id);
   }
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
     delivered_queue_.clear();
   }
-  const std::size_t connect_step_start = steps_.size();
-  if (!ConnectQueueToCallback(&OnQueueNotification, this,
-                              queue_max_worker_threads_)) {
-    const ExportDescriptor* desc = api_.Find("EspConnectEventQueueWithCallback");
-    const EspResult fallback =
-        (desc == nullptr || desc->address == nullptr) ? kModNotFound : kFail;
-    last_pump_result_ = LastFailedStepSince(connect_step_start, fallback);
-    return last_pump_result_;
+  UniqueHandle iocp;
+  const auto connect_start = steps_.size();
+  const bool connected =
+      use_iocp ? ConnectQueueToIocp(queue_max_worker_threads_, iocp)
+               : ConnectQueueToCallback(&OnQueueNotification, this,
+                                        queue_max_worker_threads_);
+  if (!connected) {
+    const auto fallback = steps_.size() == connect_start ? kModNotFound : kFail;
+    StopPump("connect_failed", LastFailedStepSince(connect_start, fallback));
+    return LastPumpResult();
   }
-  struct ScopedQueueDisconnect {
-    EspSession* self = nullptr;
-    ~ScopedQueueDisconnect() {
-      if (self != nullptr && self->queue_connected_) {
-        (void)self->DisconnectQueue();
+
+  // Finish disconnect before closing the port or reading the final result.
+  {
+    struct ScopedDisconnect {
+      EspSession& session;
+      ~ScopedDisconnect() {
+        const auto start = session.steps_.size();
+        if (session.queue_connected_ && !session.DisconnectQueue()) {
+          session.StopPump("disconnect_failed",
+                           session.LastFailedStepSince(start, kModNotFound));
+        }
+        std::lock_guard<std::mutex> lock(session.queue_mutex_);
+        session.delivered_queue_.clear();
       }
-      if (self != nullptr) {
-        std::lock_guard<std::mutex> lock(self->queue_mutex_);
-        self->delivered_queue_.clear();
+    } guard{*this};
+
+    const auto arm_start = steps_.size();
+    if (!ArmNotifications(queue_arm_count_)) {
+      StopPump("arm_failed", LastFailedStepSince(arm_start, kModNotFound));
+    } else {
+      Log::Info("monitor: receive armed");
+      if (max_notifications == 0) {
+        StopPump("limit");
+      } else if (use_iocp) {
+        PumpConnectedIocp(iocp.get(), milliseconds, max_notifications, stop_event);
+      } else {
+        const ULONGLONG deadline = GetTickCount64() + milliseconds;
+        while (ConsumeNotification(deadline, max_notifications, stop_event)) {
+        }
       }
     }
-  } disconnect_guard{this};
-
-  const std::size_t arm_step_start = steps_.size();
-  if (!ArmNotifications(queue_arm_count_)) {
-    const ExportDescriptor* alloc_desc =
-        api_.Find("EspAllocateEventNotification");
-    const ExportDescriptor* arm_desc = api_.Find("EspArmEventNotification");
-    const EspResult fallback =
-        (alloc_desc == nullptr || alloc_desc->address == nullptr ||
-         arm_desc == nullptr || arm_desc->address == nullptr)
-            ? kModNotFound
-            : kFail;
-    last_pump_result_ = LastFailedStepSince(arm_step_start, fallback);
-    return last_pump_result_;
   }
-
-  const ULONGLONG deadline = GetTickCount64() + milliseconds;
-  while (notifications_received_ < max_notifications) {
-    if (!ConsumeNotification(deadline, max_notifications, stop_event)) {
-      break;
-    }
-  }
-
-  Log::Info(
-      std::format("notification pump received {}", notifications_received_));
-  return kOk;
+  Log::Info(std::format("notification pump received {}", pump_.received));
+  return LastPumpResult();
 }
 
 void EspSession::PumpConnectedIocp(HANDLE iocp_port, unsigned milliseconds,
                                    unsigned max_notifications,
                                    HANDLE stop_event) {
   const ULONGLONG deadline = GetTickCount64() + milliseconds;
-  while (notifications_received_ < max_notifications) {
-    if (stop_event != nullptr &&
-        WaitForSingleObject(stop_event, 0) == WAIT_OBJECT_0) {
-      break;
-    }
+  while (pump_.received < max_notifications && PumpReady(deadline, stop_event)) {
     const ULONGLONG now = GetTickCount64();
     if (now >= deadline) {
+      StopPump("timeout");
       break;
     }
     DWORD bytes = 0;
@@ -1330,86 +1501,30 @@ void EspSession::PumpConnectedIocp(HANDLE iocp_port, unsigned milliseconds,
         (stop_event != nullptr && remaining > 25u) ? 25u : remaining);
     if (!GetQueuedCompletionStatus(iocp_port, &bytes, &key, &overlapped,
                                    wait)) {
-      if (GetLastError() == WAIT_TIMEOUT && stop_event != nullptr) {
-        continue;
+      const DWORD error = GetLastError();
+      if (error != WAIT_TIMEOUT || overlapped != nullptr) {
+        StopPump("wait_failed", HRESULT_FROM_WIN32(error));
+        break;
       }
-      break;
-    }
-    if (key == kIocpCompletionKeyTeardown) {
-      break;
-    }
-    if (key != kIocpCompletionKeyNotification || overlapped == nullptr) {
       continue;
     }
-    const Notification delivered{overlapped};
-    if (!EmitCompleteAndRearm(delivered, max_notifications)) {
+    if (key == kIocpCompletionKeyTeardown) {
+      StopPump("disconnected");
+      break;
+    }
+    if (key == kIocpCompletionKeyNotification && overlapped &&
+        !EmitCompleteAndRearm(Notification{overlapped}, max_notifications)) {
       break;
     }
   }
-}
-
-EspResult EspSession::PumpNotificationsIocp(unsigned milliseconds,
-                                            unsigned max_notifications,
-                                            HANDLE stop_event) {
-  notifications_received_ = 0;
-  queue_disconnected_ = false;
-  last_pump_result_ = kOk;
-  ResetRuleHitCounts();
-  if (!queue_handle_) {
-    Warn(
-        "PumpNotificationsIocp has no created event queue; holding without "
-        "pumping");
-    if (milliseconds > 0) {
-      if (stop_event != nullptr) {
-        (void)WaitForSingleObject(stop_event, milliseconds);
-      } else {
-        std::this_thread::sleep_for(std::chrono::milliseconds{milliseconds});
-      }
-    }
-    return kOk;
-  }
-  UniqueHandle iocp;
-  const std::size_t connect_step_start = steps_.size();
-  if (!ConnectQueueToIocp(queue_max_worker_threads_, iocp)) {
-    const ExportDescriptor* desc = api_.Find("EspConnectEventQueueWithIocp");
-    const EspResult fallback =
-        (desc == nullptr || desc->address == nullptr) ? kModNotFound : kFail;
-    last_pump_result_ = LastFailedStepSince(connect_step_start, fallback);
-    return last_pump_result_;
-  }
-  // DisconnectQueue MUST run before `iocp` is closed by ~UniqueHandle().
-  struct ScopedQueueDisconnect {
-    EspSession* self = nullptr;
-    ~ScopedQueueDisconnect() {
-      if (self != nullptr && self->queue_connected_) {
-        (void)self->DisconnectQueue();
-      }
-    }
-  } disconnect_guard{this};
-
-  const std::size_t arm_step_start = steps_.size();
-  if (!ArmNotifications(queue_arm_count_)) {
-    const ExportDescriptor* alloc_desc =
-        api_.Find("EspAllocateEventNotification");
-    const ExportDescriptor* arm_desc = api_.Find("EspArmEventNotification");
-    const EspResult fallback =
-        (alloc_desc == nullptr || alloc_desc->address == nullptr ||
-         arm_desc == nullptr || arm_desc->address == nullptr)
-            ? kModNotFound
-            : kFail;
-    last_pump_result_ = LastFailedStepSince(arm_step_start, fallback);
-    return last_pump_result_;
-  }
-  PumpConnectedIocp(iocp.get(), milliseconds, max_notifications, stop_event);
-  Log::Info(std::format("iocp pump received {}", notifications_received_));
-  return kOk;
 }
 
 EspResult EspSession::CallRaw(
     const ExportDescriptor& descriptor,
-    const std::array<std::uintptr_t, EspApi::kMaxArity>& arguments) {
+    const std::array<std::uintptr_t, EspApi::kMaxArity>& arguments,
+    bool* caught) {
   const EspResult result =
-      static_cast<EspResult>(api_.Invoke(descriptor, arguments));
+      static_cast<EspResult>(api_.Invoke(descriptor, arguments, caught));
   Record("call:" + descriptor.name, result);
   return result;
 }
@@ -1460,9 +1575,9 @@ namespace {
     out.byte_length = static_cast<std::uint16_t>(storage.size() * sizeof(wchar_t));
     out.buffer = storage.c_str();
   }
-  // Normalize empty string to {0, 0, 0, nullptr} and zero padding bytes +2..+7
-  // (espclient.dll id=1072 leaves +2..+7 untouched and sets non-null Buffer on
-  // L"", which id=238 rejects with 0x80070057).
+  // Zero padding bytes +2..+7 and normalize an empty string to
+  // {0, 0, 0, nullptr}. The client rejects a non-null buffer for a zero
+  // length here with 0x80070057.
   out.pad0 = 0;
   out.pad1 = 0;
   if (out.byte_length == 0) {

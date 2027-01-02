@@ -26,6 +26,7 @@
 #include "esp/EspStatus.h"
 #include "esp/EspTypes.h"
 #include "model/RuleDocument.h"
+#include "util/JsonWriter.h"
 #include "util/UniqueHandle.h"
 
 namespace esptool::esp {
@@ -83,6 +84,23 @@ enum class InstallStatus {
 [[nodiscard]] std::uint32_t DocumentRequiredQueueLifetime(
     const model::RuleDocument& document) noexcept;
 
+struct RulePlan;
+struct NotificationKeys;
+
+struct PumpDiagnostics {
+  Guid queue_id{};
+  unsigned armed = 0;
+  // Only accepted deliveries consume the request limit. Completion and rearm
+  // counts include successful operations on unrelated queue traffic.
+  unsigned received = 0;
+  unsigned skipped_unrelated = 0;
+  unsigned completed = 0;
+  unsigned rearmed = 0;
+  unsigned rearm_failures = 0;
+  std::string stop_reason = "not_started";
+  EspResult first_failure = kOk;
+};
+
 // Owns a client, an event queue, notifications, and handles created in a run.
 class EspSession {
  public:
@@ -97,6 +115,24 @@ class EspSession {
   [[nodiscard]] bool Connect(const model::ClientSpec& client);
   [[nodiscard]] bool ConnectExisting(const Guid& id);
   void Disconnect();
+  // Reset request results without changing the active connection or policy.
+  void BeginRequest();
+  [[nodiscard]] bool ClearQueueById(const Guid& id);
+  [[nodiscard]] const PumpDiagnostics& PumpStats() const noexcept {
+    return pump_;
+  }
+  void WritePumpDiagnostics(JsonWriter& jw) const;
+  void WriteQueryResults(JsonWriter& jw) const;
+  void SetRequireAllProperties(bool enabled) noexcept {
+    require_all_properties_ = enabled;
+  }
+  void SetNotifyQueryMode(bool enabled = true) noexcept {
+    notify_query_mode_ = enabled;
+  }
+  // The caller owns any pointed-to string or binary payload through the pump.
+  void SetNotifyContextUpdate(const EspContextKeyUpdateRaw& update) noexcept {
+    notify_context_update_ = update;
+  }
 
   using QueueNotifyAbi = void (*)(void* notification, void* context);
   using QueueStateChangeAbi = void(__stdcall*)(std::uint32_t state, void* data,
@@ -139,7 +175,25 @@ class EspSession {
     std::string name;
     std::uint32_t event_type = 0;
     std::uint32_t hits = 0;
+    std::uint32_t lifetime = 0;
+    std::vector<model::QueryRecipe> queries;
+    std::vector<std::pair<Guid, std::vector<model::QueryRecipe>>> child_queries;
   };
+  struct RuleResult {
+    Guid id{};
+    std::string name;
+    std::uint32_t event_type = 0;
+    std::uint32_t lifetime = 0;
+    bool submitted = false;
+    bool committed = false;
+    bool verified = false;
+    EspResult status = kFail;
+  };
+  void WriteRuleResults(JsonWriter& jw) const;
+  [[nodiscard]] bool VerifyPersistedRules();
+  [[nodiscard]] const std::vector<RuleResult>& RuleResults() const noexcept {
+    return rule_results_;
+  }
 
   [[nodiscard]] const std::vector<Rule>& InstalledRules() const noexcept {
     return rules_;
@@ -156,7 +210,7 @@ class EspSession {
   [[nodiscard]] EspResult AttachFilterToDescriptor(RuleDescriptor& descriptor,
                                                    const model::RuleSpec& spec,
                                                    Filter filter);
-  // Parent-chain ancestry predicate routing (VG-19). Allocates `depth`
+  // Parent-chain predicate routing. Allocates `depth`
   // nested ESP_PROCESS_CONFIG records in session-stable storage, chains
   // their +384 parent_process_config pointers, writes the chain head into
   // the child process config's parent pointer slot, sets the chain-mode
@@ -168,7 +222,6 @@ class EspSession {
       const model::FilterNode& leaf);
 
   [[nodiscard]] bool QueryAllProperties();
-  [[nodiscard]] bool QueryFromNotification();
   [[nodiscard]] bool QueryFromNotification(Notification target);
   [[nodiscard]] bool QueryKind(std::string_view kind, EventObject view,
                                const unsigned* ids, unsigned count);
@@ -259,7 +312,7 @@ class EspSession {
                          unsigned max_notifications,
                          HANDLE stop_event = nullptr);
   [[nodiscard]] EspResult LastPumpResult() const noexcept {
-    return last_pump_result_;
+    return pump_.first_failure;
   }
 
   void SetUnregisterOnDisconnect(bool value) noexcept {
@@ -304,6 +357,7 @@ class EspSession {
     unsigned property_id = 0;
     std::uint32_t supported = 0;
     bool ok = false;
+    EspResult status = kFail;
   };
 
   [[nodiscard]] const std::vector<DecodedEspProperty>& QueriedProperties()
@@ -345,7 +399,7 @@ class EspSession {
                                      std::uint32_t max_worker_threads = 0);
 
   [[nodiscard]] unsigned NotificationsReceived() const noexcept {
-    return notifications_received_;
+    return pump_.received;
   }
 
   [[nodiscard]] const std::vector<StepResult>& Steps() const noexcept {
@@ -363,9 +417,11 @@ class EspSession {
 
   EspResult CallRaw(
       const ExportDescriptor& descriptor,
-      const std::array<std::uintptr_t, EspApi::kMaxArity>& arguments);
+      const std::array<std::uintptr_t, EspApi::kMaxArity>& arguments,
+      bool* caught = nullptr);
 
  private:
+  [[nodiscard]] bool ClearAndVerifyCollection(Collection collection);
   void Record(std::string step, EspResult result, std::optional<bool> ok = {});
   void Warn(std::string message);
   [[nodiscard]] const ExportDescriptor* Require(std::string_view name);
@@ -497,6 +553,21 @@ class EspSession {
   void HandleQueueNotification(const Notification notification);
   void HandleQueueStateChange(std::uint32_t state) noexcept;
   void TeardownQueueGracefully();
+  [[nodiscard]] EspResult Pump(bool iocp, unsigned milliseconds,
+                               unsigned max_notifications, HANDLE stop_event);
+  void StopPump(std::string_view reason, EspResult result = kOk);
+  [[nodiscard]] bool PumpReady(unsigned long long deadline, HANDLE stop_event);
+  struct DeliveryMatch {
+    InstalledRuleSummary* root = nullptr;
+    const std::vector<model::QueryRecipe>* queries = nullptr;
+  };
+  [[nodiscard]] bool IsNotificationRequest() const noexcept {
+    return notify_query_mode_ || !notify_queries_.empty() ||
+           notify_context_update_.has_value();
+  }
+  [[nodiscard]] DeliveryMatch MatchDelivery(const NotificationKeys& keys) noexcept;
+  [[nodiscard]] bool QueryDelivery(const NotificationKeys& keys,
+                                   const DeliveryMatch& match);
   [[nodiscard]] bool ConsumeNotification(unsigned long long deadline,
                                          unsigned max_notifications,
                                          HANDLE stop_event);
@@ -522,7 +593,10 @@ class EspSession {
   std::condition_variable queue_cv_;
   std::deque<Notification> delivered_queue_;
   Guid client_id_{};
-  unsigned notifications_received_ = 0;
+  PumpDiagnostics pump_;
+  friend RulePlan BuildRulePlan(const model::RuleDocument& document);
+  const model::RuleDocument* planning_document_ = nullptr;
+  std::vector<RuleResult> rule_results_;
   std::vector<Rule> rules_;
   std::vector<InstalledRuleSummary> installed_rule_summaries_;
   std::vector<Filter> filters_;
@@ -559,7 +633,9 @@ class EspSession {
   std::uint32_t queue_arm_count_ = 1;
   bool state_callback_installed_ = false;
   bool last_notify_query_ok_ = true;
-  EspResult last_pump_result_ = kOk;
+  bool require_all_properties_ = false;
+  bool notify_query_mode_ = false;
+  std::optional<EspContextKeyUpdateRaw> notify_context_update_;
   std::atomic<unsigned> state_changes_received_{0};
   int notify_fallback_pid_ = 0;
   std::wstring notify_fallback_path_;

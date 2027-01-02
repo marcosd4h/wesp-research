@@ -1,8 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  Exercises ObCreateHandle (8000) Process union tag (+0 = 2) with
-  scope="parent" and parent-chain property query.
--->
+<!-- For ObCreateHandle (8000), match the image path of the target
+     process's parent and query the parent's properties 6 and 20. -->
 <esptool>
   <client name="esptool-ob-create-parent" altitude="413050"/>
   <rules>

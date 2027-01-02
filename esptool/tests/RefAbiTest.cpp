@@ -55,7 +55,7 @@ TEST_CASE("EspContextKeyUpdateRaw 40B alignas(8) layout and validation") {
   CHECK(upsert.value.u64_val == 0x57455350ULL);
   CHECK(ValidateContextKeyUpdate(upsert, false));
 
-  // Empty string and binary normalize buffer to nullptr (guarding id=393).
+  // Empty string and binary normalize buffer to nullptr.
   const std::wstring empty_str = L"";
   const auto empty_s = EspContextKeyUpdateRaw::MakeString(1, empty_str);
   CHECK(empty_s.value.unicode_string.byte_length == 0);
@@ -388,7 +388,7 @@ esptool::esp::EspResult __fastcall RefMockEnumColEntries(void**, int* count,
 
 }  // namespace
 
-TEST_CASE("EspSession Volume/Desktop references and G-05/G-11/G-17 collection operations") {
+TEST_CASE("Sessions support volume and desktop references and typed collection updates") {
   using namespace esptool::esp;
   using namespace esptool::model;
 
@@ -451,7 +451,7 @@ TEST_CASE("EspSession Volume/Desktop references and G-05/G-11/G-17 collection op
   CHECK(mock.last_desktop_name == L"WinSta0\\Default");
   session.CloseReference(desk_ref);
 
-  // G-05 & G-11: Signed INT64 collection entries + removeAllExisting + REMOVE op
+  // Signed INT64 collection entries + removeAllExisting + REMOVE op
   {
     RuleDocument doc;
     CollectionSpec int_spec{};
@@ -487,7 +487,7 @@ TEST_CASE("EspSession Volume/Desktop references and G-05/G-11/G-17 collection op
     CHECK(session.CollectionEntries()[0].signed_integer_value == -42LL);
   }
 
-  // G-11: supportPatternMatch=false clears 0x2, and open=true applies entryUpdates
+  // supportPatternMatch=false clears 0x2, and open=true applies entryUpdates
   {
     RuleDocument doc;
     CollectionSpec str_lit{};
@@ -525,7 +525,7 @@ TEST_CASE("EspSession Volume/Desktop references and G-05/G-11/G-17 collection op
     CHECK(mock.str_update_texts[1] == L"fresh.exe");
   }
 
-  // G-17: ExerciseCollectionsExtended honors requested lifetime on creation
+  // ExerciseCollectionsExtended honors requested lifetime on creation
   {
     mock.enum_calls = 1;  // return 0 entries on clear check
     REQUIRE(session.ExerciseCollectionsExtended(

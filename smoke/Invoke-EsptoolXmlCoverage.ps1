@@ -21,7 +21,7 @@ if (-not $badXor) {
     $code = Invoke-SystemEsp 'fixture_combinator_invalid_eventtype' (
         "--worker rules --no-provision --dll `"$Dll`" --rules `"$badXor`""
     ) 30
-    Add-Case 'sys_rules_fixture_combinator_invalid_eventtype' '1' $code 'rules' 'invalid eventType fixture rejected fail-closed'
+    Add-Case 'sys_rules_fixture_combinator_invalid_eventtype' '2' $code 'rules' 'invalid eventType fixture rejected fail-closed'
 }
 
 Invoke-SerializeRules 'rules_cancel_serialize' 'enforce_fo_create_empty_cancel.xml' '0x00000000'
@@ -96,7 +96,7 @@ Invoke-MonitorTrigger -Title 'filter_process_create_client_bool' -RulesPath (Joi
 
 $evStatusFile = Join-Path $OutDir 'esptool_ev_ntstatus.txt'
 Remove-Item -LiteralPath $evStatusFile -Force -ErrorAction SilentlyContinue
-Invoke-MonitorTrigger -Title 'filter_process_create_event' -RulesPath (Join-Path $RulesDir 'filter_process_create_event.xml') -NegativeTriggerLines @(
+Invoke-MonitorTrigger -Title 'filter_process_create_event' -RulesPath (Join-Path $RulesDir 'filter_process_create_event.xml') -NegativeHresult '0x80070002' -NegativeTriggerLines @(
     "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-OpenExisting.ps1`" -Path `"$evStatusFile`""
 ) -TriggerLines @(
     "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-CreateNew.ps1`" -Path `"$evStatusFile`""
@@ -523,10 +523,10 @@ Invoke-MonitorTrigger -Title 'context_ops_1_to_5' -RulesPath (Join-Path $RulesDi
 } -ExpectEvent '2000' -ExpectText 'ok\s+EspQueryClientProperties'
 
 # ---------------------------------------------------------------------------
-# Phase 2 SDK-parity corpus coverage (parent-chain, bind-property, include-value,
-# skipIfAbsent, IoOperationConfig base slots, AccessState+SubjectToken,
-# signed INT64 & literal string collections, context-write transforms/types,
-# bitwise/list/context filter ops, and composite comparand non-EQUALS sub-ops)
+# Check parent chains, bindings, included values and optional objects.
+# Other cases cover common I/O fields, access state, subject tokens,
+# signed integers, literal string collections, context updates and filters,
+# bitwise and list operations, and nested comparisons.
 # ---------------------------------------------------------------------------
 $badSkipPipe = New-UniqueRules (Join-Path $RulesDir 'fixture_skip_if_absent_pipe_rejected.xml')
 if (-not $badSkipPipe) {
@@ -535,7 +535,7 @@ if (-not $badSkipPipe) {
     $code = Invoke-SystemEsp 'fixture_skip_if_absent_pipe_rejected' (
         "--worker rules --no-provision --dll `"$Dll`" --rules `"$badSkipPipe`""
     ) 30
-    Add-Case 'sys_rules_fixture_skip_if_absent_pipe_rejected' '1' $code 'rules' 'skipIfAbsent on Flags==0 Pipe rejected fail-closed'
+    Add-Case 'sys_rules_fixture_skip_if_absent_pipe_rejected' '2' $code 'rules' 'skipIfAbsent on Flags==0 Pipe rejected fail-closed'
 }
 
 $psParentTrig = "powershell -NoProfile -Command `"Start-Process -FilePath '$($script:Trig.Path)' -ArgumentList '/c','echo','esptool-parent-pos' -Wait -NoNewWindow`""
@@ -662,6 +662,7 @@ Invoke-MonitorTrigger -Title 'filter_focreate_access_state_subject' `
     -RulesPath (Join-Path $RulesDir 'filter_fo_create_access_state_subject_token.xml') `
     -NegativeTriggerLines @(
         "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-CreateNew.ps1`" -Path `"$asFoPos`" -DesiredAccess 128"
+        "del /q `"$asFoPos`""
     ) `
     -TriggerLines @(
         "powershell -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\Trigger-CreateNew.ps1`" -Path `"$asFoPos`" -DesiredAccess 1073741824"

@@ -58,6 +58,7 @@ struct Scratch {
   EventQueueDescriptor queue_desc{};
   ClientRegisterDescriptor register_desc{};
   Guid guid{};
+  Guid result_guid{};
   Guid unregister_probe_guid{0x11223344u,
                              0x5566u,
                              0x7788u,
@@ -257,7 +258,7 @@ void EnsureQueuePreparedForCallOne(std::string_view name, EspSession& session) {
     return true;
   }
   if (name == "EspGetEventQueueId") {
-    arguments = {Slot(queue), Slot(&scratch.guid)};
+    arguments = {Slot(queue), Slot(&scratch.result_guid)};
     return true;
   }
   if (name == "EspEnumerateEventQueueIds") {
@@ -356,7 +357,7 @@ void EnsureQueuePreparedForCallOne(std::string_view name, EspSession& session) {
     const void* rule_abi = scratch.temp_rule != nullptr
                                ? detail::AsSharedWrapperRaw(scratch.temp_rule)
                                : nullptr;
-    arguments = {Slot(rule_abi), Slot(&scratch.guid)};
+    arguments = {Slot(rule_abi), Slot(&scratch.result_guid)};
     return true;
   }
   if (name == "EspRemoveRulesForClient") {
@@ -505,7 +506,7 @@ void FillByIdReference(const ExportDescriptor& descriptor, Client client,
     return true;
   }
   if (name == "EspGetCollectionId") {
-    arguments = {0, Slot(&scratch.guid)};
+    arguments = {0, Slot(&scratch.result_guid)};
     return true;
   }
   if (name == "EspGetCollectionType") {
@@ -653,6 +654,7 @@ void BuildArguments(const EspApi& api, const ExportDescriptor& descriptor,
                     EspSession& session, Scratch& scratch, ArgVec& arguments) {
   arguments.fill(0);
   scratch.guid = session.ClientId();
+  scratch.result_guid = {};
   scratch.object_id = 0;
   scratch.count = 0;
   scratch.type = 0;
@@ -677,35 +679,33 @@ void BuildArguments(const EspApi& api, const ExportDescriptor& descriptor,
 }
 
 [[nodiscard]] EspResult SafeZeroSlotAndFreeNotification(
-    void* notif_ptr, bool zero_slot, FreeNotificationFn free_fn) noexcept {
+    void* notif_ptr, bool zero_slot, FreeNotificationFn free_fn,
+    bool* caught) noexcept {
   __try {
     if (zero_slot) {
-      // Defensive nulling / EventQueue back-pointer guard:
-      // EspAllocateEventNotification in espclient.dll already zero-initializes
-      // the full 0x1010-byte allocation (via utl::make_unique<unsigned char[], 0>)
-      // before returning base + 24, so internal pointer slot +88 (Stage 2
-      // overflow / EventQueue pointer inspected by
-      // Esp::EventQueue::FreeEventNotification) is already NULL on freshly
-      // allocated unarmed notifications. Explicitly zero slot +88 as a
-      // defensive guard before freeing.
+      // EspAllocateEventNotification returns a zeroed, unarmed notification.
+      // Keep its queue pointer at offset +88 null until the notification is armed.
+      // The release operation reads that pointer.
       reinterpret_cast<void**>(notif_ptr)[11] = nullptr;
     }
     free_fn(notif_ptr);
     return kOk;
   } __except (EXCEPTION_EXECUTE_HANDLER) {
+    if (caught) *caught = true;
     return static_cast<EspResult>(GetExceptionCode());
   }
 }
 
 [[nodiscard]] EspResult InvokeAllocateAndFreeNotification(
-    const EspApi& api, const ExportDescriptor& descriptor) {
+    const EspApi& api, const ExportDescriptor& descriptor, bool* caught) {
   const auto free_fn =
       api.Typed<FreeNotificationFn>("EspFreeEventNotification");
   if (free_fn == nullptr) {
     return kModNotFound;
   }
   const ArgVec empty{};
-  const std::int64_t raw_ptr = api.Invoke(descriptor, empty);
+  const std::int64_t raw_ptr = api.Invoke(descriptor, empty, caught);
+  if (caught && *caught) return static_cast<EspResult>(raw_ptr);
   if (raw_ptr == 0) {
     return kOutOfMemory;
   }
@@ -714,7 +714,7 @@ void BuildArguments(const EspApi& api, const ExportDescriptor& descriptor,
   }
   auto* notif_ptr =
       reinterpret_cast<void*>(static_cast<std::uintptr_t>(raw_ptr));
-  return SafeZeroSlotAndFreeNotification(notif_ptr, api.IsLoaded(), free_fn);
+  return SafeZeroSlotAndFreeNotification(notif_ptr, api.IsLoaded(), free_fn, caught);
 }
 
 [[nodiscard]] bool SeedOutcome(const ExportDescriptor& descriptor,
@@ -771,23 +771,48 @@ std::vector<ExportOutcome> EspExercise::RunInProcess() {
       continue;
     }
     outcome.invoked = true;
+    bool caught = false;
     if (descriptor.name == "EspAllocateEventNotification") {
-      const EspResult alloc_res =
-          InvokeAllocateAndFreeNotification(api_, descriptor);
-      outcome.result = alloc_res;
-      outcome.detail = DescribeResult(alloc_res);
-      outcomes.push_back(std::move(outcome));
-      continue;
+      outcome.result = InvokeAllocateAndFreeNotification(api_, descriptor, &caught);
+    } else {
+      ArgVec arguments{};
+      BuildArguments(api_, descriptor, session_, scratch, arguments);
+      outcome.result = session_.CallRaw(descriptor, arguments, &caught);
+      CleanupProbeOutputs(api_, session_, descriptor.name,
+                          caught ? kFail : static_cast<EspResult>(outcome.result),
+                          scratch);
     }
-    ArgVec arguments{};
-    BuildArguments(api_, descriptor, session_, scratch, arguments);
-    outcome.result = session_.CallRaw(descriptor, arguments);
-    CleanupProbeOutputs(api_, session_, descriptor.name,
-                        static_cast<EspResult>(outcome.result), scratch);
+    outcome.stage = caught ? "exception" : "api";
     outcome.detail = DescribeResult(static_cast<EspResult>(outcome.result));
     outcomes.push_back(std::move(outcome));
   }
   return outcomes;
+}
+
+void EspExercise::ClassifyIsolated(ExportOutcome& outcome,
+                                   const process::LaunchOutcome& worker) {
+  outcome.invoked = false;
+  outcome.result = static_cast<EspResult>(worker.exit_code);
+  if (worker.timed_out) {
+    outcome.stage = "timeout";
+    outcome.detail = "worker deadline expired";
+  } else if (!worker.created) {
+    outcome.stage = "startup";
+    outcome.result = kFail;
+    outcome.detail = worker.error.empty() ? "child process creation failed"
+                                          : worker.error;
+  } else if (worker.result_confirmed) {
+    // A returned HRESULT can have the same bits as an exception code.
+    outcome.stage = worker.caught ? "exception" : "api";
+    outcome.invoked = true;
+    outcome.detail = DescribeResult(static_cast<EspResult>(outcome.result));
+  } else if ((worker.exit_code & kNtStatusErrorMask) == kNtStatusErrorMask) {
+    outcome.stage = "exception";
+    outcome.detail = "worker faulted without returning an API result";
+  } else {
+    outcome.stage = "startup";
+    outcome.detail = "worker exited without returning an API result";
+  }
 }
 
 std::vector<ExportOutcome> EspExercise::RunIsolated() {
@@ -803,7 +828,7 @@ std::vector<ExportOutcome> EspExercise::RunIsolated() {
       continue;
     }
     std::vector<std::wstring> arguments;
-    arguments.emplace_back(L"--worker");
+    arguments.emplace_back(L"--worker-stage=exercise");
     if (!host_library.empty()) {
       arguments.emplace_back(L"--dll");
       arguments.push_back(host_library);
@@ -843,37 +868,22 @@ std::vector<ExportOutcome> EspExercise::RunIsolated() {
 
     process::LaunchOptions launch;
     launch.hidden = true;
+    launch.capture_result = true;
     launch.wait_ms = kIsolatedSweepTimeoutMs;
     launch.terminate_on_timeout = true;
     launch.timeout_exit_code = static_cast<std::uint32_t>(kStatusCancelled);
     const process::LaunchOutcome launched =
         process::RunSameImage(arguments, launch);
-    if (!launched.created) {
-      outcome.detail = launched.error.empty() ? "child process creation failed"
-                                              : launched.error;
-      outcomes.push_back(std::move(outcome));
-      continue;
-    }
-    const std::uint32_t exit_code = launched.exit_code;
-    outcome.invoked = true;
-    outcome.result =
-        static_cast<std::int64_t>(static_cast<std::int32_t>(exit_code));
-    outcome.detail = DescribeResult(static_cast<EspResult>(exit_code));
-    if (exit_code == static_cast<std::uint32_t>(kStatusAccessViolation)) {
-      outcome.detail = "access violation";
-    } else if (exit_code ==
-               static_cast<std::uint32_t>(kStatusStackBufferOverrun)) {
-      outcome.detail = "stack buffer overrun";
-    } else if (exit_code == static_cast<std::uint32_t>(kStatusCancelled)) {
-      outcome.detail = "timed out and was terminated";
-    }
+    ClassifyIsolated(outcome, launched);
     outcomes.push_back(std::move(outcome));
   }
   return outcomes;
 }
 
 std::int64_t EspExercise::CallOne(const EspApi& api, EspSession& session,
-                                  std::string_view name, Guid* out_guid) {
+                                  std::string_view name, Guid* out_guid,
+                                  bool* caught) {
+  if (caught) *caught = false;
   if (out_guid != nullptr) {
     *out_guid = Guid{};
   }
@@ -884,19 +894,25 @@ std::int64_t EspExercise::CallOne(const EspApi& api, EspSession& session,
   if (descriptor == nullptr || descriptor->address == nullptr) {
     return static_cast<std::int64_t>(kModNotFound);
   }
+  bool fault = false;
   if (name == "EspAllocateEventNotification") {
-    return static_cast<std::int64_t>(
-        InvokeAllocateAndFreeNotification(api, *descriptor));
+    const auto result = InvokeAllocateAndFreeNotification(api, *descriptor, &fault);
+    if (caught) *caught = fault;
+    return result;
   }
   EnsureQueuePreparedForCallOne(name, session);
   Scratch scratch;
   ArgVec arguments{};
   BuildArguments(api, *descriptor, session, scratch, arguments);
-  const std::int64_t raw = api.Invoke(*descriptor, arguments);
-  if (out_guid != nullptr && Succeeded(static_cast<EspResult>(raw))) {
-    *out_guid = scratch.guid;
+  const std::int64_t raw = api.Invoke(*descriptor, arguments, &fault);
+  if (caught) *caught = fault;
+  if (out_guid != nullptr && !fault && Succeeded(static_cast<EspResult>(raw)) &&
+      (name == "EspGetRuleId" || name == "EspGetEventQueueId" ||
+       name == "EspGetCollectionId")) {
+    *out_guid = scratch.result_guid;
   }
-  CleanupProbeOutputs(api, session, name, static_cast<EspResult>(raw), scratch);
+  CleanupProbeOutputs(api, session, name,
+                      fault ? kFail : static_cast<EspResult>(raw), scratch);
   return raw;
 }
 

@@ -9,8 +9,8 @@ namespace esptool::ppl {
 constexpr std::uint8_t kProtectionLevelAmPpl = 0x31u;
 constexpr std::uint8_t kProtectionLevelAuditMask = 0xF7u;
 
-// Matches wesp.sys ID=3012 `(PsProtection & 0xF7) == 0x31`, admitting both
-// production AM-PPL (0x31) and audit-mode AM-PPL (0x39).
+// The audit bit does not affect AM-PPL classification. Both 0x31 and
+// 0x39 identify an antimalware protected process light.
 [[nodiscard]] constexpr bool IsAntimalwarePpl(std::uint8_t level) noexcept {
   return (level & kProtectionLevelAuditMask) == kProtectionLevelAmPpl;
 }
@@ -25,7 +25,6 @@ struct ProtectionState {
   std::uint8_t signer = 0;
 
   [[nodiscard]] bool IsProtectedLight() const noexcept { return type == 1; }
-  // Admits both 0x31 and audit-mode 0x39 per wesp.sys ID=3012.
   [[nodiscard]] bool IsAntimalwareLight() const noexcept {
     return ::esptool::ppl::IsAntimalwarePpl(level);
   }
@@ -81,8 +80,8 @@ struct OsVersionState {
   std::uint32_t build = 0;
   std::uint32_t ubr = 0;
 
-  // October 2026 (10D) servicing builds 26200.9818+ / 26300.9818+ implement
-  // PspReadWespPermissionsFromIFEO; Canary build 29712 predates that backport.
+  // Support for the image permission setting depends on the build
+  // and, for the servicing branches, the update revision.
   [[nodiscard]] constexpr bool SupportsIfeoWespPermissions() const noexcept {
     if (build == 26200u || build == 26300u) {
       return ubr >= 9818u;

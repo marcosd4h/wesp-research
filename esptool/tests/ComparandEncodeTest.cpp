@@ -24,6 +24,8 @@ struct FilterFoldMock {
   int created_handles = 0;
   int closed_handles = 0;
   int binary_combines = 0;
+  int typed_calls = 0;
+  int fail_typed_call = 0;
   int untyped_filter_calls = 0;
   int last_untyped_cmp = 0;
 
@@ -47,6 +49,7 @@ EspResult __fastcall MockQueue(void**, void*, void** out) {
   return kOk;
 }
 EspResult __fastcall MockCreateTyped(int, int, const void*, void** out) {
+  if (++g_fmock->typed_calls == g_fmock->fail_typed_call) return kInvalidArg;
   *out = g_fmock->AllocHandle();
   return kOk;
 }
@@ -547,9 +550,8 @@ TEST_CASE("CreateFilterTree left-folds 4+ children with zero leaked handles on s
   REQUIRE(session.Connect(esptool::model::ClientSpec{}));
   REQUIRE(session.CreateQueue());
 
-  // 1. 4-child <and> where child #4 (index 3) fails validation -> all intermediate
-  //    ESP_FILTER handles are immediately closed by RAII UniqueFilterHandle!
-  const auto mid_fail = ParseRuleText(
+  // A structurally invalid fourth comparison must fail before SDK calls.
+  auto mid_fail = ParseRuleText(
       R"(<esptool><rule name="leak-check" event="ProcessCreate" action="notify">)"
       R"(<and>)"
       R"(<filter type="10" property="6" op="gt" value="4"/>)"
@@ -559,6 +561,15 @@ TEST_CASE("CreateFilterTree left-folds 4+ children with zero leaked handles on s
       R"(</and></rule></esptool>)");
   REQUIRE(mid_fail.ok);
   CHECK(session.InstallRules(mid_fail.document) == InstallStatus::Failed);
+  CHECK(mock.typed_calls == 0);
+  CHECK(mock.created_handles == 0);
+
+  // The same expression with valid data reaches the live constructor adapter.
+  // Fail its fourth call and check the original intermediate-handle cleanup.
+  mid_fail.document.rules.at(0).filters.at(0).children.at(3).value = "7";
+  mock.fail_typed_call = 4;
+  CHECK(session.InstallRules(mid_fail.document) == InstallStatus::Failed);
+  CHECK(mock.typed_calls == 4);
   CHECK(mock.binary_combines == 2);
   // 3 leaf handles + 2 intermediate And handles = 5 created, and all 5 closed!
   CHECK(mock.created_handles == 5);
@@ -589,7 +600,7 @@ TEST_CASE("Explicit empty value, >0x7FFF wchar overflow guard, 9000 RegistryPath
   ComparandArena arena;
   EncodedComparand enc{};
 
-  // 1. Explicit value="" from XML encodes {0, non-null L""} per espclient.dll FID 126,
+  // 1. Explicit value="" from XML encodes {0, non-null L""},
   //    while missing value fails closed.
   const auto explicit_empty = ParseRuleText(
       R"(<esptool><rule name="empty-str" event="ProcessCreate" action="notify">)"
@@ -679,11 +690,11 @@ TEST_CASE("Explicit empty value, >0x7FFF wchar overflow guard, 9000 RegistryPath
   g_fmock = nullptr;
 }
 
-TEST_CASE("G-10 composite comparand sub-predicate overrides, G-19 empty-value inference, and G-05 signed INT64") {
+TEST_CASE("Composite comparands accept subpredicate overrides, inferred empty types and signed integers") {
   using namespace esptool::esp;
   using namespace esptool::model;
 
-  // G-05: ParseComparandSignedInt64 handles negative decimal values.
+  // ParseComparandSignedInt64 handles negative decimal values.
   std::int64_t signed_val = 0;
   REQUIRE(ParseComparandSignedInt64("-42", signed_val));
   CHECK(signed_val == -42);
@@ -713,7 +724,7 @@ TEST_CASE("G-10 composite comparand sub-predicate overrides, G-19 empty-value in
   ComparandArena arena;
   EncodedComparand enc{};
 
-  // G-19: ContextKey & RegData empty-value type inference via named collection.
+  // ContextKey & RegData empty-value type inference via named collection.
   {
     FilterNode ck_int;
     ck_int.type = kFilterCtorProcess;
@@ -748,7 +759,7 @@ TEST_CASE("G-10 composite comparand sub-predicate overrides, G-19 empty-value in
     CHECK(ckraw->comparison.integer.u.value.raw_or_binding_key == 99u);
   }
 
-  // G-10: EcpList with ecpGuidOp="ne", ecpContentsOp="ne", offsets/lengths.
+  // EcpList with ecpGuidOp="ne", ecpContentsOp="ne", offsets/lengths.
   {
     const auto doc = ParseRuleText(
         R"(<esptool><rule name="ecp-sub" event="FoCreate" action="notify">)"
@@ -766,7 +777,7 @@ TEST_CASE("G-10 composite comparand sub-predicate overrides, G-19 empty-value in
     CHECK(ecp->contents.lhs_length == 4u);
   }
 
-  // G-10: EaList, TokenGroups, TokenPrivileges, MemoryAddressBasic, SecurityDescriptor sub-overrides.
+  // EaList, TokenGroups, TokenPrivileges, MemoryAddressBasic, SecurityDescriptor sub-overrides.
   {
     const auto doc = ParseRuleText(
         R"(<esptool><rule name="sd-sub" event="FsSetFileSecurity" action="notify">)"
@@ -802,7 +813,7 @@ TEST_CASE("G-10 composite comparand sub-predicate overrides, G-19 empty-value in
   }
 }
 
-TEST_CASE("ET-16: Integer comparand encoder accepts full unsigned UINT64, leading +, and negative two's complement") {
+TEST_CASE("Integer comparands accept the full UINT64 range, leading plus and negative two's complement values") {
   using namespace esptool::esp;
   using esptool::model::FilterNode;
 
@@ -851,11 +862,11 @@ TEST_CASE("ET-16: Integer comparand encoder accepts full unsigned UINT64, leadin
   }
 }
 
-TEST_CASE("CA-H04/CA-M22/CA-L05: raw 32-hex binary preservation, StringList+collection, unsigned ordered ops, unified transforms, case-insensitive NT paths, and legacy ContextKey") {
+TEST_CASE("Binary values preserve byte order and typed comparands validate collection, transform and path options") {
   using namespace esptool::esp;
   using esptool::model::FilterNode;
 
-  // CA-H04: plain 32-hex-char raw binary must NOT be byte-swapped as a GUID.
+  // plain 32-hex-char raw binary must NOT be byte-swapped as a GUID.
   {
     std::vector<std::uint8_t> raw_bytes;
     REQUIRE(ParseBinaryFilterBytes("0102030405060708090a0b0c0d0e0f10", false,
@@ -896,7 +907,7 @@ TEST_CASE("CA-H04/CA-M22/CA-L05: raw 32-hex binary preservation, StringList+coll
     CHECK(g1 == g3);
   }
 
-  // CA-M22(a): StringList + op="contains" + collection="..." encodes op=4 (IS_IN_COLLECTION).
+  // StringList + op="contains" + collection="..." encodes op=4 (IS_IN_COLLECTION).
   {
     ComparandArena arena;
     EncodedComparand enc{};
@@ -921,7 +932,7 @@ TEST_CASE("CA-H04/CA-M22/CA-L05: raw 32-hex binary preservation, StringList+coll
     CHECK(raw->string.u.collection == &dummy_col);
   }
 
-  // CA-M22(b): negative values rejected on unsigned ordered integer ops (lt/le/gt/ge)
+  // negative values rejected on unsigned ordered integer ops (lt/le/gt/ge)
   // and div/mod transforms, while preserved on eq/ne/bitmask.
   {
     ComparandArena arena;
@@ -941,7 +952,7 @@ TEST_CASE("CA-H04/CA-M22/CA-L05: raw 32-hex binary preservation, StringList+coll
     CHECK_FALSE(ParseNumericalTransformSpecs("mod:-5", tfs));
   }
 
-  // CA-M22(c): unified hyphenated & symbolic transform names.
+  // unified hyphenated & symbolic transform names.
   {
     std::vector<esptool::model::NumericTransformSpec> tfs;
     REQUIRE(ParseNumericalTransformSpecs(
@@ -954,7 +965,7 @@ TEST_CASE("CA-H04/CA-M22/CA-L05: raw 32-hex binary preservation, StringList+coll
     CHECK(tfs[12].op == kEspTransformBitwiseNot);
   }
 
-  // CA-M22(d): case-insensitive NT path format auto-detection in Path comparand.
+  // case-insensitive NT path format auto-detection in Path comparand.
   {
     ComparandArena arena;
     EncodedComparand enc{};

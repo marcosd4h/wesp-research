@@ -133,14 +133,14 @@ TEST_CASE("ExpandWin32ToNtDevice maps drive paths and copies short strings") {
   CHECK(ExpandWin32ToNtDevice("X") == L"X");
 }
 
-TEST_CASE("CA-H05/BUG-01/CA-M22: wildcard preservation, UNC/pipe/mailslot/extended paths, long paths, and case-insensitive NT detection") {
+TEST_CASE("NT path conversion preserves wildcards and supports UNC, pipe, mailslot, extended and long paths") {
   using esptool::esp::ExpandFilterValue;
   using esptool::esp::ExpandWin32ToNtDevice;
   using esptool::esp::LooksLikeNtDevicePath;
   using esptool::esp::LooksLikeNtPathPrefix;
   using esptool::esp::LooksLikeRegPathPrefix;
 
-  // BUG-01: Wildcard segments must NOT be replaced by FindFirstFileW matches.
+  // Wildcard segments must NOT be replaced by FindFirstFileW matches.
   const std::wstring c_device = QueryDosDeviceCPrefix();
   const std::wstring glob_nt = ExpandFilterValue("$nt:C:\\Windows\\*.exe");
   CHECK(glob_nt.starts_with(c_device));
@@ -173,7 +173,7 @@ TEST_CASE("CA-H05/BUG-01/CA-M22: wildcard preservation, UNC/pipe/mailslot/extend
   CHECK(long_nt.ends_with(L"\\leaf.txt"));
   CHECK(long_nt.size() > 320u);
 
-  // CA-M22(d): case-insensitive $NT:/$REG: and full NT prefix detection.
+  // case-insensitive $NT:/$REG: and full NT prefix detection.
   CHECK(LooksLikeNtPathPrefix("$NT:C:\\Windows"));
   CHECK(LooksLikeRegPathPrefix("$REG:HKLM\\Software"));
   CHECK(LooksLikeNtDevicePath("\\device\\harddiskvolume1\\a"));

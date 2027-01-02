@@ -387,7 +387,7 @@ TEST_CASE("EnablePrivilege rejects a nonsense privilege name") {
   CHECK(error.find("LookupPrivilegeValue failed") == 0);
 }
 
-TEST_CASE("CA-L13: DecodeWespPermissionBlob accepts extended >=16B v1 claims while rejecting <16B") {
+TEST_CASE("Permission decoding accepts version 1 claims of at least 16 bytes and rejects shorter inputs") {
   ScopedHighOnePage page;
   REQUIRE(page.data() != nullptr);
 

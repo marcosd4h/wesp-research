@@ -1,4 +1,4 @@
-﻿# Guest kernel-event triggers for WESP smoke, filter, comparand, and deny suites.
+# Kernel event triggers for WESP smoke, filter, comparand, and deny suites.
 # Windows PowerShell 5.1 compatible. NEVER touches HKCU; 7006/7007 mount and
 # unload scratch hives strictly at HKLM\esptool_pend_tmp_$PID inside finally.
 param(

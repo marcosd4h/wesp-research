@@ -122,6 +122,7 @@
     <ClCompile Include="..\src\esp\EspPropertyDecode.cpp" />
     <ClCompile Include="..\src\esp\EspRefs.cpp" />
     <ClCompile Include="..\src\esp\EspRuleInstall.cpp" />
+    <ClCompile Include="..\src\esp\EspRulePlan.cpp" />
     <ClCompile Include="..\src\esp\EspSession.cpp" />
     <ClCompile Include="..\src\esp\EspStatus.cpp" />
     <ClCompile Include="..\src\ipc\PipeChannel.cpp" />
@@ -159,6 +160,7 @@
     <ClInclude Include="..\src\esp\EspPropertyDecode.h" />
     <ClInclude Include="..\src\esp\EspRefAbi.h" />
     <ClInclude Include="..\src\esp\EspRuleAbi.h" />
+    <ClInclude Include="..\src\esp\EspRulePlan.h" />
     <ClInclude Include="..\src\esp\EspSession.h" />
     <ClInclude Include="..\src\esp\EspStatus.h" />
     <ClInclude Include="..\src\esp\EspTypes.h" />

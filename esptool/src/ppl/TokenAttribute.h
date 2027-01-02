@@ -10,22 +10,20 @@
 
 namespace esptool::ppl {
 
-// Permission values decoded by wesp.sys (`ID=3012`). Strictly 1 (Restricted /
-// Monitoring) or 2 (Full). Any other numeric claim in `WESP://Permission` is
-// rejected fail-closed.
+// WESP accepts permission 1 for restricted monitoring or 2 for full access.
 constexpr unsigned kWespPermissionRestricted = 1u;
 constexpr unsigned kWespPermissionFull = 2u;
 static_assert(kWespPermissionRestricted == 1u,
-              "wesp.sys ID=3012 compares Restricted permission to 1");
+              "Restricted permission must be 1");
 static_assert(kWespPermissionFull == 2u,
-              "wesp.sys ID=3012 compares Full permission to 2");
+              "Full permission must be 2");
 
 // Retail ClientId.Data1 discriminator (`'MVI\0'`). Validated on `ClientId.Data1`
 // (`(ClientId.Data1 == 0x4D564900) == (Permissions == 2)` under `!testsigning`),
 // NEVER stamped into `WESP://Permission`.
 constexpr std::uint32_t kMviClientGuidData1 = 0x4D564900u;
 static_assert(kMviClientGuidData1 == 0x4D564900u,
-              "wesp.sys ID=3012 compares ClientId.Data1 to 0x4D564900");
+              "The first MVI client GUID field must be 0x4D564900");
 
 // Kernel claim flags on WESP://Permission:
 // CLAIM_SECURITY_ATTRIBUTE_NON_INHERITABLE (0x01) | SYSTEM (0x40) = 0x41.

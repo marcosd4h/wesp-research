@@ -1,8 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  Exercises ObDuplicateHandle (8001) Process union tag (+0 = 2) with
-  scope="parent" on the target process handle.
--->
+<!-- For ObDuplicateHandle (8001), match the image path of the target
+     process's parent. -->
 <esptool>
   <client name="esptool-ob-dup-parent" altitude="413060"/>
   <rules>

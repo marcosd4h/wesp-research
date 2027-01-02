@@ -116,11 +116,11 @@ TEST_CASE("PropertyCeiling and LeafPayload cover all 142 filterable properties p
   CHECK(ESP_TOKEN_PROPERTY_ID_CONTEXT_KEY(0x7FFFFFFFu) == 0xFFFFFFFFu);
 }
 
-TEST_CASE("ET-15: Public Esp::FilterType codes map cleanly to distinct espclient.dll Rust FFI codes") {
+TEST_CASE("Public filter types map to distinct client DLL filter codes") {
   using namespace esptool::esp;
 
-  // Verify the exact public Esp::FilterType -> Rust FFI permutation observed
-  // in Esp::Details::CreateFilterInternal: {1->3, 3->1, 6->7, 7->8, 8->6}.
+  // Filter types 1, 3, 6, 7 and 8 map to client DLL codes 3, 1, 7, 8 and 6.
+  // The remaining types use the same code on both sides.
   CHECK(EspFilterTypeToFfiCode(kEspFilterTypeUntyped) == kFfiFilterUntyped);
   CHECK(EspFilterTypeToFfiCode(kEspFilterTypeClient) == kFfiFilterClient);
   CHECK(EspFilterTypeToFfiCode(kEspFilterTypeEvent) == kFfiFilterEvent);

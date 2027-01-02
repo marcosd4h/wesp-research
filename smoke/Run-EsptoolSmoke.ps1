@@ -1,20 +1,18 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-  Guest-side live smoke for every esptool command and option.
+  Exercise selected esptool commands and options.
 
 .DESCRIPTION
-  Copy this folder and esptool.exe onto the guest. Rule XML lives in
-  ..\rules in the repository; a staged guest folder places those leaves in
-  rules\ next to this script on the guest.
+  Copy the smoke scripts and esptool.exe to the test system. Use the
+  repository layout with ..\rules or place rules\ next to this script.
   Run elevated. SYSTEM hops use scheduled tasks. Each case writes
   stdout plus EXIT= under -OutDir and a TSV/JSON summary.
 
-  Expected codes come from the tool contract: hop commands require
-  SYSTEM+TCB; a present
-  WESP://Permission claim is rejected by wesp.sys Register
-  (0x80070057) unless the process is AM-PPL; token claims are
-  per-process; monitor exits 1 when zero notifications arrive.
+  Expected results depend on the caller and the signing policy.
+  Several cases assume Local System with SeTcbPrivilege and test signing.
+  By default, a monitor run fails if it receives no notifications.
+  Use --expect-zero to require zero deliveries or --allow-zero to permit them.
 
 .PARAMETER Exe
   Path to esptool.exe. Default: esptool.exe next to this script,
@@ -24,8 +22,8 @@
   Path to espclient.dll. Default: C:\Windows\System32\espclient.dll.
 
 .PARAMETER RulesDir
-  Rule XML directory. Default: rules\ next to this script (guest
-  payload), then ..\rules (repository layout), then
+  Rule XML directory. Default: rules\ next to this script (packaged
+  layout), then ..\rules (repository layout), then
   C:\tools\esptool-rules.
 
 .PARAMETER OutDir
@@ -55,6 +53,12 @@ $ErrorActionPreference = 'Continue'
 $script:Root = $PSScriptRoot
 if (-not $script:Root) { $script:Root = (Get-Location).Path }
 
+$evidence = Join-Path $script:Root 'EsptoolSmokeEvidence.ps1'
+if (-not (Test-Path -LiteralPath $evidence)) {
+    Write-Error 'Smoke evidence helpers missing'
+    exit 2
+}
+. $evidence
 function Resolve-Existing([string[]]$Candidates) {
     foreach ($path in $Candidates) {
         if ($path -and (Test-Path -LiteralPath $path)) { return $path }
@@ -135,11 +139,8 @@ function Add-Case {
     if ($Got -is [System.Array]) { $Got = $Got | Select-Object -Last 1 }
     if ($null -eq $Got) { $Got = -1 }
     $Got = [int]$Got
-    $verdict = 'FAIL'
-    if ($Want -eq '0' -and $Got -eq 0) { $verdict = 'PASS' }
-    elseif ($Want -eq '1' -and $Got -eq 1) { $verdict = 'PASS' }
-    elseif ($Want -eq '2' -and $Got -eq 2) { $verdict = 'PASS' }
-    elseif ($Want -eq 'nz' -and $Got -ne 0) { $verdict = 'PASS' }
+    $verdict = if (Test-SmokeExit $Want $Got) { 'PASS' } else { 'FAIL' }
+    if ($Got -lt 0) { $Note = ("$Note runner-failure-or-no-exit").Trim() }
     $row = [pscustomobject]@{
         name      = $Name
         want      = $Want
@@ -184,7 +185,7 @@ function Wait-Out {
         Start-Sleep -Milliseconds 250
         if (Test-Path -LiteralPath $Path) {
             $text = Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue
-            if ($text -and $text -match 'EXIT=') { return $true }
+            if ($text -match '(?m)^EXIT=-?\d+[ \t]*\r?\n?\z') { return $true }
         }
     } while ((Get-Date) -lt $deadline)
     return $false
@@ -425,37 +426,40 @@ function Invoke-SystemEsp {
     ) -join "`r`n" | Set-Content -LiteralPath $wrapper -Encoding ASCII
     $task = $script:TaskPrefix + $Title
     Start-SystemCmd $task $wrapper
-    [void](Wait-Out $stdout $WaitSeconds)
+    $finished = Wait-Out $stdout $WaitSeconds
     $code = -1
     $text = ''
     if (Test-Path -LiteralPath $stdout) {
         $text = Get-Content -LiteralPath $stdout -Raw
-        if ($text -match 'EXIT=(-?\d+)') { $code = [int]$Matches[1] }
+        if ($finished) { $code = Get-SmokeExitCode $text }
         Get-Content -LiteralPath $stdout |
             Select-String -Pattern 'EXIT=|EspRegisterClient|EspCreateRule|EspUpdateRules|received |total |faulted |attribute:|error|fail |ppl:|service |ref created|EspCreateProcess|EspCreateFile|EspCreateRegistry|EspCreateEvent|EspCreateThread|EspCreateDesktop|EspCreateCollection|EspOpenCollection|EspEnumerateCollection|EspQuery|EspIs|not exported|collection |registered-clients |persist-rules |resolved |open-queue ' |
             ForEach-Object { Write-Output $_.Line }
     } else {
         Write-Output 'stdout missing'
     }
+    if (!$finished) {
+        Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+    }
     Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $wrapper -Force -ErrorAction SilentlyContinue
-    if ($code -lt 0) {
-        Get-Process -Name esptool -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Seconds 1
-        if (Test-Path -LiteralPath $stdout) {
-            $retry = Get-Content -LiteralPath $stdout -Raw -ErrorAction SilentlyContinue
-            if ($retry -and $retry -match 'EXIT=(-?\d+)') { $code = [int]$Matches[1] }
-            if ($retry) { $text = $retry }
-        }
+    if (!$finished) {
+        Write-Output 'runner timeout or missing exit marker'
+        return -1
+    }
+    if ($ArgLine -match '(?:^|\s)--expect-zero(?:\s|$)' -and
+        !(Test-SmokeZeroObservation $text)) {
+        Write-Output 'missing successful zero-count observation'
+        return -1
     }
     if ($ExpectText) {
         if (-not $text -or [string]::IsNullOrWhiteSpace($text)) {
             Write-Output 'expect-text: empty stdout'
-            return 1
+            return -1
         }
         if ($text -notmatch $ExpectText) {
             Write-Output ('expect-text missed: ' + $ExpectText)
-            return 1
+            return -1
         }
     }
     return [int]$code
@@ -474,11 +478,11 @@ function Invoke-SystemScript {
     $lines -join "`r`n" | Set-Content -LiteralPath $wrapper -Encoding ASCII
     $task = $script:TaskPrefix + $Title
     Start-SystemCmd $task $wrapper
-    [void](Wait-Out $stdout $WaitSeconds)
+    $finished = Wait-Out $stdout $WaitSeconds
     $code = -1
     if (Test-Path -LiteralPath $stdout) {
         $text = Get-Content -LiteralPath $stdout -Raw
-        if ($text -match 'EXIT=(-?\d+)') { $code = [int]$Matches[1] }
+        if ($finished) { $code = Get-SmokeExitCode $text }
         Get-Content -LiteralPath $stdout |
             Select-String -Pattern 'EXIT=|attribute:|present |absent |error' |
             ForEach-Object { Write-Output $_.Line }
@@ -497,20 +501,24 @@ function Invoke-TriggerBatch {
         [string]$OutFile,
         [string[]]$Lines,
         [string]$DoneMarker,
+        [string]$ExpectedDeniedHresult = '',
+        [switch]$RequireOperation,
         [switch]$DirectAdmin,
         [int]$WaitSec = 25
     )
+    if (!$Lines.Count -or @($Lines | Where-Object { [string]::IsNullOrWhiteSpace($_) }).Count) { return $false }
     $innerCmd = $CmdFile + '.inner.cmd'
     Remove-Item -LiteralPath $OutFile, $innerCmd -Force -ErrorAction SilentlyContinue
     $innerBody = @(
         '@echo off'
         "cd /d `"$script:Wd`""
-    ) + $Lines
+        'if errorlevel 1 exit /b 1'
+    ) + @(New-SmokeTriggerSteps $Lines $DoneMarker)
     $innerBody -join "`r`n" | Set-Content -LiteralPath $innerCmd -Encoding ASCII
     $outerBody = @(
         '@echo off'
         "call `"$innerCmd`" >> `"$OutFile`" 2>&1"
-        "echo $DoneMarker >> `"$OutFile`""
+        "echo $DoneMarker=%ERRORLEVEL% >> `"$OutFile`""
     )
     $outerBody -join "`r`n" | Set-Content -LiteralPath $CmdFile -Encoding ASCII
     try {
@@ -520,15 +528,24 @@ function Invoke-TriggerBatch {
             $tName = $script:TaskPrefix + $TaskTag
             Start-SystemCmd $tName $CmdFile -NoPsExec
             $dl = (Get-Date).AddSeconds($WaitSec)
+            $raw = ""
+            $terminal = '(?m)^' + [regex]::Escape($DoneMarker) + '=-?\d+[ \t]*\r?\n?\z'
             do {
                 Start-Sleep -Milliseconds 150
                 if (Test-Path -LiteralPath $OutFile) {
                     $raw = Get-Content -LiteralPath $OutFile -Raw -ErrorAction SilentlyContinue
-                    if ($raw -and $raw -match [regex]::Escape($DoneMarker)) { break }
+                    if ($raw -match $terminal) { break }
                 }
             } while ((Get-Date) -lt $dl)
+            if ($raw -notmatch $terminal) {
+                Stop-ScheduledTask -TaskName $tName -ErrorAction SilentlyContinue
+                Unregister-ScheduledTask -TaskName $tName -Confirm:$false -ErrorAction SilentlyContinue
+                return $false
+            }
             Unregister-ScheduledTask -TaskName $tName -Confirm:$false -ErrorAction SilentlyContinue
         }
+        $result = Get-Content -LiteralPath $OutFile -Raw -ErrorAction SilentlyContinue
+        return (Test-SmokeTrigger $result $DoneMarker $Lines.Count $ExpectedDeniedHresult -RequireOperation:$RequireOperation)
     } finally {
         Remove-Item -LiteralPath $CmdFile, $innerCmd -Force -ErrorAction SilentlyContinue
     }
@@ -540,9 +557,11 @@ function Invoke-MonitorTrigger {
         [string]$RulesPath,
         [string[]]$TriggerLines,
         [string[]]$NegativeTriggerLines = @(),
+        [string]$NegativeHresult = '',
         [int]$DurationMs = 7000,
         [string]$Want = '0',
         [switch]$Iocp,
+        [switch]$ExpectZero,
         [string]$StateCallback = '',
         [string]$QueueGuid = '',
         [int]$MaxWorkers = 0,
@@ -562,10 +581,14 @@ function Invoke-MonitorTrigger {
         [int]$TriggerDelaySec = 1,
         [string]$ExpectText = ''
     )
+    if ($NegativeTriggerLines.Count -gt 0) {
+        $control = New-SmokeNegativeControl $PSBoundParameters
+        Invoke-MonitorTrigger @control
+    }
     Write-Output ""
     Write-Output ("===== monitor:" + $Title + " =====")
     $ruleLeaf = [System.IO.Path]::GetFileName($RulesPath)
-    if ($Want -eq '0' -and $ruleLeaf -like 'filter_*' -and $NegativeTriggerLines.Count -eq 0) {
+    if (!$ExpectZero -and $Want -eq '0' -and $ruleLeaf -like 'filter_*' -and $NegativeTriggerLines.Count -eq 0) {
         Add-Case ("monitor_" + $Title) '0' 1 'monitor' 'missing-negative-control'
         return
     }
@@ -578,12 +601,10 @@ function Invoke-MonitorTrigger {
     }
     $monOut = Join-Path $OutDir ("mon_{0}.out" -f $Title)
     $monLog = Join-Path $OutDir ("mon_{0}.log" -f $Title)
-    $negOut = Join-Path $OutDir ("neg_{0}.out" -f $Title)
     $trigOut = Join-Path $OutDir ("trig_{0}.out" -f $Title)
     $monCmd = Join-Path $env:TEMP ("esptool_smoke_mon_{0}.cmd" -f $Title)
-    $negCmd = Join-Path $env:TEMP ("esptool_smoke_neg_{0}.cmd" -f $Title)
     $trigCmd = Join-Path $env:TEMP ("esptool_smoke_trig_{0}.cmd" -f $Title)
-    Remove-Item -LiteralPath $monOut, $monLog, $negOut, $trigOut -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $monOut, $monLog, $trigOut -Force -ErrorAction SilentlyContinue
     $bindNote = ''
     $unique = New-UniqueRules -Src $RulesPath -Replace $Replace
     if (-not $unique) {
@@ -616,25 +637,26 @@ function Invoke-MonitorTrigger {
     $qGuidFlag = $(if ($QueueGuid) { ' --queue-guid ' + $QueueGuid } else { '' })
     $maxWFlag = $(if ($MaxWorkers -gt 0) { ' --max-workers ' + $MaxWorkers } else { '' })
     $qBufFlag = $(if ($QueueBuffers -gt 0) { ' --queue-buffers ' + $QueueBuffers } else { '' })
-    $effDuration = $DurationMs
-    if ($NegativeTriggerLines.Count -gt 0 -and $effDuration -lt 10000) {
-        $effDuration = 10000
-    }
-    $waitSec = [int]([Math]::Ceiling($effDuration / 1000.0) + 18)
+    $waitSec = [int]([Math]::Ceiling($DurationMs / 1000.0) + 18)
+    $observation = if ($ExpectZero) { ' --expect-zero --json' } else { '' }
     @(
         '@echo off'
         "cd /d `"$script:Wd`""
-        "`"$Exe`" --worker monitor --duration $effDuration --max $MaxNotifications --rules `"$unique`" --no-provision --dll `"$Dll`" --log `"$monLog`"$iocpFlag$stateCbFlag$qGuidFlag$maxWFlag$qBufFlag > `"$monOut`" 2>&1"
+        "`"$Exe`" --worker monitor$observation --duration $DurationMs --max $MaxNotifications --rules `"$unique`" --no-provision --dll `"$Dll`" --log `"$monLog`"$iocpFlag$stateCbFlag$qGuidFlag$maxWFlag$qBufFlag > `"$monOut`" 2>&1"
         "echo EXIT=%ERRORLEVEL% >> `"$monOut`""
     ) -join "`r`n" | Set-Content -LiteralPath $monCmd -Encoding ASCII
 
     Start-SystemCmd ($script:TaskPrefix + 'M-' + $Title) $monCmd -NoPsExec
+    $armed = $false
     $readyDeadline = (Get-Date).AddSeconds(12)
     do {
         Start-Sleep -Milliseconds 150
         if (Test-Path -LiteralPath $monLog) {
             $lt = Get-Content -LiteralPath $monLog -Raw -ErrorAction SilentlyContinue
-            if ($lt -and ($lt -match 'monitor: rules installed, pumping')) { break }
+            if ($lt -match 'monitor: receive armed') {
+                $armed = $true
+                break
+            }
         }
         if (Test-Path -LiteralPath $monOut) {
             $ot = Get-Content -LiteralPath $monOut -Raw -ErrorAction SilentlyContinue
@@ -643,31 +665,26 @@ function Invoke-MonitorTrigger {
     } while ((Get-Date) -lt $readyDeadline)
     Start-Sleep -Milliseconds 150
 
-    $negFailed = $false
-    if ($NegativeTriggerLines.Count -gt 0) {
-        Invoke-TriggerBatch -TaskTag ('N-' + $Title) -CmdFile $negCmd -OutFile $negOut -Lines $NegativeTriggerLines -DoneMarker 'NEG_TRIGGER_DONE' -DirectAdmin:$DirectAdminTrigger
-        Start-Sleep -Milliseconds 350
-        if (Test-Path -LiteralPath $monLog) {
-            $negLog = Get-Content -LiteralPath $monLog -Raw -ErrorAction SilentlyContinue
-            if ($negLog -and ($negLog -match '\[INFO \]\s+notification\s+#')) {
-                $negFailed = $true
-            }
+    $triggerOk = $false
+    if ($armed) {
+        $marker = if ($ExpectZero) { 'NEG_TRIGGER_DONE' } else { 'POS_TRIGGER_DONE' }
+        $denied = if ($ExpectZero) { $NegativeHresult } else { '' }
+        $triggerOk = Invoke-TriggerBatch -TaskTag ('T-' + $Title) -CmdFile $trigCmd -OutFile $trigOut -Lines $TriggerLines -DoneMarker $marker -DirectAdmin:$DirectAdminTrigger -WaitSec $waitSec -ExpectedDeniedHresult $denied
+        if ($ExpectZero) {
+            # Require the entire trigger to complete while the receive is active.
+            $log = Get-Content -LiteralPath $monLog -Raw -ErrorAction SilentlyContinue
+            if (!$log -or $log -match 'notification pump received') { $triggerOk = $false }
         }
     }
-
-    Invoke-TriggerBatch -TaskTag ('T-' + $Title) -CmdFile $trigCmd -OutFile $trigOut -Lines $TriggerLines -DoneMarker 'POS_TRIGGER_DONE' -DirectAdmin:$DirectAdminTrigger -WaitSec $waitSec
-    [void](Wait-Out $monOut $waitSec)
+    $finished = Wait-Out $monOut $waitSec
     $code = -1
     $note = $(if ($bindNote) { $bindNote } else { '' })
-    if ($NegativeTriggerLines.Count -gt 0) {
-        $note = ($note + $(if ($negFailed) { ' neg=FIRED' } else { ' neg=0' })).Trim()
-    }
     $text = ''
     if (Test-Path -LiteralPath $monOut) {
         $text = Get-Content -LiteralPath $monOut -Raw
-        if ($text -match 'EXIT=(-?\d+)') { $code = [int]$Matches[1] }
+        if ($finished) { $code = Get-SmokeExitCode $text }
         if ($text -match 'received (\d+)') { $note = ($note + ' received=' + $Matches[1]).Trim() }
-        $events = [regex]::Matches($text, 'event=(\d+)') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique
+        $events = [regex]::Matches($text, '(?m)^\[INFO \] notification \d+ id=\d+ [^\r\n]*? event=(\d+)\(') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique
         if ($events) { $note = ($note + ' events=' + ($events -join ',')).Trim() }
         if ($text -match 'pid=(\d+)') { $note = ($note + ' pid=' + $Matches[1]).Trim() }
         if ($text -match 'name=(\S+)') { $note = ($note + ' name=' + $Matches[1]).Trim() }
@@ -677,49 +694,28 @@ function Invoke-MonitorTrigger {
             Select-String -Pattern 'EXIT=|received |EspCreateRule|EspUpdateRules|event=|ref created|EspQuery|EspIs|EspCreateProcess|EspCreateFile|EspCreateEvent|not exported|prop\[' |
             ForEach-Object { Write-Output $_.Line }
     }
+    if (!$finished) {
+        Stop-ScheduledTask -TaskName ($script:TaskPrefix + 'M-' + $Title) -ErrorAction SilentlyContinue
+    }
     Unregister-ScheduledTask -TaskName ($script:TaskPrefix + 'M-' + $Title) -Confirm:$false -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $monCmd -Force -ErrorAction SilentlyContinue
 
-    if ($negFailed) {
-        $code = 1
-        $note = ($note + ' neg-ctrl-fired').Trim()
-    }
-    if ($Want -eq '0' -and -not $ExpectEvent -and -not $ExpectName) {
-        $code = 1
-        $note = ($note + ' unbound-want0').Trim()
-    }
-    if ($Want -eq '0' -and $ExpectProps) {
-        foreach ($prop in ($ExpectProps -split ',')) {
-            $pTrim = $prop.Trim()
-            if ($pTrim) {
-                $propsRx = 'prop\[' + [regex]::Escape($pTrim)
-                if ($text -notmatch $propsRx) {
-                    $code = 1
-                    $note = ($note + ' props-miss:' + $pTrim).Trim()
-                }
-            }
-        }
-    }
-    if ($Want -eq '0' -and $ExpectEvent) {
-        foreach ($ev in ($ExpectEvent -split ',')) {
-            $evTrim = $ev.Trim()
-            if ($evTrim) {
-                $eventRx = 'event=' + [regex]::Escape($evTrim) + '(?:\(|\s|$)'
-                if ($text -notmatch $eventRx) {
-                    $code = 1
-                    $note = ($note + ' event-miss:' + $evTrim).Trim()
-                }
-            }
-        }
-    }
-    if ($Want -eq '0' -and $ExpectName) {
-        $nameRx = 'name=.*' + [regex]::Escape($ExpectName)
-        if ($text -notmatch $nameRx) {
+    if (!$armed -or !$triggerOk -or !$finished) {
+        $code = -1
+        $note = "$note armed=$armed trigger=$triggerOk exit=$finished"
+    } elseif ($ExpectZero) {
+        if (!(Test-SmokeZeroObservation $text)) {
             $code = 1
-            $note = ($note + ' name-miss').Trim()
+            $note += ' incomplete-zero-observation'
+        } else {
+            $note += ' armed-zero-through-timeout'
         }
+    } elseif ((!$ExpectEvent -and !$ExpectName) -or
+              !(Test-SmokeDelivery $text $ExpectEvent $ExpectName $ExpectProps)) {
+        $code = 1
+        $note += " delivery-miss events=$ExpectEvent name=$ExpectName props=$ExpectProps"
     }
-    if ($Want -eq '0' -and $ExpectText) {
+    if ($code -eq 0 -and $Want -eq '0' -and $ExpectText) {
         if ($text -notmatch $ExpectText) {
             $code = 1
             $note = ($note + ' text-miss:' + $ExpectText).Trim()
@@ -727,6 +723,75 @@ function Invoke-MonitorTrigger {
     }
     Add-Case ("monitor_" + $Title) $Want $code 'monitor' $note
     $script:ActiveRuleLeaf = ''
+}
+
+function Invoke-SmokeIpcMonitor {
+    param([string]$Pipe, [string]$HostOutput)
+    $ErrorActionPreference = 'Stop'
+    $leaf = 'esptool-ipc-' + [guid]::NewGuid().ToString('N') + '.txt'
+    $target = Join-Path $OutDir $leaf
+    $out = Join-Path $OutDir 'admin_ipc_monitor.out'
+    $client = $null
+    $ok = $false
+    $note = 'no confirmed delivery'
+    $clean = $false
+    try {
+        $rules = New-UniqueRules (Join-Path $RulesDir 'monitor_fo_create.xml')
+        if (!$rules) { throw $script:LastRulesError }
+        $value = [Security.SecurityElement]::Escape('$nt:' + $target)
+        $bound = Add-UniqueEqualsFilter ([IO.File]::ReadAllText($rules)) 'fileobject' $value
+        if (!$bound.Inserted) { throw 'missing IPC file filter' }
+        [IO.File]::WriteAllText($rules, $bound.Text, [Text.UTF8Encoding]::new($false))
+
+        # Ignore activity from earlier requests on this foreground service.
+        $prior = [string](Get-Content -LiteralPath $HostOutput -Raw)
+        $start = [Diagnostics.ProcessStartInfo]::new()
+        $start.FileName = $Exe
+        $start.Arguments = '--pipe "' + $Pipe + '" ipc monitor "' + $rules + '" --duration 6000 --max 1 --json'
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        $client = [Diagnostics.Process]::Start($start)
+        $stdout = $client.StandardOutput.ReadToEndAsync()
+        $stderr = $client.StandardError.ReadToEndAsync()
+        $deadline = (Get-Date).AddSeconds(12)
+        $armed = $false
+        while (!$client.HasExited -and (Get-Date) -lt $deadline) {
+            $current = [string](Get-Content -LiteralPath $HostOutput -Raw)
+            if (!$current.StartsWith($prior, [StringComparison]::Ordinal)) { throw 'foreground log reset' }
+            $new = $current.Substring($prior.Length)
+            if ($new -match '(?m)^\[INFO \] monitor: receive armed\r*$') {
+                if ($new -match 'notification pump received' -or $client.HasExited) { break }
+                $armed = $true
+                $prior = $current
+                [IO.File]::Open($target, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write).Dispose()
+                break
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        if (!$client.WaitForExit(22000)) { throw 'IPC monitor timed out' }
+        $text = $stdout.Result.TrimEnd() + [Environment]::NewLine + 'EXIT=' + $client.ExitCode
+        Set-Content -LiteralPath $out -Value $text -Encoding UTF8
+        Set-Content -LiteralPath ($out + '.err') -Value $stderr.Result -Encoding UTF8
+        $log = [string](Get-Content -LiteralPath $HostOutput -Raw)
+        $ok = $armed -and $log.StartsWith($prior, [StringComparison]::Ordinal) -and
+            (Test-SmokeIpcMonitor $text $log.Substring($prior.Length) $leaf)
+        $note = "positional XML, armed=$armed target=$leaf"
+    } catch {
+        $note = $_.Exception.Message
+    } finally {
+        try {
+            if ($client -and !$client.HasExited) { $client.Kill(); [void]$client.WaitForExit(5000) }
+            if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
+            $clean = (!$client -or $client.HasExited) -and !(Test-Path -LiteralPath $target)
+        } catch {
+            $note += ' cleanup failed'
+        }
+        if ($client) { $client.Dispose() }
+    }
+    Add-Case 'admin_ipc_monitor' '0' ([int](!$ok)) 'ipc' $note
+    Add-Case 'admin_ipc_monitor_cleanup' '0' ([int](!$clean)) 'cleanup' 'IPC monitor process and trigger file'
 }
 
 function New-PendingTrigger {
@@ -748,16 +813,18 @@ function Invoke-SerializeRules {
         return 1
     }
     $stdout = Join-Path $OutDir ("sys_{0}.out" -f $Title)
-    $code = Invoke-SystemEsp $Title "--worker rules --no-provision --dll `"$Dll`" --rules `"$unique`"" 40
-    $note = ''
-    if (Test-Path -LiteralPath $stdout) {
-        $text = Get-Content -LiteralPath $stdout -Raw
-        if ($text -match 'EspCreateRule\S*\s+(\S+)') { $note = ($note + ' create=' + $Matches[1]).Trim() }
-        if ($text -match 'EspUpdateRules\s+(\S+)') { $note = ($note + ' update=' + $Matches[1]).Trim() }
+    $planCode = Invoke-AdminEsp ($Title + '_plan') "plan --json --rules `"$unique`""
+    $planPath = Join-Path $OutDir ("admin_{0}_plan.out" -f $Title)
+    $planText = Get-Content -LiteralPath $planPath -Raw -ErrorAction SilentlyContinue
+    if (($planCode | Select-Object -Last 1) -ne 0 -or !(Test-SmokePlan $planText)) {
+        Add-Case $Title '0' 1 'gap' 'offline plan failed'
+        return 1
     }
-    $ok = ($note -match 'create=0x00000000' -and $note -match ('update=' + [regex]::Escape($ExpectUpdate)))
-    Add-Case $Title '0' ($(if ($ok) { 0 } else { 1 })) 'gap' $note
-    $script:ActiveRuleLeaf = ''
+    $code = Invoke-SystemEsp $Title "--worker rules --json --no-provision --dll `"$Dll`" --rules `"$unique`"" 40
+    $text = Get-Content -LiteralPath $stdout -Raw -ErrorAction SilentlyContinue
+    $ok = (($code | Select-Object -Last 1) -ge 0) -and
+          (Test-SmokeRuleSubmission $planText $text $ExpectUpdate)
+    Add-Case $Title '0' ($(if ($ok) { 0 } else { 1 })) 'gap' ("all top-level IDs, expected update " + $ExpectUpdate)
     return $code
 }
 
@@ -883,7 +950,7 @@ Add-Case 'cli_dashdash' '2' $code 'cli' '-- eats the command'
 $code = Invoke-AdminEsp 'dll_missing_file' "exports --dll C:\this\does\not\exist\espclient.dll"
 Add-Case 'cli_dll_missing_file' '2' $code 'cli' ''
 $code = Invoke-AdminEsp 'status_levels_trace' "status --dll `"$Dll`" --level TRACE --verbose -v --json --log `"$OutDir\status_trace.log`""
-Add-Case 'cli_status_level_TRACE' '0' $code 'cli' 'EqualsIgnoreCase'
+Add-Case 'cli_status_level_TRACE' '0' $code 'cli' 'case-insensitive log level'
 $jsonRaw = ''
 $jsonOk = $false
 try {
@@ -946,11 +1013,11 @@ Add-Case 'admin_ppl_status' '0' $code 'ppl' ''
 $code = Invoke-AdminEsp 'token_missing' 'token'
 Add-Case 'admin_token_missing' '2' $code 'token' ''
 $code = Invoke-AdminEsp 'token_unknown' 'token not-a-sub'
-Add-Case 'admin_token_unknown' '2' $code 'token' 'ValidateUsageBeforeHop rejects unknown subcommand'
+Add-Case 'admin_token_unknown' '2' $code 'token' 'argument validation rejects unknown subcommand'
 $code = Invoke-AdminEsp 'token_status' 'token status'
 Add-Case 'admin_token_status' '0' $code 'token' ''
 $code = Invoke-AdminEsp 'token_bad_perm' 'token set not-a-perm'
-Add-Case 'admin_token_bad_perm' '2' $code 'token' 'ValidateUsageBeforeHop rejects invalid permission'
+Add-Case 'admin_token_bad_perm' '2' $code 'token' 'argument validation rejects invalid permission'
 $code = Invoke-AdminEsp 'token_set_denied' 'token set restricted'
 Add-Case 'admin_token_set_denied' '1' $code 'token' 'admin lacks SYSTEM+TCB'
 $code = Invoke-AdminEsp 'token_clear_denied' 'token clear'
@@ -974,7 +1041,7 @@ $code = Invoke-AdminEsp 'exercise_denied' "exercise --force-provision --dll `"$D
 Add-Case 'admin_exercise_hop' '1' $code 'esp' ''
 $code = Invoke-AdminEsp 'clients_denied' "clients --force-provision --dll `"$Dll`""
 Add-Case 'admin_clients_hop' '1' $code 'session' 'hop requires SYSTEM+TCB'
-$code = Invoke-AdminEsp 'unregister_denied' 'unregister --force-provision --guid 00000000-0000-0000-0000-000000000000'
+$code = Invoke-AdminEsp 'unregister_denied' "unregister --force-provision --guid $([guid]::NewGuid().ToString('B'))"
 Add-Case 'admin_unregister_hop' '1' $code 'session' ''
 $code = Invoke-AdminEsp 'enum_rules_denied' "enum-rules --force-provision --dll `"$Dll`""
 Add-Case 'admin_enum_rules_hop' '1' $code 'session' ''
@@ -987,12 +1054,12 @@ Add-Case 'admin_open_queue_hop' '1' $code 'session' ''
 $code = Invoke-AdminEsp 'trust_denied' "trust --force-provision --dll `"$Dll`""
 Add-Case 'admin_trust_hop' '1' $code 'session' ''
 $code = Invoke-AdminEsp 'call_one_missing' 'call-one'
-Add-Case 'admin_call_one_missing' '2' $code 'esp' 'ValidateUsageBeforeHop returns 2'
+Add-Case 'admin_call_one_missing' '2' $code 'esp' 'argument validation returns 2'
 $code = Invoke-AdminEsp 'call_one_missing_worker' '--worker call-one'
-Add-Case 'admin_call_one_missing_worker' '2' $code 'esp' 'ValidateUsageBeforeHop returns 2'
+Add-Case 'admin_call_one_missing_worker' '2' $code 'esp' 'argument validation returns 2'
 
 $code = Invoke-AdminEsp 'rules_missing' 'rules'
-Add-Case 'admin_rules_missing_hop' '2' $code 'rules' 'ValidateUsageBeforeHop returns 2'
+Add-Case 'admin_rules_missing_hop' '2' $code 'rules' 'argument validation returns 2'
 $code = Invoke-AdminEsp 'ipc_missing' 'ipc'
 Add-Case 'admin_ipc_missing' '2' $code 'ipc' ''
 $code = Invoke-AdminEsp 'ipc_unknown' 'ipc not-a-sub'
@@ -1027,7 +1094,7 @@ Add-Case 'sys_token_set_restricted' '0' $code 'token' ''
 $code = Invoke-SystemEsp 'token_set_full' 'token set full' 20
 Add-Case 'sys_token_set_full' '0' $code 'token' ''
 $code = Invoke-SystemEsp 'token_set_default' 'token set' 20
-Add-Case 'sys_token_set_default' '0' $code 'token' 'ResolvePermission default'
+Add-Case 'sys_token_set_default' '0' $code 'token' 'default permission'
 $code = Invoke-SystemEsp 'token_set_perm_eq' '--permission=restricted token set' 20
 Add-Case 'sys_token_set_permission_eq' '0' $code 'token' 'option form, no positional'
 $code = Invoke-SystemEsp 'token_set_perm_sp' '--permission restricted token set' 20
@@ -1067,7 +1134,7 @@ Add-Case 'sys_hop_connect_auto' '0' $code 'esp' 'auto-no-provision on test-signi
 $code = Invoke-SystemEsp 'hop_connect_perm' "connect --permission restricted --dll `"$Dll`"" 50
 Add-Case 'sys_hop_connect_permission' '0' $code 'esp' 'hop forwards --permission; test signing admits it'
 $code = Invoke-SystemEsp 'hop_provision' 'provision' 40
-Add-Case 'sys_hop_provision' '0' $code 'provision' 'hop stamps then RunProvision'
+Add-Case 'sys_hop_provision' '0' $code 'provision' 'worker provisions the token'
 $code = Invoke-SystemEsp 'query' "--worker query --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_query' '0' $code 'esp' ''
 $code = Invoke-SystemEsp 'hop_query' "query --no-provision --dll `"$Dll`"" 50
@@ -1081,7 +1148,7 @@ Add-Case 'sys_collections' '0' $code 'esp' 'string create + 0x1 clear verified'
 $code = Invoke-SystemEsp 'hop_collections' "collections --no-provision --dll `"$Dll`"" 50
 Add-Case 'sys_hop_collections' '0' $code 'esp' ''
 $code = Invoke-SystemEsp 'refs_nokind' '--worker refs --no-provision' 20
-Add-Case 'sys_refs_missing_kind' '2' $code 'esp' 'ValidateUsageBeforeHop requires a kind'
+Add-Case 'sys_refs_missing_kind' '2' $code 'esp' 'argument validation requires a kind'
 $code = Invoke-SystemEsp 'refs_props' "--worker refs process --pid self --properties 6 --supported 6 --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_refs_props' '0' $code 'esp' 'create plus query and support probe'
 $code = Invoke-SystemEsp 'refs_ctx_set' "--worker refs process --pid self --context-set --context-enum --properties 6,context:1 --supported 6 --no-provision --dll `"$Dll`"" 40 -ExpectText 'event-object-context-keys [1-9]'
@@ -1091,7 +1158,7 @@ Add-Case 'sys_refs_duplicate' '0' $code 'esp' ''
 $code = Invoke-SystemEsp 'refs_file' "--worker refs file --path C:\Windows\System32\ntdll.dll --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_refs_file' '0' $code 'esp' ''
 $code = Invoke-SystemEsp 'refs_reg' "--worker refs registry --path HKLM\Software --no-provision --dll `"$Dll`"" 40
-Add-Case 'sys_refs_registry' '0' $code 'esp' 'kind-1 descriptor; EnsureNtRegistryPath'
+Add-Case 'sys_refs_registry' '0' $code 'esp' 'normalize registry path'
 $code = Invoke-SystemEsp 'refs_thread' "--worker refs thread --tid self --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_refs_thread' '0' $code 'esp' ''
 $code = Invoke-SystemEsp 'refs_desktop' "--worker refs desktop --name Default --no-provision --dll `"$Dll`"" 40
@@ -1103,7 +1170,7 @@ Add-Case 'sys_refs_thread_token' '1' $code 'esp' 'SYSTEM task thread has no impe
 $code = Invoke-SystemEsp 'refs_stream' "--worker refs stream --path C:\Windows\System32\ntdll.dll --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_refs_stream' '0' $code 'esp' ''
 $code = Invoke-SystemEsp 'refs_from_notify_norules' "--worker refs event --from-notify --duration 6000 --max 1 --no-provision --dll `"$Dll`"" 30
-Add-Case 'sys_refs_from_notify_norules' '0' $code 'esp' '--from-notify synthesizes default ProcessCreate notify rule'
+Add-Case 'sys_refs_from_notify_norules' '0' $code 'esp' '--from-notify synthesizes default FoCreate notify rule'
 $fromNotify = New-UniqueRules (Join-Path $RulesDir 'monitor_process_create_query_process.xml')
 $code = Invoke-SystemEsp 'refs_from_notify' "--worker refs event --from-notify --rules `"$fromNotify`" --duration 12000 --max 1 --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_refs_from_notify' '0' $code 'esp' 'ProcessCreate spawn then EspCreateEventObjectReferenceById'
@@ -1125,11 +1192,11 @@ $diskTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_refs_disk_live.out
 Add-Case 'admin_refs_disk' '0' ($(if ($code -eq 0 -and $diskTxt -match 'ok\s+EspCreateDiskReference') { 0 } else { 1 })) 'esp' 'live EspCreateDiskReference on C:'
 $code = [int]((Invoke-AdminEsp 'refs_disk_phys0' "refs disk --path \\.\PhysicalDrive0 --no-provision --dll `"$Dll`"") | Select-Object -Last 1)
 $phys0Txt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_refs_disk_phys0.out') -Raw -ErrorAction SilentlyContinue
-$phys0Ok = ($code -eq 0 -and $phys0Txt -match 'ok\s+EspCreateDiskReference') -or ($code -eq 1 -and $phys0Txt -match 'ID=2118')
-Add-Case 'admin_refs_disk_phys0' '0' ($(if ($phys0Ok) { 0 } else { 1 })) 'esp' 'PhysicalDrive0 succeeds or emits wesp.sys ID=2118 hint'
+$phys0Ok = ($code -eq 0 -and $phys0Txt -match 'ok\s+EspCreateDiskReference') -or ($code -eq 1 -and $phys0Txt -match 'EspCreateDiskReference requires a mounted volume path')
+Add-Case 'admin_refs_disk_phys0' '0' ($(if ($phys0Ok) { 0 } else { 1 })) 'esp' 'PhysicalDrive0 succeeds or emits mounted volume path hint'
 $code = [int]((Invoke-AdminEsp 'refs_disk_phys_hint' "refs disk --path \\.\PhysicalDrive99 --no-provision --dll `"$Dll`"") | Select-Object -Last 1)
 $physTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_refs_disk_phys_hint.out') -Raw -ErrorAction SilentlyContinue
-Add-Case 'admin_refs_disk_phys_hint' '0' ($(if ($code -eq 1 -and $physTxt -match 'ID=2118') { 0 } else { 1 })) 'esp' 'PhysicalDrive99 fails closed with wesp.sys ID=2118 hint'
+Add-Case 'admin_refs_disk_phys_hint' '0' ($(if ($code -eq 1 -and $physTxt -match 'EspCreateDiskReference requires a mounted volume path') { 0 } else { 1 })) 'esp' 'PhysicalDrive99 fails closed with mounted volume path hint'
 $ipcHoldOut = Join-Path $OutDir 'refs_ipc_hold.out'
 Remove-Item -LiteralPath $ipcHoldOut -Force -ErrorAction SilentlyContinue
 $ipcHoldProc = Start-Process -FilePath 'powershell.exe' -ArgumentList @(
@@ -1188,7 +1255,7 @@ Add-Case 'sys_query_kind_token' '0' $code 'esp' ''
 $code = Invoke-SystemEsp 'query_kind_stream' "--worker query --kind stream --path C:\Windows\System32\ntdll.dll --supported 1 --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_query_kind_stream' '0' $code 'esp' ''
 $code = Invoke-SystemEsp 'query_kind_event' "--worker query --kind event --supported 1 --no-provision --dll `"$Dll`"" 40
-Add-Case 'sys_query_kind_event' '0' $code 'esp' 'EspQueryEventProperties is not exported'
+Add-Case 'sys_query_kind_event' '0' $code 'esp' 'check support for event property 1 without a live property query'
 $code = Invoke-SystemEsp 'query_kind_event_nosup' "--worker query --kind event --no-provision --dll `"$Dll`"" 40
 Add-Case 'sys_query_kind_event_nosup' '2' $code 'esp' 'event without --supported is usage exit 2'
 $code = Invoke-SystemEsp 'query_kind_ktm' "--worker query --kind ktm --supported 1 --no-provision --dll `"$Dll`"" 40
@@ -1215,9 +1282,9 @@ $code = Invoke-SystemEsp 'context' "--worker context --no-provision --dll `"$Dll
 Add-Case 'sys_context' '0' $code 'esp' ''
 $code = Invoke-SystemEsp 'hop_context' "context --no-provision --dll `"$Dll`"" 50
 Add-Case 'sys_hop_context' '0' $code 'esp' ''
-$code = Invoke-SystemEsp 'context_custom_int' "--worker context --context-key 90 --context-value 42 --context-value-type int --context-op create-or-replace --context-lifetime client-session --context-enum --no-provision --dll `"$Dll`"" 40 -ExpectText 'EspSetClientContextKey\s+0x00000000'
+$code = Invoke-SystemEsp 'context_custom_int' "--worker context --context-key 90 --context-value 42 --context-value-type int --context-op create-or-replace --context-lifetime client-session --context-set --context-enum --no-provision --dll `"$Dll`"" 40 -ExpectText 'EspSetClientContextKey\s+0x00000000'
 Add-Case 'sys_context_custom_int' '0' $code 'esp' '--context-key/--context-value/--context-value-type int/--context-op/--context-lifetime'
-$code = Invoke-SystemEsp 'context_custom_str' "--worker context --context-key 91 --context-value wesp-cli-str --context-value-type string --context-op create --context-enum --no-provision --dll `"$Dll`"" 40 -ExpectText 'EspSetClientContextKey\s+0x00000000'
+$code = Invoke-SystemEsp 'context_custom_str' "--worker context --context-key 91 --context-value wesp-cli-str --context-value-type string --context-op create --context-set --context-enum --no-provision --dll `"$Dll`"" 40 -ExpectText 'EspSetClientContextKey\s+0x00000000'
 Add-Case 'sys_context_custom_string' '0' $code 'esp' '--context-value-type string'
 $code = Invoke-SystemEsp 'context_custom_bin' "--worker context --context-key 92 --context-value 01020304 --context-value-type binary --context-op create-or-replace --no-provision --dll `"$Dll`"" 40 -ExpectText 'EspSetClientContextKey\s+0x00000000'
 Add-Case 'sys_context_custom_binary' '0' $code 'esp' '--context-value-type binary'
@@ -1230,11 +1297,12 @@ try {
     $cSeed = [int]((Invoke-SystemEsp 'ctx_cli_seed' "--worker persist-rules --no-provision --rules `"$ctxCliRules`" --dll `"$Dll`"" 40) | Select-Object -Last 1)
     $script:ActiveRuleLeaf = ''
     $cSet = [int]((Invoke-SystemEsp 'ctx_cli_set' "--worker context --guid $ctxCliGuid --context-key 93 --context-value 100 --context-value-type int --context-op create-or-replace --context-lifetime boot-session --no-provision --dll `"$Dll`"" 30 -ExpectText 'EspSetClientContextKey\s+0x00000000') | Select-Object -Last 1)
-    $cMod = [int]((Invoke-SystemEsp 'ctx_cli_mod_div' "--worker context --guid $ctxCliGuid --context-key 93 --context-value 4 --context-op modify --context-transform div --context-lifetime boot-session --context-enum --no-provision --dll `"$Dll`"" 30 -ExpectText 'EspSetClientContextKey\s+0x00000000') | Select-Object -Last 1)
+    $cMod = [int]((Invoke-SystemEsp 'ctx_cli_mod_div' "--worker context --guid $ctxCliGuid --context-key 93 --context-value 4 --context-op modify --context-transform div --context-lifetime boot-session --context-set --context-enum --no-provision --dll `"$Dll`"" 30 -ExpectText 'EspSetClientContextKey\s+0x00000000') | Select-Object -Last 1)
     $cRem = [int]((Invoke-SystemEsp 'ctx_cli_remove' "--worker context --guid $ctxCliGuid --context-key 93 --context-remove --context-lifetime boot-session --no-provision --dll `"$Dll`"" 30 -ExpectText 'EspSetClientContextKey\s+0x00000000') | Select-Object -Last 1)
     Add-Case 'sys_context_custom_modify_and_remove' '0' ($(if ($cSeed -eq 0 -and $cSet -eq 0 -and $cMod -eq 0 -and $cRem -eq 0) { 0 } else { 1 })) 'esp' 'create + --context-op modify --context-transform div + --context-remove'
 } finally {
-    [void](Invoke-SystemEsp 'ctx_cli_cleanup' "--worker unregister --guid $ctxCliGuid --no-provision --dll `"$Dll`"" 30)
+    $cleanupCode = (Invoke-SystemEsp 'ctx_cli_cleanup' "--worker unregister --guid $ctxCliGuid --no-provision --dll `"$Dll`"" 30)
+    Add-Case 'ctx_cli_cleanup' '0' $cleanupCode 'cleanup' 'unregister result'
 }
 $code = Invoke-SystemEsp 'capabilities_all' "--worker capabilities --no-provision --dll `"$Dll`"" 40 -ExpectText 'EspGetEventCapabilities'
 Add-Case 'sys_capabilities_all' '0' $code 'esp' '46 active events'
@@ -1254,13 +1322,29 @@ $eqIdle = New-UniqueRules (Join-Path $RulesDir 'filter_process_create_process_nt
 if (-not $eqIdle) {
     Add-Case 'sys_monitor_equals_flags' '0' 1 'monitor' $script:LastRulesError
 } else {
-    $code = Invoke-SystemEsp 'duration_eq' "--worker monitor --duration=1500 --max=2 --rules=`"$eqIdle`" --no-provision --dll `"$Dll`"" 25
-    Add-Case 'sys_monitor_equals_flags' '1' $code 'monitor' '--duration= and --max=; idle filter is exit 1'
+    $code = Invoke-SystemEsp 'duration_eq' "--worker monitor --expect-zero --json --duration=1500 --max=2 --rules=`"$eqIdle`" --no-provision --dll `"$Dll`"" 25
+    Add-Case 'sys_monitor_equals_flags' '0' $code 'monitor' '--duration= and --max=; armed idle filter'
 }
 
 # ---------------------------------------------------------------------------
 # rules: every XML
 # ---------------------------------------------------------------------------
+$sample = Join-Path $RulesDir 'monitor_process_create.xml'
+$code = Invoke-AdminEsp 'offline_validate' "validate --json --rules `"$sample`""
+$validText = Get-Content -LiteralPath (Join-Path $OutDir 'admin_offline_validate.out') -Raw -ErrorAction SilentlyContinue
+$valid = ($code | Select-Object -Last 1) -eq 0 -and (Test-SmokeValidation $validText)
+Add-Case 'offline_validate' '0' ([int](!$valid)) 'rules' 'offline validation'
+$code = Invoke-AdminEsp 'offline_plan' "plan --json --rules `"$sample`""
+$planText = Get-Content -LiteralPath (Join-Path $OutDir 'admin_offline_plan.out') -Raw -ErrorAction SilentlyContinue
+$valid = ($code | Select-Object -Last 1) -eq 0 -and (Test-SmokePlan $planText)
+Add-Case 'offline_plan' '0' ([int](!$valid)) 'rules' 'offline rule and replacement plan'
+$badInput = Join-Path $RulesDir 'fixture_process_create_process_bad_eventtype.xml'
+$code = Invoke-AdminEsp 'offline_reject' ('validate --json --rules "' + $badInput + '"')
+$badText = Get-Content -LiteralPath (Join-Path $OutDir 'admin_offline_reject.out') -Raw -ErrorAction SilentlyContinue
+$rejected = ($code | Select-Object -Last 1) -eq 2 -and (Test-SmokeRejection $badText 'validate')
+Add-Case 'offline_reject' '0' ([int](!$rejected)) 'rules' 'exit 2 and invalid argument envelope'
+$code = Invoke-SystemEsp 'query_required_pid' "--worker query --kind process --pid self --properties pid --require-all-properties --no-provision --dll `"$Dll`"" 30 -ExpectText 'prop\[Process:6\]'
+Add-Case 'sys_query_required_pid' '0' $code 'esp' 'required named process property'
 $code = Invoke-SystemEsp 'rules_missing' '--worker rules --no-provision' 20
 Add-Case 'sys_rules_missing' '2' $code 'rules' 'missing --rules rejected fail-closed'
 
@@ -1281,7 +1365,7 @@ if (-not $badGuid) {
 
 $hopRules = New-UniqueRules (Join-Path $RulesDir 'monitor_process_create.xml')
 $code = Invoke-SystemEsp 'hop_rules' "rules --no-provision --rules `"$hopRules`" --dll `"$Dll`"" 50 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
-Add-Case 'sys_hop_rules' '0' $code 'rules' 'LaunchWorker forwards --rules'
+Add-Case 'sys_hop_rules' '0' $code 'rules' 'worker receives --rules'
 $eqRules = New-UniqueRules (Join-Path $RulesDir 'monitor_process_create.xml')
 $code = Invoke-SystemEsp 'rules_eq' "--worker rules --no-provision --rules=`"$eqRules`" --dll `"$Dll`"" 40 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
 Add-Case 'sys_rules_equals' '0' $code 'rules' '--rules=value'
@@ -1339,7 +1423,7 @@ $code = Invoke-AdminEsp 'connect_clear_attr_denied' "connect --clear-attribute -
 Add-Case 'admin_connect_clear_attr_denied' '1' $code 'esp' '--clear-attribute requires SYSTEM+TCB'
 $code = [int]((Invoke-SystemEsp 'connect_clear_attr_absent' "--worker connect --clear-attribute --no-provision --dll `"$Dll`"" 25) | Select-Object -Last 1)
 $clrAttrTxt = Get-Content -LiteralPath (Join-Path $OutDir 'sys_connect_clear_attr_absent.out') -Raw -ErrorAction SilentlyContinue
-Add-Case 'sys_connect_clear_attr_absent' '1' ($(if ($code -eq 1 -and $clrAttrTxt -match '0xC0000225') { 1 } else { 0 })) 'esp' '--clear-attribute invokes DeleteWespPermission (0xC0000225 when absent)'
+Add-Case 'sys_connect_clear_attr_absent' '1' ($(if ($code -eq 1 -and $clrAttrTxt -match '0xC0000225') { 1 } else { 0 })) 'esp' '--clear-attribute returns 0xC0000225 when the claim is absent'
 $code = [int]((Invoke-AdminEsp 'connect_client_name_alt' "connect --client-name esptool-custom-smoke --altitude 461230 --no-provision --dll `"$Dll`"") | Select-Object -Last 1)
 $cnaTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_connect_client_name_alt.out') -Raw -ErrorAction SilentlyContinue
 Add-Case 'admin_connect_client_name_altitude' '0' ($(if ($code -eq 0 -and $cnaTxt -match 'ok\s+EspConnectClient\s+0x00000000') { 0 } else { 1 })) 'esp' '--client-name and --altitude overrides'
@@ -1351,9 +1435,10 @@ Add-Case 'admin_worker_stage_status' '0' $code 'cli' '--worker-stage custom stag
 try {
     $bootSessRules = New-UniqueRules (Join-Path $RulesDir 'persist_boot_session_notify.xml')
     $codeBs = Invoke-SystemEsp 'boot_session_rules' "--worker rules --no-provision --rules `"$bootSessRules`" --dll `"$Dll`"" 30 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
-    Add-Case 'sys_rules_boot_session' '0' $codeBs 'rules' 'lifetime=boot-session (2) installed and cleaned'
+    Add-Case 'sys_rules_boot_session' '0' $codeBs 'rules' 'lifetime=boot-session (2) installed'
 } finally {
-    [void](Invoke-SystemEsp 'boot_session_cleanup' "--worker unregister --all --no-provision --dll `"$Dll`"" 40)
+    $cleanupCode = (Invoke-SystemEsp 'boot_session_cleanup' "--worker unregister --all --no-provision --dll `"$Dll`"" 40)
+    Add-Case 'boot_session_cleanup' '0' $cleanupCode 'cleanup' 'unregister result'
 }
 
 # ---------------------------------------------------------------------------
@@ -1387,10 +1472,10 @@ Invoke-MonitorTrigger -Title 'process_create' -RulesPath (Join-Path $RulesDir 'm
 $idleProcRule = New-UniqueRules (Join-Path $RulesDir 'filter_process_create_process_ntpath.xml') @{
     'C:\Windows\System32\cmd.exe' = 'C:\Windows\System32\esptool-idle-none.exe'
 }
-$code = Invoke-SystemEsp 'monitor_idle' "--worker monitor --duration 1500 --max 2 --rules `"$idleProcRule`" --no-provision --dll `"$Dll`"" 20
-Add-Case 'sys_monitor_idle' '1' $code 'monitor' 'zero notifications is exit 1'
-$code = Invoke-SystemEsp 'hop_monitor_idle' "monitor --duration 1500 --max 2 --rules `"$idleProcRule`" --no-provision --dll `"$Dll`"" 25
-Add-Case 'sys_hop_monitor_idle' '1' $code 'monitor' 'hop preserves duration/max/rules'
+$code = Invoke-SystemEsp 'monitor_idle' "--worker monitor --expect-zero --json --duration 1500 --max 2 --rules `"$idleProcRule`" --no-provision --dll `"$Dll`"" 20
+Add-Case 'sys_monitor_idle' '0' $code 'monitor' 'armed idle filter through timeout'
+$code = Invoke-SystemEsp 'hop_monitor_idle' "monitor --expect-zero --json --duration 1500 --max 2 --rules `"$idleProcRule`" --no-provision --dll `"$Dll`"" 25
+Add-Case 'sys_hop_monitor_idle' '0' $code 'monitor' 'hop preserves duration/max/rules'
 
 Invoke-MonitorTrigger -Title 'proc_ntpath' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_ntpath.xml') -NegativeTriggerLines @(
     $script:NegTrigCmd
@@ -1562,7 +1647,7 @@ Invoke-MonitorTrigger -Title 'fo_equals_win32' -RulesPath (Join-Path $RulesDir '
 
 Invoke-MonitorTrigger -Title 'fo_equals_neg' -RulesPath (Join-Path $RulesDir 'filter_fo_create_fileobject_equals.xml') -TriggerLines @(
     $script:TrigCmd
-) -Want '1' -DurationMs 2200 -Replace @{ '$nt:C:\tools\esptool-gap\fo_equals.txt' = ('$nt:' + $foNegPath) }
+) -ExpectZero -DurationMs 2200 -Replace @{ '$nt:C:\tools\esptool-gap\fo_equals.txt' = ('$nt:' + $foNegPath) }
 
 $code = Invoke-SystemEsp 'trust' "--worker trust --no-provision --dll `"$Dll`"" 20
 Add-Case 'sys_trust' '0' $code 'session' 'connect-tier'
@@ -1578,9 +1663,9 @@ Add-Case 'sys_unregister_missing_guid' '2' $code 'session' 'unregister requires 
 $code = Invoke-SystemEsp 'unregister_bad' '--worker unregister --no-provision --guid not-a-guid' 20
 Add-Case 'sys_unregister_bad_guid' '2' $code 'session' ''
 $code = Invoke-SystemEsp 'unregister_eq' "--worker unregister --no-provision --guid=00000000-0000-0000-0000-000000000000 --dll `"$Dll`"" 20
-Add-Case 'sys_unregister_zero_guid_eq' 'nz' $code 'session' '--guid=value; unknown client'
+Add-Case 'sys_unregister_zero_guid_eq' '2' $code 'session' 'reject null GUID'
 $code = Invoke-SystemEsp 'unregister_zero' "--worker unregister --no-provision --guid 00000000-0000-0000-0000-000000000000 --dll `"$Dll`"" 20
-Add-Case 'sys_unregister_zero_guid' 'nz' $code 'session' ''
+Add-Case 'sys_unregister_zero_guid' '2' $code 'session' ''
 $code = Invoke-SystemEsp 'hop_trust' "trust --no-provision --dll `"$Dll`"" 30
 Add-Case 'sys_hop_trust' '0' $code 'session' ''
 $code = Invoke-SystemEsp 'hop_enum_rules' "enum-rules --no-provision --dll `"$Dll`"" 30
@@ -1613,7 +1698,8 @@ $code = Invoke-SystemEsp 'enable_rule_ok' "--worker enable-rule --no-provision -
 Add-Case 'sys_enable_rule' '0' $code 'session' 'UpdateType=4 ENABLE'
 $code = Invoke-SystemEsp 'delete_rule_ok' "--worker delete-rule --no-provision --guid $persistClientGuid --rule-id `{70200001-0000-4000-8000-000000000001`} --dll `"$Dll`"" 30 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
 Add-Case 'sys_delete_rule' '0' $code 'session' 'UpdateType=3 REMOVE'
-[void](Invoke-AdminEsp 'readd_persist_for_remove_flag' "persist-rules --no-provision --add-or-replace --rules `"$persistRules`" --dll `"$Dll`"")
+$seedCode = (Invoke-AdminEsp 'readd_persist_for_remove_flag' "persist-rules --no-provision --add-or-replace --rules `"$persistRules`" --dll `"$Dll`"")
+Add-Case 'readd_persist_for_remove_flag' '0' $seedCode 'rules' 'reinstall before rule removal'
 $script:ActiveRuleLeaf = ''
 $code = Invoke-SystemEsp 'rules_flag_remove' "--worker rules --no-provision --guid $persistClientGuid --remove-rule `{70200001-0000-4000-8000-000000000001`} --dll `"$Dll`"" 30 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
 Add-Case 'sys_rules_flag_remove_rule' '0' $code 'rules' 'rules --remove-rule UpdateType=3'
@@ -1655,7 +1741,8 @@ try {
     $collAllTxt = Get-Content -LiteralPath (Join-Path $OutDir 'admin_collections_all_client.out') -Raw -ErrorAction SilentlyContinue
     Add-Case 'sys_collections_all_client' '0' ($(if ($codeCollAll -eq 0 -and $collAllTxt -match 'collection-ids lifetime=3 count=1') { 0 } else { 1 })) 'session' '--all-client enumerates collections across lifetimes 1..3'
 } finally {
-    [void](Invoke-AdminEsp 'cleanup_persisted_coll' "unregister --guid $collClientGuid --no-provision --dll `"$Dll`"")
+    $cleanupCode = (Invoke-AdminEsp 'cleanup_persisted_coll' "unregister --guid $collClientGuid --no-provision --dll `"$Dll`"")
+    Add-Case 'cleanup_persisted_coll' '0' $cleanupCode 'cleanup' 'unregister result'
 }
 
 # ---------------------------------------------------------------------------
@@ -1812,13 +1899,7 @@ $code = Invoke-AdminEsp 'ipc_delete_rule' "--pipe $fgPipe ipc delete-rule --guid
 Add-Case 'admin_ipc_delete_rule' '0' $code 'ipc' ''
 $code = Invoke-AdminEsp 'ipc_unregister' "--pipe $fgPipe ipc unregister --guid $ipcPersistGuid"
 Add-Case 'admin_ipc_unregister' '0' $code 'ipc' ''
-$ipcMonTarget = Join-Path $OutDir 'esptool_ipc_mon_target.txt'
-$ipcMonRules = New-UniqueRules (Join-Path $RulesDir 'monitor_fo_create.xml')
-$script:ActiveRuleLeaf = ''
-Start-Process -FilePath 'cmd.exe' -ArgumentList ("/c ping -n 2 127.0.0.1 >nul & echo ipcmon1> `"$ipcMonTarget`" & ping -n 2 127.0.0.1 >nul & echo ipcmon2> `"$ipcMonTarget`"") -WindowStyle Hidden | Out-Null
-$code = Invoke-AdminEsp 'ipc_monitor' "--pipe $fgPipe ipc monitor `"$ipcMonRules`" --duration 6000 --max 1"
-Add-Case 'admin_ipc_monitor' '0' $code 'ipc' 'positional ipc monitor <path>'
-Remove-Item -LiteralPath $ipcMonTarget -Force -ErrorAction SilentlyContinue
+Invoke-SmokeIpcMonitor -Pipe $fgPipe -HostOutput $fgOut
 $code = Invoke-AdminEsp 'ipc_rules_missing_file' "--pipe $fgPipe ipc rules --rules C:\this\does\not\exist.xml"
 Add-Case 'admin_ipc_rules_missing_file' '2' $code 'ipc' 'missing rule file rejected before pipe exchange'
 $code = Invoke-AdminEsp 'ipc_ping_eq' ("--pipe=" + $fgPipe + ' ipc ping')
@@ -1828,7 +1909,7 @@ Add-Case 'admin_ipc_rules_bad' '2' $code 'ipc' 'parse error rejected with exit 2
 $script:ActiveRuleLeaf = ''
 $ipcBadDriver = New-UniqueRules (Join-Path $RulesDir 'fixture_combinator_invalid_eventtype.xml')
 $code = Invoke-AdminEsp 'ipc_rules_driver_reject' "--pipe $fgPipe ipc rules --rules `"$ipcBadDriver`""
-Add-Case 'admin_ipc_rules_driver_reject' '1' $code 'ipc' 'driver rule reject returns exit 1'
+Add-Case 'admin_ipc_rules_driver_reject' '2' $code 'ipc' 'rule plan rejected before submission'
 $script:ActiveRuleLeaf = ''
 Stop-Process -Name esptool -Force -ErrorAction SilentlyContinue
 Unregister-ScheduledTask -TaskName ($script:TaskPrefix + 'fg') -Confirm:$false -ErrorAction SilentlyContinue
@@ -1879,8 +1960,10 @@ function Invoke-SmokeFinalCleanup {
             sc.exe stop $_.Name | Out-Null
             sc.exe delete $_.Name | Out-Null
         }
-    [void](Invoke-SystemEsp 'final_unregister_all' "--worker unregister --all --no-provision --dll `"$Dll`"" 60)
+    $cleanupCode = (Invoke-SystemEsp 'final_unregister_all' "--worker unregister --all --no-provision --dll `"$Dll`"" 60)
+    Add-Case 'final_unregister_all' '0' $cleanupCode 'cleanup' 'unregister result'
     & $Exe ifeo-tag esptool_smoke_probe.exe:clear | Out-Null
+    Add-Case 'final_tag_clear' '0' $LASTEXITCODE 'cleanup' 'probe tag clear exit'
     Get-ChildItem -LiteralPath 'HKLM:\' -ErrorAction SilentlyContinue |
         Where-Object { $_.PSChildName -match '^esptool_(pend|ctrl|deny_load)_' } |
         ForEach-Object {
@@ -1893,10 +1976,26 @@ function Invoke-SmokeFinalCleanup {
             @("select vdisk file=`"$($_.FullName)`"", 'detach vdisk') -join "`r`n" |
                 Set-Content -LiteralPath $dpClean -Encoding ASCII
             diskpart.exe /s $dpClean | Out-Null
-            Remove-Item -LiteralPath $dpClean, $_.FullName -Force -ErrorAction SilentlyContinue
+            $diskExit = $LASTEXITCODE
+            Add-Case ('final_detach_' + $_.BaseName) '0' $diskExit 'cleanup' 'diskpart detach exit'
+            Remove-Item -LiteralPath $dpClean -Force -ErrorAction SilentlyContinue
+            if ($diskExit -eq 0) {
+                Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+            }
         }
     }
     Stop-SmokeTasks
+    $inspections = [ordered]@{
+        processes = { Get-Process | Where-Object { $_.ProcessName -eq 'esptool' } }
+        services  = { Get-Service | Where-Object { $_.Name -like 'esptool-sm*' } }
+        tasks     = { Get-ScheduledTask | Where-Object { $_.TaskName -like ($script:TaskPrefix + '*') } }
+        hives     = { Get-ChildItem -LiteralPath 'HKLM:\' | Where-Object { $_.PSChildName -match '^esptool_(pend|ctrl|deny_load)_' } }
+        disks     = { if (Test-Path -LiteralPath $pendDir) { Get-ChildItem -LiteralPath $pendDir -Filter '*.vhdx' } }
+    }
+    foreach ($entry in $inspections.GetEnumerator()) {
+        $result = Get-SmokeCleanupResult $entry.Value
+        Add-Case ('final_' + $entry.Key) '0' $result.Code 'cleanup' $result.Note
+    }
 }
 Invoke-SmokeFinalCleanup
 
@@ -1975,6 +2074,8 @@ if ($DenyOnly) {
 } else {
 $coverage = [ordered]@{
     commands = [ordered]@{
+        validate             = @('offline_validate')
+        plan                 = @('offline_plan')
         exports              = @('admin_exports', 'sys_exports')
         status               = @('admin_status', 'sys_status', 'admin_worker_stage_status')
         connect              = @('admin_connect_hop', 'sys_connect_noprov', 'sys_connect_restricted', 'sys_connect_full', 'sys_connect_mvi_guid', 'sys_hop_connect_noprov', 'sys_hop_connect_auto', 'sys_hop_connect_permission', 'admin_connect_no_auto_prov', 'sys_connect_no_auto_prov', 'sys_connect_force_prov', 'admin_connect_force_hop', 'admin_connect_no_hop', 'admin_connect_no_elevate', 'admin_connect_clear_attr_denied', 'sys_connect_clear_attr_absent', 'admin_connect_client_name_altitude')
@@ -2109,6 +2210,8 @@ $coverage = [ordered]@{
         '--event-id'            = @('admin_refs_event_by_id_missing', 'cli_missing_event_id')
         '--properties'          = @('sys_refs_props', 'sys_query_kind_process', 'cli_missing_properties')
         '--supported'           = @('sys_refs_props', 'sys_query_kind_event', 'cli_missing_supported')
+        '--expect-zero'            = @('sys_monitor_idle', 'sys_hop_monitor_idle')
+        '--require-all-properties' = @('sys_query_required_pid')
         '--from-notify'         = @('sys_refs_from_notify', 'sys_refs_from_notify_fo', 'sys_refs_from_notify_norules')
         '--duplicate'           = @('sys_refs_duplicate')
         '--context-enum'        = @('sys_refs_duplicate', 'sys_refs_context_set_and_query')

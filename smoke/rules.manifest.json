@@ -313,7 +313,7 @@
     },
     {
       "file": "deny_registry_create.xml",
-      "sha256": "1a0aeef9c819d9982227d318e2c591895fd12041f96baf617efc213a3255f0ae",
+      "sha256": "93d1c1bc6521fe24e64e8b4806646e376a1b590cb024e45cdeea909ea0aa251f",
       "event_types": [
         7000
       ],
@@ -976,7 +976,7 @@
     },
     {
       "file": "filter_fo_open_io_base_slots.xml",
-      "sha256": "d52c98bc927d5177f4d47fa9b64211965149619404a9f03887b9a25e017fa632",
+      "sha256": "210a02e9613b0ab8ed9f570aa64f15d795323e0bdcef9070e27801eb712bf15c",
       "event_types": [
         2001
       ],
@@ -997,7 +997,7 @@
     },
     {
       "file": "filter_fo_open_skip_if_absent.xml",
-      "sha256": "378f292c880feb1fb04473389d3d122874f51fd9490cd2f27efcd1502179b337",
+      "sha256": "240339638a9efdd2306554e6a5e7e1c958e2d6a929e2b04c17ee540e594d4093",
       "event_types": [
         2001
       ],
@@ -1038,7 +1038,7 @@
     },
     {
       "file": "filter_fo_write_io_base_slots.xml",
-      "sha256": "318cba73373804d142df8ad85193c11fb9a3fb2812d18b79426595795cf45927",
+      "sha256": "6e0e716dc3e8deb1dea457006f2e9b3146125456e3ad4fac9044e9be5c0e019a",
       "event_types": [
         2003
       ],
@@ -1133,7 +1133,7 @@
     },
     {
       "file": "filter_ob_create_process_parent.xml",
-      "sha256": "e12a8f54ef7183f9b493c61db13456502d4b995d164850d23a9601cc7f6eaaec",
+      "sha256": "c976e711939b3af87a2d5270edf56a48072f6e377e1c984704d04a2fdc2ac668",
       "event_types": [
         8000
       ],
@@ -1151,7 +1151,7 @@
     },
     {
       "file": "filter_ob_dup_process_parent.xml",
-      "sha256": "66411047bea0541489db3470d06920bac04b36bdcfde8e777e1b78be3e199554",
+      "sha256": "1f81df80ec40d458a839d861b2eec924073eb38b8c4fdebebcde17f6d6b7759d",
       "event_types": [
         8001
       ],
@@ -1302,7 +1302,7 @@
     },
     {
       "file": "filter_process_create_event.xml",
-      "sha256": "d0a11cb177ce945580bbe18bbfada6187aaee5f6b4007efde6230dadb40d7418",
+      "sha256": "2d95a4d9232a8ce12e4efb8f7d420d73ea8eb0d5cf2dfbcdc7649642f46708c7",
       "event_types": [
         2000
       ],
@@ -1716,7 +1716,7 @@
     },
     {
       "file": "filter_reg_open_actor_parent.xml",
-      "sha256": "c5f9ad854c99459474bb7544447e976cdf6c9bccb07a123bbd868c686e57e622",
+      "sha256": "344bb416f7ad77b4ab5e6ab5127f3da45054e452db32ae220bb47bdb9e55ea3d",
       "event_types": [
         7001
       ],
@@ -1793,7 +1793,7 @@
     },
     {
       "file": "fixture_collection_open_missing_guid.xml",
-      "sha256": "e751b571842ead434855335e52dfb85f9bec2154a94f8c66b6cfa59661f9041f",
+      "sha256": "edccfed34f245163471e44e15c2286f16f0da7bdd3b6bb5c5aa036f223532861",
       "event_types": [
         1000
       ],
@@ -1831,7 +1831,7 @@
     },
     {
       "file": "fixture_process_create_process_bad_eventtype.xml",
-      "sha256": "6f53e49f38de1b3ffd5629174faa03f467a89315cc070279efa343c0cf4dd119",
+      "sha256": "2696cb6829d7c649b0b8fdbf368f6da468e97f0e37d856b46b61d7873c9b4893",
       "event_types": [],
       "ctors": [
         10
@@ -1847,7 +1847,7 @@
     },
     {
       "file": "fixture_skip_if_absent_pipe_rejected.xml",
-      "sha256": "20eedcab632c5c4e22cd1703e9ca731341eade8bb32102839be8f3e257474912",
+      "sha256": "d5f659b010321bdbbf892c5073a18e37779659a9370623b3bd3ec8e2e322dda7",
       "event_types": [
         5000
       ],
@@ -1979,7 +1979,7 @@
     },
     {
       "file": "monitor_create_trio.xml",
-      "sha256": "6654e50178a1fd79b0e3ddb525175eef81fe19f67ba090d0b81ba3d25e8aef25",
+      "sha256": "6389bffb546b332e858d4ec4bf3b6ce6cd5b8c94d6712defca80afbd54b7bd95",
       "event_types": [
         1000,
         2000,
@@ -1995,7 +1995,7 @@
     },
     {
       "file": "monitor_create_trio_action0.xml",
-      "sha256": "156bf0f132c9f4aceed2ff9d14a2358c42275ec40dcfa943cc36b8f4ca9e53a5",
+      "sha256": "4a137470a17abd3de2c67f66cefe3744b2460094690f3992cb4d7b9f4a3294ce",
       "event_types": [
         1000,
         2000,
@@ -2012,7 +2012,11 @@
     {
       "file": "monitor_create_trio_named.xml",
       "sha256": "9474d8fdbaabb201a245fb4daecf9e2c16e2aee4c4dc93d6b951e088ace65e73",
-      "event_types": [],
+      "event_types": [
+        1000,
+        2000,
+        7000
+      ],
       "ctors": [],
       "comparands": [],
       "actions": [
@@ -2023,7 +2027,7 @@
     },
     {
       "file": "monitor_file_create_notify.xml",
-      "sha256": "b6e636cf09c83c816d4ade26b0b89e076e0d2bbe458107440338d8eeeebf7dfb",
+      "sha256": "2483d72a1aacc7316460157236fd4d5168a114895f65b9da9b8003c6c669aba1",
       "event_types": [
         2000
       ],
@@ -2037,7 +2041,7 @@
     },
     {
       "file": "monitor_fo_cleanup.xml",
-      "sha256": "37c13869be22ad2e40cfa478fe2767a1632661b4db14803489e7d0b0315e33b5",
+      "sha256": "cd2330ec568eaad5a8af67ccb63daccde2651f41f3320fa135c8d6cf6ed0f246",
       "event_types": [
         2004
       ],
@@ -2051,7 +2055,7 @@
     },
     {
       "file": "monitor_fo_create.xml",
-      "sha256": "e0c4716b238d335ac7ac520f83e7c004c9b25a1b319c3e80deff050b54f5fd85",
+      "sha256": "575a6dce597f17b05eca2836f33194a8b1c4afb46c0627d0344bc7f4c1ae96a6",
       "event_types": [
         2000
       ],
@@ -2079,7 +2083,7 @@
     },
     {
       "file": "monitor_fo_create_query_fileobject.xml",
-      "sha256": "a75cc19f0e58a46332c86e40cf54bb116ccad80936dd188d8a76391d31032dd8",
+      "sha256": "c9a8920b2e9a93c12b1797b96e48adda9849dbc9bc25ceca89f2bb9ffd6af55b",
       "event_types": [
         2000
       ],
@@ -2135,7 +2139,7 @@
     },
     {
       "file": "monitor_fo_read.xml",
-      "sha256": "b5a8fc64cddc8204956bc4310e8337dcf70d625686fc81b256505a6548546a70",
+      "sha256": "3484bf8236ae9f4c1af79936eeb50c7f3b73dfa5421ce191a212b5daec60365a",
       "event_types": [
         2002
       ],
@@ -2149,7 +2153,7 @@
     },
     {
       "file": "monitor_fo_write.xml",
-      "sha256": "b92995f464b2bf7491f20b8bf012100ee808d097cd8b5346e21a93a72d9f15a1",
+      "sha256": "127b0ff8201b79d62cdc91dd30c583d5f9cd45c6eb0fb0c5388f307c9043cfdd",
       "event_types": [
         2003
       ],
@@ -2234,7 +2238,7 @@
     },
     {
       "file": "monitor_fs_queryinfo.xml",
-      "sha256": "b9ee14536378e1068e4670c9328b5d2d72736676f26d55954a81a9733bd89b6c",
+      "sha256": "73920a1a281694b853aef921ef0cfa1a624a2f88bbf313f9534144f77e5441b6",
       "event_types": [
         3001
       ],
@@ -2382,7 +2386,7 @@
     },
     {
       "file": "monitor_ktm_commit_query_ktm.xml",
-      "sha256": "495051ff79a4409dba701302d4f859b28c4814d5eb6935545f0d1c3157d7f832",
+      "sha256": "bb19bbadaa57a4e25f18a33085f44c10787201e2cabb7d5691b43cd1c413c420",
       "event_types": [
         3010
       ],
@@ -2410,7 +2414,7 @@
     },
     {
       "file": "monitor_leftover_families.xml",
-      "sha256": "19b0172f6b3bdd41f90a2ca0e4dd8bf8fd9ff615e329c2d4dcaa70fd5fc4fdea",
+      "sha256": "52f0eff8291a969df8cdf25cc8517f3f288cfada39aaad59a994304195aa2401",
       "event_types": [
         2001,
         3006,
@@ -2482,7 +2486,7 @@
     },
     {
       "file": "monitor_pipe_mailslot.xml",
-      "sha256": "0922b5e5df3a888203405f5d39c8f9713f5bfc6cc73dcb3f1982482f2fc02c9f",
+      "sha256": "eb923195b769a9b86072fac6ecfadc4960d8a4246d325cd1f74823ba62e6ea20",
       "event_types": [
         5000,
         6000
@@ -2497,7 +2501,7 @@
     },
     {
       "file": "monitor_process_create.xml",
-      "sha256": "0de8ad8c39d96eb1f3cbe706b8686d3d4a9ed8421cce8686d4e2af063be801ab",
+      "sha256": "5464f49bdcc5532bf4e6c2ff0981650cbe143dcd440b369c03a6417f9c48f239",
       "event_types": [
         1000
       ],
@@ -2525,7 +2529,7 @@
     },
     {
       "file": "monitor_process_create_query_event.xml",
-      "sha256": "4c8f136efa0acaf2fd2d28c5380956d3df4115049be26e245068bcb33ad65e5c",
+      "sha256": "d76afc15bcdf37529006830d59648fd79b614949c625286b827e7ea295189b92",
       "event_types": [
         1000
       ],
@@ -2539,7 +2543,7 @@
     },
     {
       "file": "monitor_process_create_query_process.xml",
-      "sha256": "f8873e90b0c7f4019d58e6a15b97b7ce36daa60fccb80118e9d67f7bc7ffdc3d",
+      "sha256": "38ef2f7d33a418bc28dbd6b42b6549d660642294addc24272667095516efd212",
       "event_types": [
         1000
       ],
@@ -2626,7 +2630,7 @@
     },
     {
       "file": "monitor_process_loadimage.xml",
-      "sha256": "03bca5973c13a32bd2ce04b6f71f29eb40b947c85ff065571e50edb8e0933f28",
+      "sha256": "0820926980fa9fa789a7a1c0b8759ef89e06496206ef212e5017aee6e1bb8fa1",
       "event_types": [
         1002
       ],
@@ -2640,7 +2644,7 @@
     },
     {
       "file": "monitor_process_terminate.xml",
-      "sha256": "7daa056fa55d126198ed806de04293feac5106abcbdd53a820e2b54260ff81e8",
+      "sha256": "fe9c0289d1b6c51ace85a1240d86e689d332c8503aa855989e61c780de9d6675",
       "event_types": [
         1001
       ],
@@ -2654,7 +2658,7 @@
     },
     {
       "file": "monitor_reg_create.xml",
-      "sha256": "958b87b7d23ac1060b324e6d7867aa6d11a578a43c6237463548735688b766e5",
+      "sha256": "7c64e7aa17b23abeeba33b55402bf59ae4145759c3ff6cdaa866769fd5e30a77",
       "event_types": [
         7000
       ],
@@ -2766,7 +2770,7 @@
     },
     {
       "file": "monitor_reg_open.xml",
-      "sha256": "cee8a627740748a81da42718c54cd0609111774a557854f0edfc049f2d22bb64",
+      "sha256": "ec0145caa9f67ebb4b11208a237f0a6cee5c203ad661cdb4d61897c94c646ba4",
       "event_types": [
         7001
       ],
@@ -2907,7 +2911,7 @@
     },
     {
       "file": "monitor_reg_setvalue.xml",
-      "sha256": "cf6dce3260827b7d2cd0af6a62fa78754092c82aa755dd1523c0fa2578c001f4",
+      "sha256": "0cab4e73c1c812435ff6be48949886da4b240e0f9ccb258fef6975a3b593f962",
       "event_types": [
         7003
       ],
@@ -2921,7 +2925,7 @@
     },
     {
       "file": "monitor_thread_handle.xml",
-      "sha256": "b73764a892acfaa93a9b3115124072493cd347e7f404674e6a76f57ec40cb572",
+      "sha256": "ee2e7cc74746f17ae0db9b89f59b261fa2e0bb7e5b310b4a42f97dcf971afba6",
       "event_types": [
         1,
         2,
@@ -3037,7 +3041,7 @@
     },
     {
       "file": "monitor_volume_set.xml",
-      "sha256": "b2dbbcf8cde6e562a1be7503266392290f268ccd722c4c641435abf82f50c3ef",
+      "sha256": "d01c61d47465b23fb246bdff6d26072c6d313f22e74bbf5f3ef35327740df31d",
       "event_types": [
         4000,
         4001,

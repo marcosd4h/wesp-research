@@ -1,9 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Historical suppress-labelled RegCreateKey (7000) rule exercising Action = 4
-     (IGNORE / suppress) with String PATTERN_MATCH (comparand="3", op="contains").
-     Native Action = 5 (BLOCK) acceptance on 7000/7001 and active pre-operation
-     denial on 7002..7014 are covered by deny_ipc_vol_regcreate_accept.xml and
-     deny_reg_handle_matrix.xml. -->
+<!-- The RegCreateKey (7000) rule uses action 4 (IGNORE) with a string
+     substring filter. For action 5 (BLOCK) on events 7000 and 7001, see
+     deny_ipc_vol_regcreate_accept.xml. For pre-operation denial on events
+     7002 through 7014, see deny_reg_handle_matrix.xml. -->
 <esptool>
   <client name="esptool-deny-reg" altitude="820310"/>
   <rules>

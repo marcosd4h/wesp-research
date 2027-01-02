@@ -101,7 +101,7 @@ TEST_CASE("ValidateHomogeneousFilterCtor accepts homogeneous trees and rejects c
   CHECK_FALSE(
       ValidateHomogeneousFilterCtor(MakeCombo(FilterKind::And, {})).has_value());
 
-  // CA-H16: Child 0 omits scope/field/untyped_cmp, child 1 supplies them -> adopted.
+  // Child 0 omits scope/field/untyped_cmp, child 1 supplies them -> adopted.
   {
     const auto adopt_scope = MakeCombo(
         FilterKind::And,
@@ -134,7 +134,7 @@ TEST_CASE("ValidateHomogeneousFilterCtor accepts homogeneous trees and rejects c
     CHECK_FALSE(ValidateHomogeneousFilterCtor(conflict_u).has_value());
   }
 
-  // CA-L04: ResolveEventObjectSlotByKind supports kind="token" thread-token aliases.
+  // ResolveEventObjectSlotByKind supports kind="token" thread-token aliases.
   {
     const ObjectSlotSpec* req_tt =
         ResolveEventObjectSlotByKind(kEventFoCreate, "token", "requestor-thread");
@@ -149,7 +149,7 @@ TEST_CASE("ValidateHomogeneousFilterCtor accepts homogeneous trees and rejects c
     CHECK(tgt_tt->mode_flags_offset == 72u);
   }
 
-  // CA-M21: CollectTreeConfigAttrs rejects conflicting child flags/depths.
+  // CollectTreeConfigAttrs rejects conflicting child flags/depths.
   {
     auto c0 = MakeLeaf(kFilterCtorProcess, "parent");
     c0.parentFlags = 0x08u;

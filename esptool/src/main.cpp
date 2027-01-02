@@ -15,28 +15,6 @@
 
 namespace {
 
-[[nodiscard]] bool RawArgvWantsJson(int argc, wchar_t** argv) {
-  bool wants_json = false;
-  for (int i = 1; i < argc; ++i) {
-    const std::string tok = esptool::text::ToUtf8(argv[i]);
-    if (tok == "--") {
-      break;
-    }
-    if (tok == "--json") {
-      wants_json = true;
-    } else if (tok.starts_with("--json=")) {
-      const std::string_view val =
-          esptool::text::Trim(std::string_view(tok).substr(7));
-      if (esptool::text::EqualsIgnoreCase(val, "true") || val == "1") {
-        wants_json = true;
-      } else if (esptool::text::EqualsIgnoreCase(val, "false") || val == "0") {
-        wants_json = false;
-      }
-    }
-  }
-  return wants_json;
-}
-
 void EmitMainJsonError(std::string_view command, esptool::esp::EspResult hr,
                        std::string_view message,
                        std::string_view usage_text = {}) {
@@ -57,7 +35,7 @@ int wmain(int argc, wchar_t** argv) {
   std::string error;
   if (!esptool::cli::ParseOptions(argc, argv, options, error)) {
     std::fprintf(stderr, "%s\n", error.c_str());
-    if (options.json || RawArgvWantsJson(argc, argv)) {
+    if (esptool::cli::WantsJson(argc, argv)) {
       EmitMainJsonError(options.command, esptool::esp::kInvalidArg, error);
     }
     return 2;

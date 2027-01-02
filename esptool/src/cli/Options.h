@@ -111,6 +111,7 @@ struct Options {
   bool context_set = false;
   bool context_enum = false;
   bool context_remove = false;
+  bool require_all_properties = false;
   bool expect_zero = false;
   bool allow_zero = false;
   bool enum_ids = false;
@@ -162,5 +163,17 @@ struct TrustPlan {
 [[nodiscard]] bool HasEffectiveTier0Capability(
     const Options& options, const ProvisioningContext& ctx,
     const TrustPlan& plan) noexcept;
+
+[[nodiscard]] bool WantsJson(int argc, wchar_t** argv);
+[[nodiscard]] bool ParseRuleIds(std::string_view raw, std::vector<esp::Guid>& out);
+[[nodiscard]] bool ParsePropertyIds(std::string_view kind, std::string_view raw,
+                                    std::vector<unsigned>& out);
+[[nodiscard]] bool ValidateQuerySelection(
+    std::string_view kind, bool refs, bool from_notify, bool duplicate,
+    bool context, std::string_view properties, std::string_view supported,
+    std::string& error);
+[[nodiscard]] bool ParseSupportedProbeIds(std::string_view kind,
+                                           std::string_view value,
+                                           std::vector<unsigned>& out);
 
 }  // namespace esptool::cli

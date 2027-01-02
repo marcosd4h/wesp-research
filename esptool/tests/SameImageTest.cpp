@@ -180,7 +180,23 @@ TEST_CASE("SpliceWorkerCommandLine and BuildWorkerArguments splice --worker-stag
   CHECK(child_opt.positional[1] == "space arg");
 }
 
-TEST_CASE("CA-M12: SpliceWorkerCommandLine and BuildWorkerArguments preserve flag values equal to -- or hop flags") {
+TEST_CASE("Worker forwarding preserves escaped selectors and the intended rule ID") {
+  WideArgv args({L"remove-rules", L"--force-hop", L"--client-name=--rule-id=literal",
+                 L"--rule-id={22334455-6677-8899-AABB-CCDDEEFF0011}"});
+  Options parent;
+  std::string error;
+  REQUIRE(ParseOptions(args.argc(), args.argv(), parent, error));
+  auto tokens = BuildWorkerArguments(parent, L"worker");
+  std::vector<wchar_t*> argv{args.argv()[0]};
+  for (auto& token : tokens) argv.push_back(token.data());
+  Options child;
+  REQUIRE(ParseOptions(static_cast<int>(argv.size()), argv.data(), child, error));
+  CHECK(child.worker);
+  CHECK(child.client_name == "--rule-id=literal");
+  CHECK(child.rule_id == "{22334455-6677-8899-AABB-CCDDEEFF0011}");
+}
+
+TEST_CASE("Worker command lines preserve option values that resemble separators or worker flags") {
   // 1. SpliceWorkerCommandLine preserves `--context-value --`, `--pattern --worker`,
   //    `--input --force-hop`, and `--client-name --worker-stage` without stripping or
   //    misclassifying them, while still splicing before a real `--` separator.

@@ -1,438 +1,358 @@
-# Esptool Architecture and Implementation Reference
+# esptool technical reference
 
-## System Overview and Architecture
+`esptool` is a Windows x64 command-line client for the Windows Endpoint Security Platform (WESP). It runs commands in a local process or sends requests to a service over a named pipe. Both paths use `espclient.dll` for platform operations.
 
-The Windows Endpoint Security Platform (WESP, also designated ESP) is a kernel telemetry and policy enforcement subsystem in Windows 11. This reference targets Windows 11 Insider Preview Build `10.0.29712.1013` (`wesp.sys`, `wesp_elam.sys`, and `espclient.dll` file version `0.1.0.160494635`, fixed `VS_FIXEDFILEINFO` `0.1.0.0`). WESP replaces synchronous minifilter user-mode callouts with user-space rule compilation and in-kernel Reduced Ordered Binary Decision Diagram (ROBDD) evaluation across three planes:
+The command and structure tables apply to WESP build `10.0.29712.1013`. The [client architecture](wesp_client_architecture.md) describes the library's ownership contracts. The [platform reference](wesp_re_tech_reference.md) covers the event and property catalogs. The [driver architecture](wesp_driver_architecture.md) describes callback registration. See the [event model](wesp_event_model.md) for event phases, the [rule engine](wesp_rule_engine.md) for evaluation order, and [policy persistence](wesp_persistence.md) for rule lifetimes.
 
-- **Control Plane**: Authenticates clients, manages registrations, and transfers compiled ROBDD rule batches, collections, and context-key updates from `espclient.dll` to `wesp.sys` over the Filter Manager communication port `\EspFilterPort`.
-- **Data Plane**: Intercepts executive operations across Thread, Process, FileObject, Filesystem, Kernel Transaction Manager (KTM), Volume, Named Pipe, Mailslot, Registry, Object Manager, and Early-Boot Driver Load callbacks (47 event types: `0 = NONE` plus 46 active sparse IDs). Rules with `ESP_RULE_ACTION_BLOCK` (`Action = 5`) or `ESP_EVENT_MODIFY` (`1..4`) execute directly inside kernel callbacks without user-mode round-trips.
-- **Telemetry Plane**: Enqueues fixed notification headers and variable payloads into memory-budgeted kernel queues (`EspCreateEventQueue`) for asynchronous user-mode retrieval via callback (`EspConnectEventQueueWithCallback`) or I/O Completion Port (`EspConnectEventQueueWithIocp`). Calling `EspCompleteEventNotification` refunds per-queue nonpaged pool quota, and `EspFreeEventNotification` releases the user-mode buffer.
+## Reference index
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant App as Monitored Application
-    participant Kernel as wesp.sys (Data Plane)
-    participant BDD as In-Kernel ROBDD Graph
-    participant Queue as Kernel Event Queue
-    participant Tool as esptool / espclient.dll
+| Task | Reference |
+| --- | --- |
+| Interpret syntax and results | [Execution model](#execution-model) |
+| Inspect DLL exports and platform support | [Inspection commands](#inspection-commands) |
+| Manage a client or receive events | [Clients and queues](#clients-and-queues), [rules and monitoring](#rules-and-monitoring) |
+| Query an object or manage stored values | [References, properties, and client data](#references-properties-and-client-data) |
+| Interpret access checks and errors | [Diagnostics and permissions](#diagnostics-and-permissions), [diagnostic statuses](#diagnostic-statuses) |
+| Use the service | [Windows service](#windows-service) |
+| Describe rules and read their output | [XML rule documents](#xml-rule-documents), [notifications and property data](#notifications-and-property-data) |
+| Look up sizes and capabilities | [Event matrix](#event-matrix) |
 
-    Note over Tool,Kernel: Control Plane: Rule Compilation and Update
-    Tool->>Kernel: EspCreateRule + EspUpdateRules (Compiled ROBDD Batch)
-    Kernel->>BDD: Insert ROBDD Nodes and Arm Per-Event Callback Counters
+## Execution model
 
-    Note over App,Kernel: Data Plane: Synchronous In-Kernel Evaluation
-    App->>Kernel: Executive Operation (Process, File, Registry, Handle, Volume)
-    Kernel->>BDD: Non-Recursive ROBDD Evaluation
-    alt Action = 5 (ESP_RULE_ACTION_BLOCK)
-        BDD-->>Kernel: Match: Block Reason 1..5
-        Kernel-->>App: Abort Operation (STATUS_NOT_FOUND / STATUS_ACCESS_DENIED)
-    else Action = 1 or 2 (NOTIFY / NOTIFY_ON_COMPLETION)
-        BDD-->>Kernel: Match: Capture Configured Object and Value Slots
-        Kernel->>Queue: Enqueue Notification Envelope (Quota Charged)
-        Kernel-->>App: Continue Executive Operation
-    end
+The x64 console build uses C++20, the v143 toolset, a static C runtime, and Control Flow Guard. Both Debug and Release use warning level 4 and treat warnings as errors. The executable links to XmlLite, Shlwapi, Advapi32, Ole32, and Ntdll.
 
-    Note over Queue,Tool: Telemetry Plane: Asynchronous Retrieval
-    Queue-->>Tool: Callback or IOCP Notification Delivery
-    Tool->>Kernel: EspCompleteEventNotification (Refund Queue Quota)
-    Tool->>Tool: EspFreeEventNotification (Free User-Mode Buffer)
-```
+The tool uses the Windows x64 calling convention. It loads `espclient.dll` dynamically and resolves the 120 public exports by name. The catalog records the argument count for each call. A missing export affects the operations that require it. The loader entry point is separate from the 120 exported functions.
 
-`esptool` is a standalone C++20 command-line linker, declarative XML rule compiler, notification decoder, and API verification harness for `espclient.dll`. It loads `espclient.dll` dynamically via `LoadLibraryExW` and resolves all 120 PE exports at runtime via `GetProcAddress`, requiring no static import library (`espclient.lib`). It covers the full `espclient.dll` ABI surface: all 47 event schemas (including 19 `ESP_*_CONFIG` value and composite structures), 16 object families (143 properties plus 16 `CONTEXT_KEY` macros), 18 `ESP_COMPARISON_TYPE` encoders, native `Action = 5` (`BLOCK`) enforcement across 33 block-capable events, all 4 `ESP_EVENT_MODIFY` types, 46 typed `ESP_<EVENT>_PARAMETERS` decoders, and 33 `ESP_VARIANT_TYPE` property accessors.
+The command parser checks option syntax before dispatch. Commands that require a change to the process token can run in a second instance of the same executable. The parent waits for the worker and reports its result. Commands that query the local environment can run without a WESP connection.
 
-## Module Layout and Build Configuration
+A direct command normally owns its session until the command ends. A service can retain a connection between requests. An explicit client GUID lets an operation address an existing registration. The [service protocol](#service-protocol) carries command options between processes. WESP uses a separate [Filter Manager protocol](wesp_filter_communication.md) between the DLL and the driver.
 
-### Source Tree Organization
+### Build outputs and tests
 
-The `esptool/` directory separates CLI dispatch, WESP ABI tables, IPC transport, XML parsing, process protection, same-image worker launching, and host unit tests into discrete namespaces:
+The [solution](../esptool/esptool.sln) produces `esptool.exe` and `esptool_tests.exe` in the same configuration directory. The [build instructions](../README.md#build-and-run-the-unit-tests) give the commands for both configurations.
 
-| Directory or Project | Primary Files | Responsibility |
-|---|---|---|
-| `esptool/src/` | `main.cpp` | `wmain` entry point, `ParseOptions`, `Log` setup, `UniqueComApartment` (`COINIT_MULTITHREADED`), and `DispatchCommand` call. |
-| `esptool/src/cli/` | `Options.h/.cpp`, `Commands.h/.cpp` | Flag and positional parser, `TrustPlan` and retail MVI gate evaluators, `CommandEnvironment` dependency-injection seam, 34 direct CLI commands, 25 `ipc` client subcommands, and `--json` envelope output. |
-| `esptool/src/esp/` | `EspExports.inc`, `EspApi.h/.cpp`, `EspCall.h`, `EspCatalog.h`, `EspCore.h`, `EspTypes.h`, `EspMemoryView.h`, `PhntUser.h`, `EspEventIds.h`, `EspEventConfigAbi.h`, `EspIoConfigAbi.h`, `EspEventSchema.h`, `EspFilterAbi.h`, `EspFilterSchema.h`, `EspFilterAttach.h`, `EspComparandEncode.h/.cpp`, `EspFilterBuild.cpp`, `EspRuleAbi.h`, `EspRuleInstall.cpp`, `EspNotifyAbi.h`, `EspNotifyDecode.h`, `EspNotifyFormat.h/.cpp`, `EspPropertyDecode.h/.cpp`, `EspRefAbi.h`, `EspRefs.cpp`, `EspNtPath.h/.cpp`, `EspSession.h/.cpp`, `EspExercise.h/.cpp`, `EspStatus.h/.cpp` | Dynamic `espclient.dll` loader (120 PE exports, maximum arity 5), 47-event `EventSchema`, 143-property `PropertySchema`, 18-comparand encoder, native `Action 1..9` and `EventModify 1..4` compiler, 46-event notification decoder, 33-variant property decoder, 21-export reference/collection/context manager, and collision-free export exerciser. |
-| `esptool/src/model/` | `RuleDocument.h`, `RuleParser.h/.cpp` | AST definitions and `XmlLite` (`IXmlReader`) parser for `<esptool>` XML documents with structural, numeric, and symbolic validation. |
-| `esptool/src/ppl/` | `Protection.h/.cpp`, `TokenAttribute.h/.cpp`, `ProtectedService.h/.cpp` | `PS_PROTECTION` AM-PPL checks, Code Integrity and Secure Boot queries, `.9818+` IFEO `WespPermissions` inspection and tagging, `WESP_CLAIMS_V1` token attribute stamping and bounds-checked decoding, and `ProtectedService` SCM/foreground host. |
-| `esptool/src/ipc/` | `PipeChannel.h/.cpp` | Framed request/response codec (25 `RequestKind` opcodes, structured wire v2 options with v1 decode backward compatibility), hardened byte-mode `PipeServer` (12 standby instances, `TokenUser` SDDL DACL), and `PipeClient`. |
-| `esptool/src/process/` | `SameImage.h/.cpp` | Win32 command-line tokenizer, pre-`--` worker flag splicer, deduplicated `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` builder, and `CreateProcessW` worker launcher. |
-| `esptool/src/util/` | `JsonWriter.h`, `Log.h/.cpp`, `StrHelpers.h/.cpp`, `UniqueHandle.h`, `UniqueWin.h` | RFC 8259 JSON builder, thread-safe logger, UTF-8/UTF-16 and GUID helpers, and RAII Win32/SCM/Registry/COM wrappers. |
-| `esptool/third_party/doctest/` | `doctest.h` | Single-header `doctest` unit-testing framework compiled into `esptool_tests.exe`. |
-| `esptool/tests/` | `esptool_tests.vcxproj`, `main.cpp`, `TestSupport.h`, 32 `*Test.cpp` suites | Standalone `doctest` binary (230 test cases, 16,348 assertions) testing ABI structs, encoders, decoders, mocked CLI dispatch, 16-thread IPC concurrency, and the 177-file XML rule corpus. |
+The [unit tests](../esptool/tests/) cover command parsing, XML validation, filter and rule layouts, event configuration, and property decoding. They also check pipe encoding, service concurrency, and cleanup on failure. These checks exercise the application contract. Driver admission and rule installation are separate operations.
 
-### Compiler and Linker Configuration
+### Command syntax
 
-Both `esptool/esptool.vcxproj` and `esptool/tests/esptool_tests.vcxproj` target `x64` (`Debug|x64` and `Release|x64`) under Platform Toolset `v143`:
+`esptool.exe <command> [arguments] [options]` selects a direct command. `esptool.exe ipc <command> [arguments] [options]` selects a service request. The syntax examples use square brackets for optional arguments and angle brackets for values.
 
-- **Language and Warnings**: ISO C++20 (`stdcpp20`), `/permissive-` (`ConformanceMode = true`), `/Zc:__cplusplus`, `/utf-8`, Warning Level 4 (`/W4`), and warnings-as-errors (`/WX`).
-- **Hardening and Runtime**: `/SDL` (`SDLCheck = true`), Control Flow Guard (`/guard:cf`), and static CRT linkage (`MultiThreadedDebug` in `Debug`; `MultiThreaded` with `/GL`, `/Gy`, `/Oi`, `/OPT:ICF`, and `/OPT:REF` in `Release`). Retail Artifact Signing and `.9818+` IFEO `WespPermissions` debug process tagging additionally require `/INTEGRITYCHECK` (`IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY`); unsigned development builds omit `/INTEGRITYCHECK` so Windows loads unsigned binaries locally.
-- **System Link Libraries**: `xmllite.lib`, `shlwapi.lib`, `advapi32.lib`, `ole32.lib`, and `ntdll.lib` (`SubSystem = Console`).
-- **Build Output Directories**: Unified paths emit binaries to `esptool\build\bin\<Configuration>\` and intermediates to `esptool\build\obj\<ProjectName>\<Configuration>\`.
+Valued options accept `--option value` or `--option=value`. A bare Boolean option means true. Explicit Boolean values are `true`, `1`, `false`, and `0` after an equals sign. The token `--` ends option parsing. Further tokens are positional arguments. Rule installation, update, and removal commands reject surplus positional arguments, including those after `--`.
 
-## Security Model, Provisioning, and Worker Hop
+Use `--rules` for a direct installation. For `ipc rules`, `ipc monitor`, or `ipc persist-rules`, supply the XML path either positionally or with `--rules`.
 
-Connection admission on `\EspFilterPort` (`wesp.sys` `ClientManager::handle_connect_request`) evaluates token claims, process protection (`PS_PROTECTION`), Code Integrity state (`SystemCodeIntegrityInformation`), and client GUID prefixes.
+Supply each client, queue, or rule selector once. `--guid`, `--queue-guid`, and the rule update lists require nonzero GUIDs. A comma-separated list of rule IDs, properties, or support probes must contain a value in every position. A leading, trailing, or doubled comma makes the entire list invalid.
 
-### WESP_CLAIMS_V1 Token Security Attribute
+| Option | Meaning |
+|---|---|
+| `--help`, `-h` | Show the command and option list. |
+| `--dll <path>` | Select a client DLL instead of relying on the default loader search. |
+| `--log <path>` | Append UTF-8 diagnostics to a file. |
+| `--level <level>` | Select `trace`, `debug`, `info`, `warn`, or `error`. The default is `info`. |
+| `--verbose`, `-v` | Enable debug diagnostics. |
+| `--json` | Request structured output on standard output. |
+| `--pipe <name>` | Select the service pipe. The default is `esptool`. |
+| `--service <name>` | Select the Windows service. The default is `esptool`. |
 
-Production connections inspect the `WESP://Permission` octet-string claim on the caller primary token (`TokenAttribute.h`, `TokenAttribute.cpp`). `SetWespPermission` stamps a 16-byte `WESP_CLAIMS_V1` payload via `NtSetInformationToken(TokenSecurityAttributes)` using `TOKEN_SECURITY_ATTRIBUTE_TYPE_OCTET_STRING` and `Flags = 0x41` (`CLAIM_SECURITY_ATTRIBUTE_NON_INHERITABLE | CLAIM_SECURITY_ATTRIBUTE_SYSTEM`):
+The parser rejects conflicting options before executing the command.
 
-| Offset | Field | Type | Value Contract |
-|---|---|---|---|
-| `+0` | `Version` | `uint32_t` | `1` (claims format version 1). |
-| `+4` | `Permissions` | `uint32_t` | `1` (`restricted` / `monitoring`, Tier 1) or `2` (`full`, Tier 0). Any other value is rejected. |
-| `+8` | `DebugAttributes` | `uint32_t` | `0` when stamped by `esptool`; preserved when read by `DecodeWespPermissionBlob`. |
-| `+12` | `Reserved` | `uint32_t` | `0`. |
+| Option | Conflicts with |
+|---|---|
+| `--no-provision` | `--force-provision`, `--permission` |
+| `--force-provision` | `--permission none` |
+| `--no-hop` | `--force-hop` |
+| `--expect-zero` | `--allow-zero` |
+| `--context-set` | `--context-remove` |
 
-`DecodeWespPermissionBlob` parses `NtQueryInformationToken(TokenSecurityAttributes)` buffers by walking the typed `TOKEN_SECURITY_ATTRIBUTES_INFORMATION` (16 bytes), `TOKEN_SECURITY_ATTRIBUTE_V1` (40 bytes), and `TOKEN_SECURITY_ATTRIBUTE_OCTET_STRING_VALUE` (16 bytes) headers with bounds checks before reading `WESP_CLAIMS_V1`, avoiding heuristic buffer scans.
+### Results and exit codes
 
-### Antimalware PPL and Retail MVI ClientId Gate
+| Code | Meaning | Examples |
+|---:|---|---|
+| 0 | Success | Help, completed command, or a monitor result that meets its count condition |
+| 1 | Runtime failure | Registration failure, permission failure, pipe failure, or unmet monitor condition |
+| 2 | Usage or load error | Invalid option, missing input, malformed rule document, unknown export, or DLL load failure |
 
-`QueryCurrentProcess` (`Protection.h`, `Protection.cpp`) queries `NtQueryInformationProcess(ProcessProtectionInformation)` (information class `61`), and `IsAntimalwarePpl` checks Antimalware Protected Process Light (AM-PPL) with the exact kernel mask `(level & 0xF7) == 0x31`. Masking out the audit bit (`0x08`) admits both production `Antimalware-ProtectedLight` (`0x31`) and audit-mode AM-PPL (`0x39`), while rejecting `0x00`, `Antimalware-Protected` (`0x32`), and non-Antimalware signers (`STATUS_ACCESS_DENIED`, `0xC0000022`).
-
-When test signing is inactive, `ValidateRetailMviGate` (`Options.cpp`) enforces the retail `wesp.sys` (`ClientManager::handle_connect_request`) invariant `(ClientId.Data1 == 0x4D564900) == (Permissions == 2)` across `--guid`, `--mvi-guid[=<guid>]`, `<client guid="..."/>` in `--rules`, and default generated GUIDs:
-
-- Effective `Permissions == 2` (`full` / Tier 0) requires `ClientId.Data1 == 0x4D564900` (`'MVI\0'`), supplied via `--mvi-guid` (which generates a `CoCreateGuid` UUID with `Data1` set to `0x4D564900`), `--mvi-guid=<guid>`, `--guid`, or `<client guid="{4D564900-...}"/>`.
-- Effective `Permissions != 2` (`restricted` / `monitoring` or unattributed) forbids `ClientId.Data1 == 0x4D564900`. The `0x4D564900` prefix acts only as a `ClientId.Data1` discriminator and is not written into `WESP://Permission`.
-
-### Test-Signing Fallback and Conditional SeTcbPrivilege Gate
-
-`QueryCodeIntegrity` queries `NtQuerySystemInformation(SystemCodeIntegrityInformation)` (information class `103`), reading `CODEINTEGRITY_OPTION_ENABLED` (`0x01`), `CODEINTEGRITY_OPTION_TESTSIGN` (`0x02`), and `HvciKmciEnabled` (`0x400`). When `testsigning` is active on a non-PPL process and neither `--force-provision`, `--no-auto-provision`, nor an explicit `--permission` is set, `EvaluateTrustPlan` selects automatic unprovisioned mode. If the caller token already carries a stale `WESP://Permission` claim under `testsigning` on a non-PPL process, `EvaluateTrustPlan` schedules claim removal so the worker clears the claim before connecting.
-
-`PrepareThisProcess` and `HopToWorker` (`Commands.cpp`) gate `ppl::RequireSystemWithTcb` on actual token security attribute mutation (clearing a stale claim, stamping a requested claim, `--clear-attribute`, `token set`, or `token clear`). Invocations that require no token mutation (automatic unprovisioned test-signing runs, `--no-provision`, `--permission none`, `--no-elevate`, or tokens that already carry the exact target `WESP://Permission` value) execute directly under the active process token without requiring `NT AUTHORITY\SYSTEM` or `SeTcbPrivilege`.
-
-### IFEO WespPermissions Inspection and Debug Tagging
-
-`Protection.h` and `Protection.cpp` implement inspection and configuration for the October 2026 (`10D`, builds `26200.9818+` and `26300.9818+`) debug process-tagging registry interface at `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\<Exe>\WespPermissions`:
-
-- **Target Validation**: `IsValidIfeoImageName` accepts only bare executable filenames (1..255 characters, rejecting `\`, `/`, `:`, `.`, `..`, and embedded NULs).
-- **Tag Mutation (`ApplyIfeoTag`)**: Accepts `<exe>:<1|2|restricted|monitoring|full|clear>` via standalone `ifeo-tag` or `--ifeo-tag` on `status` and `trust`. Setting `1` or `2` writes `WespPermissions` (`REG_DWORD`). Specifying `clear` deletes `WespPermissions` and removes the `<Exe>` subkey only when `RegQueryInfoKeyW` reports no remaining values or subkeys.
-- **Build Compatibility Diagnostics (`OsVersionState::SupportsIfeoWespPermissions`)**: Reports `true` on `26200.9818+`, `26300.9818+`, and builds `> 29712` (noting runtime gates `SecureBoot=off`, `testsigning=on`, `/INTEGRITYCHECK` on the executable, and `HVCI=off`). On Canary Build `29712`, `CompatibilityNote()` reports that `29712` predates the `.9818` `PspReadWespPermissionsFromIFEO` kernel consumer and directs operators to `SYSTEM` + `SeTcbPrivilege` token stamping or `--no-provision` under `TESTSIGNING`.
-
-### Same-Image Worker Hop and Handle Deduplication
-
-When the evaluated trust plan requires a child worker (token mutation required or `--force-hop` specified, and neither `--worker`, `--no-hop`, nor `--no-elevate` is set), `process::LaunchWorker` (`SameImage.cpp`) spawns a child `esptool.exe` process to isolate primary-token mutations:
-
-- **Pre-`--` Worker Flag Splicing**: `TokenizeWin32CommandLine` and `SpliceWorkerCommandLine` parse raw Win32 command lines using standard `2n` and `2n+1` backslash-before-quote rules (preserving exact quoting on post-`--` tokens), while `BuildWorkerArguments` operates on tokenized CLI arguments. Both paths strip prior worker/hop flags (`--worker`, `--no-elevate`, `--force-hop`, `--worker-stage`) and insert `--worker-stage worker`, `--no-elevate`, and effective provisioning flags (`--no-provision`, `--clear-attribute`, `--no-auto-provision`, `--force-provision`) before any unquoted `--` end-of-options marker, re-emitting post-`--` positional arguments verbatim.
-- **Deduplicated `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`**: `CollectUniqueStdHandles` probes `STD_INPUT_HANDLE`, `STD_OUTPUT_HANDLE`, and `STD_ERROR_HANDLE` with `GetHandleInformation`, skips invalid or non-kernel pseudo-handles, enables `HANDLE_FLAG_INHERIT` on valid handles, and deduplicates identical `HANDLE` values. Redirected invocations such as `2>&1` (where stdout and stderr share one handle) therefore avoid `ERROR_INVALID_PARAMETER` (`87`) from `UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_HANDLE_LIST)`. In Session 0 contexts where restricted console handles reject inheritance, `LaunchWorker` retries with `bInheritHandles = FALSE` so unrelated parent handles are not inherited.
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Caller as Operator / Automation
-    participant Parent as esptool.exe (Parent)
-    participant Worker as esptool.exe (--worker-stage worker)
-    participant Driver as wesp.sys (\EspFilterPort)
-
-    Caller->>Parent: esptool <command> [options] [-- literals]
-    Parent->>Parent: ValidateUsageBeforeHop (Exit 2 on Bad Args/XML)
-    Parent->>Parent: QueryProvisioningContext + EvaluateTrustPlan + ValidateRetailMviGate
-    alt Token Mutation Needed OR --force-hop
-        Parent->>Parent: RequireSystemWithTcb (When Mutating Token)
-        Parent->>Worker: CreateProcessW (Pre-'--' Spliced Flags + Deduplicated HANDLE_LIST)
-        Worker->>Worker: PrepareThisProcess (SetWespPermission / DeleteWespPermission)
-        Worker->>Driver: EspRegisterClient + EspConnectClient
-        Driver-->>Worker: S_OK
-        Worker-->>Parent: Exit Code (0 / 1 / 2)
-        Parent-->>Caller: Propagate Exit Code
-    else In-Process Execution (No Token Mutation Needed or --no-hop)
-        Parent->>Driver: EspRegisterClient + EspConnectClient
-        Driver-->>Parent: S_OK
-        Parent-->>Caller: Exit Code (0 / 1 / 2)
-    end
-```
-
-## CLI Dispatch, Exit Contract, and JSON Envelopes
-
-### Process Exit Code Contract
-
-Every `esptool` invocation (except `call-one --raw-exit`, which returns the raw 32-bit `HRESULT` for per-export child fault classification) terminates with one of three exit codes defined in `Commands.h`:
-
-| Meaning | Exit Code | Condition |
-|---|---|---|
-| Success | `0` | Command succeeded (`--help` and `-h` also return `0`; `monitor` returns `0` when at least one notification arrives by default, when no notifications arrive under `--expect-zero`, or unconditionally after a clean pump under `--allow-zero`). |
-| Runtime Error | `1` | Runtime failure: privilege or token-mutation failure, `\EspFilterPort` registration or connection error, kernel rule refusal or partial install, `monitor` notification expectation mismatch (no events by default, or any event under `--expect-zero`), IPC transport error, failing `HRESULT` on `call-one`, or SEH fault during `exercise`. |
-| Invalid Arguments / Load Error | `2` | Usage or load failure: unknown command or flag, invalid boolean `--flag=<value>` (only `true`, `1`, `false`, or `0` accepted), mutually exclusive flag combinations, malformed GUID or `--state-callback` spec, retail MVI gate mismatch, missing or malformed `--rules` XML document, unknown export name on `call-one` or `ipc call-one`, or `espclient.dll` load failure. |
-
-The parser rejects five mutually exclusive flag combinations with exit `2`: `--no-provision` with `--force-provision` or `--permission`; `--force-provision` with `--permission none`; `--no-hop` with `--force-hop`; `--expect-zero` with `--allow-zero`; and `--context-set` with `--context-remove`.
-
-`DispatchCommand` runs `ValidateUsageBeforeHop` before calling `QueryProvisioningContext` or `HopToWorker`, ensuring static argument and XML validation errors always exit `2` in the parent process without spawning a child worker.
-
-### CommandEnvironment Dependency-Injection Seam
-
-`cli::CommandEnvironment` (`src/cli/Commands.h`) decouples command dispatch from host process state, Win32 worker creation, and `espclient.dll` loading through seven optional `std::function` hooks (default-constructed members route to production implementations via `cli::Dispatch`):
-
-| Hook | Production Target | Purpose |
-|---|---|---|
-| `provisioning_probe` | `QueryProvisioningContext()` | Supplies synthetic `SYSTEM`, `SeTcbPrivilege`, AM-PPL, Code Integrity test-signing, and `WESP://Permission` snapshots. |
-| `launch_worker` | `process::LaunchWorker` | Intercepts parent-to-worker hops for offline dispatch tests. |
-| `esp_api_factory` | `esp::EspApi::Load` | Supplies an in-memory `esp::EspApi` populated via `EspApi::BindExport` without calling `LoadLibraryExW`. |
-| `prepare_process` | `PrepareThisProcess` | Overrides token-claim stamping and clearing. |
-| `require_tcb` | `ppl::RequireSystemWithTcb` | Overrides the `SYSTEM` + `SeTcbPrivilege` gate during offline tests. |
-| `service_foreground` / `service_foreground_timed` | `ppl::RunForeground` (3-arg and 4-arg overloads) | Overrides untimed and `--duration <ms>`-timed foreground service loops to test pipe-name, DLL-path, provisioning, and timeout forwarding without blocking. |
-
-### RFC 8259 JsonWriter Envelopes
-
-Passing `--json` suppresses human-oriented `stdout` tables and emits a single RFC 8259 JSON object built by `JsonWriter` (`src/util/JsonWriter.h`):
+`call-one --raw-exit` returns the full 32-bit result instead of the command exit code. The ordinary JSON envelope separates command success from the operation-specific data. The following example shows the envelope with an empty data object.
 
 ```json
 {
-  "ok": true,
-  "command": "status",
-  "hresult": "0x00000000",
-  "data": {}
+	"ok": true,
+	"command": "status",
+	"hresult": "0x00000000",
+	"data": {}
 }
 ```
 
-`JsonWriter::AppendEscapedStringContent` escapes `"`, `\`, `\b`, `\f`, `\n`, `\r`, `\t`, and all remaining control bytes (`0x00..0x1F` as `\u00xx`). It validates 2-byte, 3-byte, and 4-byte UTF-8 sequences per RFC 3629 (rejecting UTF-16 surrogates `0xED 0xA0..0xBF` and code points above `U+10FFFF`) and replaces ill-formed byte sequences with `\ufffd` (`U+FFFD`). Diagnostic log lines remain on `stderr` or the `--log <path>` UTF-8 file so `stdout` parses under strict JSON decoders (`json.loads` and `ConvertFrom-Json`).
+The `hresult` field is a hexadecimal string. Command errors can include `data.error`. `--help --json` returns the help text in `data.usage`. A command can return several API results under `data`. The outer status describes the command as a whole.
 
-Exit `2` errors (option parse failures, usage errors, invalid `--level` or unreadable `--log`, bad `--dll` loads, missing or malformed `--rules` files, and unknown exports) as well as runtime privilege and IPC pipe errors emit RFC 8259 error envelopes (`"ok": false` with `"error"` inside `"data"`, plus `"usage"` when no command is specified). Passing `--help --json` emits an `"ok": true` envelope (`"command": "help"`) containing the CLI help text under `data.usage` and exits `0`.
+## Inspection commands
 
-## Complete Command Reference
+### exports
 
-`esptool` exposes 34 direct CLI commands (26 single-verb commands plus `ppl status`, `token status|set|clear`, and `service install|uninstall|run|foreground`) and 25 structured `ipc <subcmd>` opcodes (59 total CLI entry points). Both `--flag value` and `--flag=value` syntax are accepted on all valued options, boolean flags accept bare `--flag` (`true`) or `--flag=true|1|false|0` (rejecting any other value with exit `2`), and `--` terminates option parsing so subsequent tokens are recorded as positional arguments.
-
-### System Inspection and Offline Utilities
-
-#### exports
-
-Lists the 121-entry `EspApi` symbol catalog (120 PE exports plus `_DllMainCRTStartup`, marked as a non-PE entry), resolves each PE export with `GetProcAddress`, and prints arity and resolution counts.
-
-- **Syntax**: `esptool.exe exports [--dll <path>] [--json]`
-- **Worker Hop**: No.
-- **APIs Invoked**: `LoadLibraryExW`, `GetProcAddress`.
-- **Output Anatomy**:
-  ```text
-  ------------------------------------------------------------
-  export                                       arity  resolved
-  _DllMainCRTStartup                           3      no
-  EspAllocateEventNotification                 0      yes
-  ...
-  EspRegisterClient                            1      yes
-  EspUpdateRules                               4      yes
-  ------------------------------------------------------------
-  resolved 120 of 120
-  missing 0:
-  ```
-
-#### status
-
-Displays the loaded `espclient.dll` path, resolved PE export count (120 of 120), caller account (`SYSTEM` or `not-SYSTEM`), elevation, `SeTcbPrivilege` state, `PS_PROTECTION` level, `WESP://Permission` (`WESP_CLAIMS_V1`) token state, Code Integrity options (`testsigning`, `ci`, `hvci`), Secure Boot state, and IFEO `WespPermissions` state plus OS build compatibility note. Accepts optional `--ifeo-tag <exe>:<1|2|clear>` before capturing the snapshot.
-
-- **Syntax**: `esptool.exe status [--dll <path>] [--ifeo-tag <exe>:<1|2|clear>] [--json]`
-- **Worker Hop**: No.
-- **Output Anatomy**:
-  ```text
-  dll: C:\Windows\System32\espclient.dll
-  resolved 120 of 120
-  account: SYSTEM
-  elevated: yes
-  tcb: enabled
-  protection: 0x00 (None, None, audit=0)
-  attribute: absent (query 0xC0000225)
-  codeintegrity: options=0x00000403 testsigning=on ci=on hvci=on
-  secureboot: off
-  ifeo-wesp: absent (image=esptool.exe)
-  ifeo-note: build 29712.1013 predates .9818 IFEO WespPermissions kernel consumer (PspReadWespPermissionsFromIFEO) and HVCI (0x400) is active; use SYSTEM + SeTcbPrivilege token stamping or --no-provision under TESTSIGNING
-  ```
-
-#### capabilities
-
-Connects a client session and queries `EspGetEventCapabilities(Client, EventType, &Capabilities)` across all 46 active sparse event types (or a single event selected by numeric ID or symbolic name via `--event`), decoding capability bits `0x01` (`MONITOR`), `0x02` (`BLOCK`), `0x04` (`ALLOW`), `0x08` (`NOTIFY_ON_COMPLETION`), and `0x10` (`MODIFY`).
-
-- **Syntax**: `esptool.exe capabilities [--event <id|name>] [--json]`
-- **Worker Hop**: Eligible when token mutation is required.
-- **APIs Invoked**: `EspRegisterClient`, `EspConnectClient`, `EspGetEventCapabilities`, `EspDisconnectClient`, `EspUnregisterClient`.
-- **Output Anatomy**:
-  ```text
-  capability 1000 ProcessCreate                    0x03 MONITOR|BLOCK
-  capability 2000 FoCreate                         0x1B MONITOR|BLOCK|NOTIFY_ON_COMPLETION|MODIFY
-  capability 3007 FsQueryOpenFile                  0x19 MONITOR|NOTIFY_ON_COMPLETION|MODIFY
-  capability 9000 BootLoadDriver                   0x07 MONITOR|BLOCK|ALLOW
-  ```
-
-#### match-pattern
-
-Evaluates `EspStringMatchesPattern` offline without opening an `\EspFilterPort` session. Initializes 16-byte `ESP_UNICODE_STRING` inputs via `EspInitUnicodeString` while normalizing zero-length strings to `{0, 0, 0, nullptr}` and zeroing padding bytes `+2..+7` (avoiding `EspStringMatchesPattern` / `EspRsStringMatchesPattern` `0x80070057` rejection on empty strings).
-
-WESP pattern matching (`EspRsStringMatchesPattern` in `espclient.dll`) is case-sensitive by default and supports `*` (unbounded wildcard), `*{N}` (bounded path-separator wildcard matching substrings crossing at most `N` [`0..65535`] path separators `\` or `/`), `?` (single-character wildcard), and `|` as a literal escape prefix (`|*`, `|?`, `||`), not regex alternation. Passing `--ignore-case` lowercases both pattern and input under `LOCALE_NAME_INVARIANT` via `LCMapStringEx` prior to evaluation.
-
-- **Syntax**: `esptool.exe match-pattern --pattern <wesp_glob> --input <text> [--ignore-case] [--json]`
-- **Worker Hop**: No.
-- **APIs Invoked**: `EspInitUnicodeString`, `EspStringMatchesPattern`.
-- **Output Anatomy**: `matched=true` or `matched=false`.
-
-### Session, Client, and Queue Lifecycle
-
-#### connect
-
-Registers a client identity (default random GUID, or explicit `--guid` / `--mvi-guid`, `--client-name`, `--altitude`), connects to `\EspFilterPort`, creates an asynchronous event queue, connects a notification callback, allocates and arms one notification buffer, and tears down cleanly in reverse order.
-
-- **Syntax**: `esptool.exe connect [--client-name <name>] [--altitude <alt>] [--guid <guid>] [--mvi-guid[=<guid>]] [--queue-guid <guid>] [--max-workers <n>] [--queue-buffers <1..1024>] [--json]`
-- **Worker Hop**: Eligible when token mutation is required.
-- **APIs Invoked**: `EspRegisterClient`, `EspConnectClient`, `EspCreateEventQueue`, `EspConnectEventQueueWithCallback`, `EspAllocateEventNotification`, `EspArmEventNotification`, `EspDisconnectEventQueue`, `EspCloseEventQueue`, `EspFreeEventNotification`, `EspDisconnectClient`, `EspUnregisterClient`.
-
-#### clients
-
-Enumerates registered client GUIDs via `EspEnumerateRegisteredClients` (default) or active connected clients only via `--connected` (`EspEnumerateConnectedClients`). When `--descriptor` or `--guid <guid>` is supplied, calls `EspQueryClientDescriptor` for each GUID and prints `name` and `altitude`, releasing returned buffers through `UniqueEspBuffer` (`EspFreeMemory`).
-
-- **Syntax**: `esptool.exe clients [--connected] [--descriptor] [--guid <guid>] [--json]`
-- **Worker Hop**: Eligible when token mutation is required.
-- **APIs Invoked**: `EspEnumerateRegisteredClients`, `EspEnumerateConnectedClients`, `EspQueryClientDescriptor`, `EspFreeMemory`.
-- **Output Anatomy**:
-  ```text
-  connected-clients 1
-  client {391d246d-f7bc-dd43-894a-0ab429fa8dad} name="esptool-service" altitude="462180"
-  ```
-
-#### queues
-
-Enumerates event queue GUIDs via `EspEnumerateEventQueueIds` across queue lifetimes `1..3` (`1 = CLIENT_SESSION`, `2 = BOOT_SESSION`, `3 = PERSISTED`), or a single lifetime when `--lifetime <1..3>` is set. Passing `--guid <client-guid>` (or `--rules <xml>` containing `<client guid="..."/>`) reattaches via `ConnectExisting` without unregistering the client on disconnect. Passing `--clear-queue` opens each enumerated queue (or creates and clears a fresh queue when unattached) and invokes `EspClearEventQueue`.
-
-- **Syntax**: `esptool.exe queues [--guid <client-guid>] [--queue-guid <guid>] [--lifetime <1..3>] [--clear-queue] [--json]`
-- **Worker Hop**: Eligible when token mutation is required.
-- **APIs Invoked**: `EspConnectClient`, `EspEnumerateEventQueueIds`, `EspOpenEventQueue`, `EspClearEventQueue`, `EspCloseEventQueue`, `EspFreeMemory`.
-
-#### open-queue
-
-Opens an event queue by GUID via `EspOpenEventQueue`. When invoked with `<queue-guid>` or `--guid <client-guid>`, reattaches or connects a client session, opens the target queue (or discovers the first enumerated queue across lifetimes `1..3`), optionally runs `EspClearEventQueue` (`--clear-queue`), and closes the handle. Without arguments, runs a two-session probe that creates a queue on session 1, reads its GUID via `EspGetEventQueueId`, and opens that GUID via `EspOpenEventQueue`.
-
-- **Syntax**: `esptool.exe open-queue [<queue-guid>] [--queue-guid <guid>] [--guid <client-guid>] [--lifetime <1..3>] [--clear-queue] [--json]`
-- **Worker Hop**: Eligible when token mutation is required.
-- **APIs Invoked**: `EspCreateEventQueue`, `EspGetEventQueueId`, `EspEnumerateEventQueueIds`, `EspOpenEventQueue`, `EspClearEventQueue`, `EspCloseEventQueue`.
-
-#### unregister
-
-Unregisters one client GUID (`--guid <guid>`) or all disconnected client registrations (`--all`) via `EspUnregisterClient`. Connected clients holding open port handles return `0x8007139F` (`ERROR_INVALID_STATE`) and remain active.
-
-- **Syntax**: `esptool.exe unregister (--guid <guid> | --all) [--json]`
-- **Worker Hop**: Eligible when token mutation is required.
-- **APIs Invoked**: `EspEnumerateRegisteredClients`, `EspUnregisterClient`, `EspFreeMemory`.
-
-### Rule Deployment and Telemetry Management
-
-#### rules
-
-Parses an `<esptool>` XML document, opens or reattaches a client session, ensures an event queue with escalated lifetime (`DocumentRequiredQueueLifetime`) when any rule requires telemetry, compiles collections, filters, modifications, bindings, and context writes, and submits top-level rules via `EspCreateRule` and `EspUpdateRules`.
-
-When `--guid`, `--add-or-replace`, or `--replace-all` matches an existing client GUID, `esptool` reattaches instead of registering a new client. If both `--guid` and `--queue-guid` are supplied on reattach, `esptool` tries `EspOpenEventQueue` first to reuse an existing persisted or boot queue and falls back to `EspCreateEventQueue` only on `ERROR_NOT_FOUND` (`0x80070490`). Direct rule-ID mutations also work without `--rules` when `--guid <client-guid>` is paired with `--remove-rule`, `--enable-rule`, or `--disable-rule`.
-
-- **Syntax**: `esptool.exe rules --rules <path.xml> [--add-or-replace] [--replace-all] [--duration <ms>] [--max <count>] [--iocp] [--queue-guid <guid>] [--max-workers <n>] [--queue-buffers <1..1024>] [--state-callback <mem[:rec]>] [--clear-queue] [--fresh] [--guid <guid>] [--json]`
-- **Worker Hop**: Eligible when token mutation is required.
-- **Key Options**:
-  - `--add-or-replace`: Submits rules with `ESP_RULE_UPDATE_TYPE_ADD_OR_REPLACE` (`UpdateType = 2`) instead of `ADD` (`1`) and skips the initial `EspRemoveAllRulesForClient` call.
-  - `--replace-all`: Passes `ESP_RULE_UPDATE_FLAGS_REMOVE_ALL_EXISTING` (`0x1`) on the first committed `EspUpdateRules` batch to atomically replace prior client rules.
-  - `--duration <ms>`: Holds the session active for `<ms>` milliseconds, pumping notifications when queue-backed rules are present or sleeping while in-path `BLOCK` / `MODIFY` rules intercept operations.
-  - `--iocp`: Pumps notifications via `EspConnectEventQueueWithIocp(Queue, MaxWorkerThreadCount, &IocpHandle)` and `GetQueuedCompletionStatus`.
-  - `--queue-guid <guid>`, `--max-workers <n>`, `--queue-buffers <1..1024>`: Supply an explicit `ESP_EVENT_QUEUE_DESCRIPTOR.Id`, set `MaxWorkerThreadCount` (`0` = core count, `1` = serial callback delivery) on callback/IOCP connection, and pre-arm `1..1024` concurrent notification buffers (`EspSession::ArmNotifications`).
-  - `--state-callback <mem[:rec]>`: Registers `EspSetEventQueueStateChangeCallback` with memory threshold `<mem>` (`1..99`) and recovery threshold `<rec>` (`1..98` with `<rec> < <mem>`; single-value shorthand requires `2..99` and defaults to `mem / 2`), matching `wesp.sys` Connect Opcode `6` validation bounds.
-  - `--fresh`: Unregisters leftover disconnected clients (including clients with persisted rules when `--fresh` is explicit) before connecting.
-  - `--enforce-compat` / `--bypass-eventtype`: Deprecated compatibility no-op flags; stock `espclient.dll` natively supports `Action = 5` (`BLOCK`) with `EventModify.Type = 0`.
-
-#### persist-rules
-
-Installs an `<esptool>` XML document with persisted rule lifetime (`ESP_RULE_LIFETIME_PERSISTED = 3`, preserving explicit `PERSISTED_EARLY_BOOT = 4` rules). It checks effective Tier 0 (`full`) capability up front, creates a `PERSISTED` (`Lifetime = 3`) event queue when any rule requires notifications, suppresses `EspUnregisterClient` on disconnect so rules and client state survive process exit, and confirms installed counts via `EspEnumerateRuleIds` across lifetimes `3` and `4`.
-
-- **Syntax**: `esptool.exe persist-rules --rules <path.xml> [--add-or-replace] [--replace-all] [--fresh] [--guid <guid>] [--json]`
-- **Worker Hop**: Eligible when token mutation is required.
-
-#### enum-rules
-
-Enumerates top-level rule GUIDs and counts for a connected or reattached (`--guid <client-guid>`) client via `EspEnumerateAllRulesForClient` (which returns a flat array of top-level rule GUIDs, excluding child subrules) and per-lifetime `EspEnumerateRuleIds` across lifetimes `1..4` (`1 = CLIENT_SESSION`, `2 = BOOT_SESSION`, `3 = PERSISTED`, `4 = PERSISTED_EARLY_BOOT`), or a single lifetime when `--lifetime <1..4>` is specified.
-
-- **Syntax**: `esptool.exe enum-rules [--guid <client-guid>] [--lifetime <1..4>] [--json]`
-- **Worker Hop**: Eligible when token mutation is required.
-
-#### remove-rules
-
-Removes rules for a connected or reattached (`--guid <client-guid>`) client: calls `EspRemoveAllRulesForClient` by default (or `--all-client`), calls `EspRemoveRulesForClient(Client, Lifetime)` when `--lifetime <1..4>` is specified, or removes specific comma-separated rule GUIDs via `EspUpdateRules` (`UpdateType = 3`, `ESP_RULE_UPDATE_TYPE_REMOVE`) when `--rule-id <guid[,...]>` or `--remove-rule <guid[,...]>` is passed.
-
-- **Syntax**: `esptool.exe remove-rules [--guid <client-guid>] [--lifetime <1..4>] [--all-client] [--rule-id <guid[,...]>] [--json]`
-- **Worker Hop**: Eligible when token mutation is required.
-
-#### enable-rule, disable-rule, and delete-rule
-
-Reattach to an existing client (`--guid <client-guid>`, preserving client registration on disconnect) and submit 24-byte `ESP_RULE_UPDATE_ENTRY` arrays containing 16-byte rule GUIDs at offset `+8` to `EspUpdateRules`.
-
-- **Syntax**:
-  - `esptool.exe enable-rule --guid <client-guid> --rule-id <guid[,...]> [--json]`: Submits `ESP_RULE_UPDATE_TYPE_ENABLE` (`UpdateType = 4`), clearing `ESP_RULE_FLAGS_DISABLED` (`0x1`) on installed rules.
-  - `esptool.exe disable-rule --guid <client-guid> --rule-id <guid[,...]> [--json]`: Submits `ESP_RULE_UPDATE_TYPE_DISABLE` (`UpdateType = 5`), suspending evaluation of installed rules without removing them.
-  - `esptool.exe delete-rule --guid <client-guid> --rule-id <guid[,...]> [--json]`: Submits `ESP_RULE_UPDATE_TYPE_REMOVE` (`UpdateType = 3`), deleting individual rules by GUID without tearing down sibling rules.
-- **Worker Hop**: Eligible when token mutation is required.
-
-#### monitor
-
-Installs an `<esptool>` XML document (reusing the same `--guid` + `--queue-guid` queue-reattach behavior as `rules`) and pumps notifications via callback (`EspConnectEventQueueWithCallback`) or IOCP (`--iocp`, `EspConnectEventQueueWithIocp`) until `--duration <ms>` (default 5000) elapses or `--max <count>` (default 10) notifications arrive.
-
-For each event, `monitor` executes any attached `<query>` recipes via `QueryFromNotification`, completes and rearms the notification buffer, and reports per-rule hit tallies (`rule-hits` in plain text, `by_rule` in `--json`). By default, `monitor` exits `0` when at least one notification arrives and `1` on timeout with no events; `--expect-zero` inverts this condition, while `--allow-zero` exits `0` regardless of notification count (the two flags are mutually exclusive).
-
-- **Syntax**: `esptool.exe monitor --rules <path.xml> [--guid <guid>] [--duration <ms>] [--max <count>] [--expect-zero | --allow-zero] [--iocp] [--queue-guid <guid>] [--max-workers <n>] [--queue-buffers <1..1024>] [--state-callback <mem[:rec]>] [--fresh] [--json]`
-- **Worker Hop**: Eligible when token mutation is required.
-- **Output Anatomy**:
-  ```text
-  [INFO ] monitor: rules installed, pumping
-  [INFO ] notification 1 id=14 ver=1 action=1 flags=0x0 event=1000(ProcessCreate) pid=4812 tid=5104 name=\Device\HarddiskVolume4\Windows\System32\notepad.exe
-    param[OriginalCommandLine]: "C:\Windows\System32\notepad.exe"
-    prop[Process:6] (Pid, role=target_process, type=UINT32): 4812 (0x12CC)
-    prop[Process:20] (ImageFileNtPath, role=target_process, type=UNICODE_STRING): \Device\HarddiskVolume4\Windows\System32\notepad.exe
-    prop[Process:1] (CommandLine, role=target_process, type=UNICODE_STRING): "C:\Windows\System32\notepad.exe"
-    prop[Process:2] (CreateTime, role=target_process, type=FILETIME): 2026-11-29T19:14:02.4182910Z (134089172424182910)
-  [INFO ] notification pump received 1
-  received 1 notifications
-  rule-hits {70200001-0000-4000-8000-000000000001} name="proc-create-monitor" event=1000 hits=1
-  ```
-
-### Object References, Property Queries, Collections, and Context Keys
-
-WESP exposes 21 object reference and view exports plus 15 property-query exports. `esptool` wraps reference handles in RAII `ObjectReference` wrappers (`EspSession.h`, `EspRefAbi.h`, `EspRefs.cpp`), unwraps `ESP_EVENT_OBJECT` views via `EspGetEventObjectFromReference`, inspects 14 `EspEventObjectType` codes (`1..14`) and 64-bit object IDs, and decodes all 33 `ESP_VARIANT_TYPE` layouts (`EspPropertyDecode.h`).
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Tool as esptool refs / query
-    participant Client as espclient.dll
-    participant Port as \EspFilterPort
-    participant Kernel as wesp.sys (Object Subsystem)
-
-    Tool->>Client: EspRegisterClient + EspConnectClient
-    Tool->>Client: EspCreateProcessReference / EspCreateFileReferenceByPath / EspCreateFileStreamReferenceById
-    Client->>Port: FilterSendMessage (Create Reference)
-    Port->>Kernel: Pin Executive Object and Mint Reference Handle
-    Kernel-->>Client: Opaque ObjectReference Handle
-    Client-->>Tool: ObjectReference (RAII EspCloseEventObjectReference)
-
-    Tool->>Client: EspGetEventObjectFromReference(ReferenceHandle)
-    Client-->>Tool: ESP_EVENT_OBJECT View + EspGetEventObjectType (1..14) + EspGetEventObjectId
-
-    opt Property, Support, Duplicate, or Context Operations
-        Tool->>Client: EspIs*PropertySupported / EspQuery*Properties / EspDuplicateEventObjectReference
-        Client->>Port: FilterSendMessage (Query Properties / Set or Enum Context Keys)
-        Port->>Kernel: Serialize 16B ESP_PROPERTY Headers + Trailing Data Slab
-        Kernel-->>Client: Populated Buffer
-        Client-->>Tool: EspPropertyDecode (33 ESP_VARIANT_TYPE Layouts) + UniqueEspBuffer
-    end
-
-    Tool->>Client: EspCloseEventObjectReference + EspDisconnectClient
+```text
+esptool.exe exports [--dll <path>] [--json]
 ```
 
-#### refs
+Lists the catalog names, argument counts, and resolution results. The summary counts only PE exports. The separate loader entry does not contribute to the expected total of 120.
 
-Creates an `ESP_EVENT_OBJECT_REFERENCE` from natural keys or a live notification, unwraps its `ESP_EVENT_OBJECT` view, and optionally duplicates the reference, probes property support, queries properties, or exercises object context keys.
+### status
 
-- **Syntax**: `esptool.exe refs <kind> [--pid <pid|self>] [--tid <tid|self>] [--path <path>] [--file-id <hex32> --volume <guid>] [--stream <name>] [--name <desktop>] [--event-id <id>] [--properties <list>] [--supported <all|list>] [--duplicate] [--context-set] [--context-remove] [--context-enum] [--context-key <id>] [--context-value <val>] [--context-value-type <int|string|binary>] [--context-op <create|create-or-replace|create-if-not-found|remove|modify>] [--context-transform <add|sub|mul|div|mod|bitand|bitor|bitxor|bitnot>] [--context-lifetime <client-session|boot-session>] [--from-notify [--rules <path>]]`
-- **Worker Hop**: Eligible when token mutation is required.
+**Registry change.** The direct commands `status`, `trust` and `token status` apply `--ifeo-tag` before reporting. The option writes or clears the image setting. Omit it to inspect the setting without changing it.
 
-Standalone constructor kinds cover 13 kinds across 15 standalone `EspCreate*Reference*` exports (the 16th constructor, `EspCreateEventObjectReference`, promotes live notification views via `--from-notify`):
+```text
+esptool.exe status [--dll <path>] [--ifeo-tag <exe>:<1|2|clear>] [--json]
+```
 
-| Standalone Kind | `EspCreate*Reference*` Export(s) |
+Reports the loaded DLL, export resolution, account, elevation, privilege state, process protection, token attribute, Code Integrity, Secure Boot, and image settings. The output describes the current process. `trust` also attempts a client connection.
+
+### capabilities
+
+```text
+esptool.exe capabilities [--event <id|name>] [--json]
+```
+
+Calls `EspGetEventCapabilities` for all 46 active event types or one selected ID or name. The [event matrix](#event-matrix) gives the static masks. The live call operates on a connected client.
+
+### match-pattern
+
+```text
+esptool.exe match-pattern --pattern <wesp_glob> --input <text> [--ignore-case] [--json]
+```
+
+Calls `EspInitUnicodeString` and `EspStringMatchesPattern` without opening a client session. The result is Boolean. Matching is case-sensitive by default. `--ignore-case` applies invariant lowercasing to both strings.
+
+To check whether a wildcard stays within one directory, compare `logs\*{0}.txt` with `logs\*.txt` against `logs\daily\a.txt`. Only the second pattern matches because it can cross a separator. See [string patterns](wesp_rule_engine.md#strings-paths-and-patterns) for wildcard limits and escaping.
+
+## Clients and queues
+
+### connect
+
+```text
+esptool.exe connect [--client-name <name>] [--altitude <alt>] [--guid <guid>] [--mvi-guid[=<guid>]] [--queue-guid <guid>] [--max-workers <n>] [--queue-buffers <1..1024>] [--duration <ms>] [--json]
+```
+
+Registers a client, connects it, creates a queue, and arms callback delivery. A positive `--duration` keeps the session open for the specified number of milliseconds after setup. The command disconnects on exit.
+
+By default, `connect` generates a name beginning with `esptool-conn-` followed by eight hexadecimal digits. The initial altitude ranges from `450000` through `489999`. Without a supplied client GUID, the command generates an identity. [XML client defaults](../rules/README.md#client-settings) apply to rule documents.
+
+A client name and altitude must each contain 1 to 256 UTF-16 code units. A positive numeric altitude that fits an unsigned 32-bit value permits up to **32 registration attempts in total**. On `0x800700B7` each new attempt adds 10 to the altitude. Other errors stop the loop. An altitude outside this numeric form receives one attempt.
+
+### clients
+
+```text
+esptool.exe clients [--connected] [--descriptor] [--guid <guid>] [--json]
+```
+
+Lists registered clients. Use `--connected` to enumerate active connections and `--descriptor` to request names and altitudes. With `--guid`, the command queries that identity's descriptor directly. It skips enumeration even when `--connected` is present.
+
+### queues
+
+> **Clearing can affect multiple queues.** When reattaching to a client, `--clear-queue` attempts to clear every queue enumerated for the selected lifetimes. `--queue-guid` does not narrow this operation.
+
+```text
+esptool.exe queues [--guid <client-guid>] [--rules <path.xml>] [--queue-guid <guid>] [--lifetime <1..3>] [--clear-queue] [--json]
+```
+
+Lists queue IDs by lifetime. Without `--lifetime`, the command checks client session (1), boot session (2), and persisted (3).
+
+- With `--guid`, the command reattaches to the specified client. Otherwise it can use an explicit client GUID from `--rules`. An unsuccessful open during clearing can leave a queue untouched. Inspect the individual steps.
+- Without a client GUID, the command connects a new client. Supplying `--queue-guid` or `--clear-queue` requests queue creation before enumeration. The default creation lifetime is 1.
+
+### open-queue
+
+```text
+esptool.exe open-queue [<queue-guid> | --queue-guid <guid>] [--guid <client-guid>] [--rules <path.xml>] [--lifetime <1..3>] [--clear-queue] [--json]
+```
+
+The direct and IPC commands accept at most one queue GUID. Supply a nonzero GUID either positionally or with `--queue-guid`. Combining the two forms is an argument error. The source of the queue ID determines whether the command opens an existing queue or creates one. As with [queues](#queues), `--guid` takes precedence over a client GUID from `--rules`.
+
+| Input | Direct command behavior |
+| --- | --- |
+| Positional queue GUID | Open that queue. |
+| Client GUID and `--queue-guid` | Reattach to the client and open the specified queue. |
+| Client GUID only | Try the first ID from the first selected lifetime that returns any queues. Stop after this attempt, even if opening or clearing the queue fails. |
+| No client GUID or positional queue GUID | Create a queue. Use `--queue-guid` as its creation ID if supplied. Try to open it from a second session. If that fails, retry from the owner session. |
+
+With only a client GUID, `ipc open-queue` tries the first ID in each selected lifetime until the queue opens and any requested clear succeeds. Specify a queue ID to target a single queue.
+
+In the creation case, `opened=true` can reflect the owner retry. It does not prove cross-session access. With `--clear-queue`, the command requests a clear after opening an existing queue or after creating the test queue. Check the clear result separately.
+
+### unregister
+
+```text
+esptool.exe unregister (--guid <guid> | --all) [--json]
+```
+
+Select one registration with `--guid` or use `--all`. Combining the two is an argument error. An active client must disconnect first. `--all` can remove multiple disconnected registrations and their associated persisted state.
+
+## Rules and monitoring
+
+### validate and plan
+
+```text
+esptool.exe validate --rules <path.xml> [--client-name <name>] [--altitude <alt>] [--guid <guid>] [--json]
+esptool.exe plan --rules <path.xml> [--client-name <name>] [--altitude <alt>] [--guid <guid>] [--queue-guid <guid>] [--clear-queue] [--fresh] [--add-or-replace] [--replace-all] [--json]
+```
+
+Both commands parse the [esptool XML document](#xml-rule-documents) and check the rule construction steps locally. They run before token inspection, worker creation, DLL loading, or registration. Invalid input returns exit code `2`. Use `validate` for a pass or fail check. Use `plan` to inspect the intended installation.
+
+```powershell
+.\esptool\build\bin\Release\esptool.exe plan --rules rules\monitor_process_create.xml --json
+```
+
+The plan shows the client ID, cleanup scope, replacement mode, queue requirements, and collections. Each rule lists its event, action, effective lifetime, targets, and child rules. A generated ID is a placeholder.
+
+Preview with the same identity, update, and queue options as the installation. `--client-name` and a nonempty `--altitude` override the XML settings. The effective name and altitude must each contain 1 to 256 UTF-16 code units after applying the [client defaults](../rules/README.md#client-settings). An explicit `--guid` takes precedence over a valid XML client ID. Omit the client ID for automatic generation. An all-zero client GUID in either input is invalid.
+
+A successful preview cannot establish authorization, prove that referenced objects exist, or predict driver acceptance. It shows the XML lifetimes before any changes made by `persist-rules`.
+
+### Startup cleanup and rule replacement
+
+**Cross-client cleanup requires `--fresh`.** Without it, installing XML leaves unrelated registrations alone. With it, the tool enumerates clients and attempts to unregister them before connecting. The service skips its own active client. Disconnected registrations with persisted rules can be removed. A client GUID limits the installation target but does not limit this cleanup. `--no-provision` controls token changes only.
+
+Before cleanup or rule replacement, the tool checks the document, effective client settings, and any notification query selections. If no rule needs a queue, omit `--clear-queue`, `--queue-guid`, `--state-callback`, `--queue-buffers`, `--max-workers`, and `--iocp`. Even `--max-workers 0` explicitly requests a queue setting. `monitor` and `--from-notify` always require a queue. A live failure after cleanup can still leave changes in place.
+
+**Rule replacement is a separate step.** By default, both direct and service installations remove all rules for the selected client before submitting the XML rules. If installation fails, the client can lose its existing policy.
+
+`--add-or-replace` skips the initial removal and updates incoming rule IDs. `--replace-all` also skips that separate removal. It requests removal of existing rules as part of the first successful update. The tool submits top-level XML rules individually. A document can therefore install only partially.
+
+You can combine `--add-or-replace` with `--replace-all`. The first option selects the operation for each rule. The second changes the first successful update. In JSON, inspect `data.rule_results` for the rule ID, name, event type, lifetime, and HRESULT. `submitted` records an attempted update, `committed` records acceptance, and `verified` records the separate persistence check. Ordinary installation leaves `verified` false. A later failure does not roll back earlier commits.
+
+**Registration cleanup depends on ownership.** When a direct command or a temporary service session creates a registration, it attempts to unregister it on disconnect unless a rule with lifetime 3 or 4 committed. Cleanup still applies after a queue setup failure or a partial installation with only lifetime 1 or 2 commits. Once a persisted rule commits, the registration remains even if a later update or verification fails. Disconnecting a reattached session leaves the existing registration in place.
+
+### rules
+
+```text
+esptool.exe rules --rules <path.xml> [--add-or-replace] [--replace-all] [--duration <ms>] [--max <count>] [--iocp] [--queue-guid <guid>] [--max-workers <n>] [--queue-buffers <1..1024>] [--state-callback <mem[:rec]>] [--clear-queue] [--fresh] [--guid <guid>] [--json]
+```
+
+Reads an [XML rule document](#xml-rule-documents), prepares collections and filters, creates local rule handles, and submits the top-level rules. The longest applicable rule lifetime determines the required queue lifetime. A rule that emits no notifications can operate without a queue.
+
+When reattaching with both client and queue GUIDs, the tool tries to open the specified queue first. A missing queue (`0x80070490`) permits creation. A different open failure ends the operation.
+
+| Option | Effect |
+|---|---|
+| `--add-or-replace` | Select update operation 2 to add or replace each incoming rule. |
+| `--replace-all` | Set update flag `0x1` until the first successful submission. |
+| `--duration <ms>` | Keep the session open for the requested time. A queue-backed session can process notifications during this interval. |
+| `--fresh` | Run [startup cleanup](#startup-cleanup-and-rule-replacement) without checking for persisted rules. |
+| `--remove-rule`, `--enable-rule`, `--disable-rule` | Select one operation and supply a list of rule GUIDs with `--guid`. Omit the XML path. `rules` rejects a bare `--rule-id` because it specifies no operation. |
+| `--enforce-compat`, `--bypass-eventtype` | Accepted options with no change to the encoded rule. |
+
+### persist-rules
+
+```text
+esptool.exe persist-rules --rules <path.xml> [--add-or-replace] [--replace-all] [--fresh] [--guid <guid>] [--json]
+```
+
+The command requires full access. It sets lifetime 3 except for early boot rules with lifetime 4. An explicit XML `modifier` takes precedence. The command rejects a modifier below 3 before installation. Rules that request notifications determine the queue lifetime. See [early boot delivery](wesp_elam_architecture.md).
+
+After a commit, the tool retains the registration and enumerates each persisted lifetime used by committed rules. Each committed GUID must appear in the list for its effective lifetime. Success requires a complete installation and a successful check for every rule. A partial installation can leave verified rules in place. This check confirms the presence of the IDs at enumeration time. It does not test delivery after a restart.
+
+### enum-rules
+
+```text
+esptool.exe enum-rules [--guid <client-guid>] [--lifetime <1..4>] [--json]
+```
+
+Enumerates top-level rule GUIDs and counts. Without `--lifetime` the command selects all client lifetimes. The selector values are 1 for client session, 2 for boot session, 3 for persisted, and 4 for persisted early boot.
+
+### Rule ID selectors
+
+Only the following commands and their IPC equivalents accept rule ID selectors. Choose one flag and supply a comma-separated list of nonzero GUIDs. An empty list, a repeated flag, or a second selector is an argument error.
+
+| Command | Accepted selectors |
+| --- | --- |
+| `rules` without XML | `--remove-rule`, `--enable-rule`, or `--disable-rule` |
+| `remove-rules`, `delete-rule` | `--rule-id` or `--remove-rule` |
+| `enable-rule` | `--rule-id` or `--enable-rule` |
+| `disable-rule` | `--rule-id` or `--disable-rule` |
+
+Direct updates by ID require `--guid <client-guid>`. The `ipc rules` form also requires it. Do not combine a rule ID selector with `--lifetime`, `--all-client`, or `--clear-queue`.
+
+### remove-rules
+
+```text
+esptool.exe remove-rules [--guid <client-guid>] [--lifetime <1..4>] [--all-client] [--rule-id <guid[,...]>] [--clear-queue] [--json]
+```
+
+Removes all client rules by default. `--lifetime` selects one lifetime unless `--all-client` is present. After a successful bulk removal, `--clear-queue` attempts to clear queues across **all three queue lifetimes**, even when rule removal selected just one lifetime.
+
+For a targeted removal, specify a [rule ID selector](#rule-id-selectors). A bare GUID is invalid, even after `--`. If a literal argument looks like a scope selector, attach it to the option with `=`. For example, `--client-name=--rule-id` sets the name to `--rule-id`.
+
+```text
+esptool.exe remove-rules --guid <client-guid> --rule-id <rule-guid>
+esptool.exe ipc remove-rules --guid <client-guid> --rule-id <rule-guid>
+```
+
+### enable-rule, disable-rule, and delete-rule
+
+```text
+esptool.exe enable-rule --guid <client-guid> --rule-id <guid[,...]> [--json]
+esptool.exe disable-rule --guid <client-guid> --rule-id <guid[,...]> [--json]
+esptool.exe delete-rule --guid <client-guid> --rule-id <guid[,...]> [--json]
+```
+
+Each direct command reattaches to the client and submits one batch with an entry for each GUID. The update codes are 4 for enable, 5 for disable, and 3 for remove.
+
+After reattachment, direct JSON results include `data.client_id`, `data.update_type`, and `data.rule_ids`. IPC results report `data.update_type` and `data.rule_ids` with the corresponding Boolean field, `data.enabled`, `data.disabled`, or `data.removed`.
+
+### monitor
+
+```text
+esptool.exe monitor --rules <path.xml> [--guid <guid>] [--duration <ms>] [--max <count>] [--expect-zero | --allow-zero] [--iocp] [--queue-guid <guid>] [--max-workers <n>] [--queue-buffers <1..1024>] [--state-callback <mem[:rec]>] [--add-or-replace] [--replace-all] [--clear-queue] [--fresh] [--json]
+```
+
+Installs the document and receives notifications until the time limit or count limit is reached. The defaults are 5,000 milliseconds and ten notifications. The command processes attached queries, acknowledges each delivery, and rearms the buffer for reuse. Text output reports `rule-hits`. JSON groups counts under `by_rule`.
+
+The monitor requires a queue and at least one successfully posted receive. By default, it also requires a delivery. `--allow-zero` accepts any count. `--expect-zero` requires positive time and count limits, zero deliveries, and a stop reason of `timeout`. Early cancellation or disconnection does not establish a successful negative test. A failed completion or rearm fails the command even after a delivery.
+
+For direct and service monitoring, inspect these fields in the JSON `data` object.
+
+| Field | Meaning |
+|---|---|
+| `queue_id` | Queue identity, or `null` when unavailable. |
+| `armed` | Number of initial receives posted successfully. |
+| `received`, `completed` | Deliveries observed and deliveries successfully acknowledged. |
+| `skipped_unrelated` | Zero for ordinary monitoring. [Notification queries](#notification-queries) count unrelated deliveries separately. |
+| `rearmed`, `rearm_failures` | Successful and failed attempts to post another receive. |
+| `stop_reason` | Why processing ended, such as `timeout`, `limit`, `cancelled`, `disconnected`, `completion_failed`, or `rearm_failed`. |
+| `first_failure` | First failing status from the receive loop. A count assertion can fail even when this field is `0x00000000`. |
+
+For a negative test, start the workload after a receive is armed and confirm that the workload completed during the observation window. The [smoke checks](../smoke/README.md) describe the evidence to retain.
+
+### Queue options
+
+| Option | Behavior |
+|---|---|
+| `--queue-guid <guid>` | Select the queue identity. |
+| `--iocp` | Use an I/O completion port (IOCP) in place of callback delivery. |
+| `--max-workers <n>` | Zero selects the processor count. One serializes callbacks. |
+| `--queue-buffers <n>` | Arm from 1 to 1,024 notifications. The default is one. |
+| `--state-callback <memory[:recovery]>` | Set percentage thresholds. Recovery must be positive and below the memory threshold. The upper threshold is at most 99. |
+| `--clear-queue` | Request a clear of the rule delivery queue. See [queues](#queues) and [remove-rules](#remove-rules) for the broader scope of this flag in those commands. |
+
+A single threshold from 2 to 99 selects half that value for recovery, rounded down. For example, `--state-callback 80` selects 80 and 40. Worker count limits concurrent processing. Buffer count limits outstanding reads.
+
+## References, properties, and client data
+
+### refs
+
+```text
+esptool.exe refs <kind> [--pid <pid|self>] [--tid <tid|self>] [--path <path>] [--file-id <hex32> --volume <guid>] [--stream <name>] [--name <desktop>] [--event-id <id>] [--properties <list>] [--require-all-properties] [--supported <all|list>] [--duplicate] [--context-set] [--context-remove] [--context-enum] [--context-key <id>] [--context-value <val>] [--context-value-type <int|string|binary>] [--context-op <create|create-or-replace|create-if-not-found|remove|modify>] [--context-transform <add|sub|mul|div|mod|bitand|bitor|bitxor|bitnot>] [--context-lifetime <client-session|boot-session>] [--from-notify [--rules <path>]]
+```
+
+The command acquires an object reference, reads its type and identity, and optionally requests properties or updates context keys. `--duplicate` obtains an independent reference. The object view belongs to the reference. Both references require a close.
+
+| Kind | Reference constructors |
 |---|---|
 | `process` | `EspCreateProcessReference` |
 | `thread` | `EspCreateThreadReference` |
-| `process-token` / `token` | `EspCreateProcessTokenReference` |
+| `process-token` or `token` | `EspCreateProcessTokenReference` |
 | `thread-token` (`token --tid`) | `EspCreateThreadTokenReference` |
 | `file` | `EspCreateFileReferenceByPath`, `EspCreateFileReferenceById` |
-| `stream` / `filestream` | `EspCreateFileStreamReferenceByPath`, `EspCreateFileStreamReferenceById` |
-| `registry` / `registry-key` | `EspCreateRegistryKeyReference` |
+| `stream` or `filestream` | `EspCreateFileStreamReferenceByPath`, `EspCreateFileStreamReferenceById` |
+| `registry` or `registry-key` | `EspCreateRegistryKeyReference` |
 | `volume` | `EspCreateVolumeReference` |
 | `disk` | `EspCreateDiskReference` |
 | `desktop` | `EspCreateDesktopReference` |
@@ -440,396 +360,325 @@ Standalone constructor kinds cover 13 kinds across 15 standalone `EspCreate*Refe
 | `mailslot` | `EspCreateMailslotReference` |
 | `event` | `EspCreateEventObjectReferenceById` (`--event-id`) |
 
-Notification-scoped kinds (`fileobject` [`TypeCode = 4`], `registry-key-object` [`TypeCode = 9`], and `ktm` [`TypeCode = 11`]) do not expose standalone `EspCreate*Reference*` exports; `--from-notify` promotes their embedded `ESP_EVENT_OBJECT` views (or any live notification object view) directly from a notification payload via `EspCreateEventObjectReference` in `QueryFromNotification`.
+The tool uses `--from-notify` to acquire an object from a live notification. File objects (`fileobject`), registry key objects (`registry-key-object`), and transaction objects (`ktm`) have no dedicated standalone constructor. The tool obtains their event object views before releasing the notification.
 
-Path, file-ID, and build-specific contracts:
+With `--from-notify`, the tool queries a [matching delivery](#notification-queries) before acknowledging it. Use `--iocp` for completion port delivery. `--duplicate` and `--supported` are unavailable in this mode. To change object context, specify `--context-set` or `--context-remove` and select a single target. Client and event property queries cannot update or enumerate object context. The `refs event --from-notify` form selects objects from the notification.
 
-- **Path Descriptors and Prefix Expansion**: `MakePathDescriptor` (`EspRefAbi.h`) builds the 24-byte `ESP_FILE_PATH_DESCRIPTOR` (`+0 Type`, `+8 Path` `ESP_UNICODE_STRING`), selecting `Type = 2` (`NT`) for `\Device\...`, `\Registry\...`, `\??\...`, and `\DosDevices\...` paths and `Type = 1` (`DOS`) otherwise. Both `refs` and `query` expand `$nt:` and `$reg:` prefixes via `ExpandFilterValue` before descriptor construction (see [Path Prefix Expansion](#path-prefix-expansion)).
-- **Pipe and Mailslot Paths**: Pipe and mailslot references accept both DOS (`Type = 1`, `\\.\pipe\...`, `\\.\mailslot\...`) and NT (`Type = 2`, `\Device\NamedPipe\...`, `\Device\Mailslot\...`) paths. `Esp::EnsureNtPath` passes `Type = 2` paths through unchanged and converts `Type = 1` paths via `RtlDosPathNameToNtPathName_U_WithStatus`, returning `0x8007007B` (`ERROR_INVALID_NAME`) on invalid DOS-to-NT syntax under `Type = 1`, while `wesp.sys`'s pipe stream lookup (`EspFltLookupPipeStreamId`) accepts both `\device\namedpipe\` and `\??\pipe\`.
-- **Registry and Desktop Paths**: Registry references accept `HKLM\...` and `HKU\...` DOS hive paths (other DOS prefixes such as `HKCU`, `HKCR`, or `HKEY_LOCAL_MACHINE` fail in `Esp::EnsureNtRegistryPath` with `0x800700A1`) as well as `\Registry\Machine\...` NT paths. Desktop references accept bare names such as `Default` (`S_OK`) and reject window-station-qualified spellings such as `WinSta0\Default` (`0x800700A1`).
-- **File-ID References**: `--file-id <hex32> --volume <guid>` constructs a 24-byte `FILE_ID_DESCRIPTOR` (`dwSize = 24`, `Type = 2` `ExtendedFileIdType`, 128-bit `FILE_ID_128` at `+8`). `CreateStreamByIdReference` (`EspRefs.cpp`) validates `dwSize == 24`, `Type == 2`, and a non-null `VolumeGuid` before calling `EspCreateFileStreamReferenceById` because `espclient.dll` omits the early `E_INVALIDARG` check present in `EspCreateFileReferenceById` when `Type != 2` and would otherwise transmit 16 zero bytes.
-- **Disk Lookup Across Builds `29712` and `29728.1002`**: On Build `10.0.29712`, `wesp.sys` (`EventObjectManager::get_event_object_by_key`) routes `EspCreateDiskReference` through `EspFltGetVolumeFromName` and `FltGetDiskDeviceObject`. Passing a raw physical drive path such as `\Device\Harddisk0\DR0` therefore fails with `STATUS_FLT_VOLUME_NOT_FOUND` (`0x80070015` `ERROR_NOT_READY`), and `esptool` prints a diagnostic hint on `stderr` advising a mounted volume path (`C:` or `\Device\HarddiskVolume4`). On Build `10.0.29728.1002`, `EspCreateDiskReference` accepts both mounted volume paths and raw physical drive paths (`\\.\PhysicalDrive0` and `\Device\Harddisk0\DR0`, returning `S_OK`).
-- **Additional Operations**: `--duplicate` calls `EspDuplicateEventObjectReference` and closes the duplicated handle via `EspCloseEventObjectReference`; `--context-set` and `--context-enum` call `EspSetEventObjectContextKey` (40-byte `ESP_CONTEXT_KEY_UPDATE`) and `EspEnumerateAllEventObjectContextKeys` (32-byte `ESP_CONTEXT_KEY_INFO`, released via `UniqueEspBuffer`).
-- **Output Anatomy**:
-  ```text
-  ref created kind=process
-  event-object-type 2
-  event-object-id 1730
-  prop[Process:6] (Pid, type=UINT32): 4812 (0x12cc)
-  prop[Process:20] (ImageFileNtPath, type=UNICODE_STRING): \Device\HarddiskVolume4\esptool.exe
-  ok   EspRegisterClient                        0x00000000 S_OK
-  ok   EspConnectClient                         0x00000000 S_OK
-  ok   EspCreateProcessReference                0x00000000 S_OK
-  ok   EspGetEventObjectFromReference           0x00000000 S_OK
-  ok   EspGetEventObjectType                    0x00000000 S_OK
-  ok   EspGetEventObjectId                      0x00000000 S_OK
-  ok   EspQueryProcessProperties                0x00000000 S_OK
-  ```
+A file or stream ID uses `--file-id` with 32 hexadecimal digits and a volume GUID. The 24-byte `FILE_ID_DESCRIPTOR` contains type 2 and the 128-bit ID at offset 8. Stream selection also accepts `--stream`. A disk reference takes a mounted volume path. A desktop reference uses a desktop name such as `Default`.
 
-#### query
+### query
 
-Executes live property queries (`EspQuery*Properties`) and property capability probes (`EspIs*PropertySupported`) across all 16 WESP object families.
-
-- **Syntax**: `esptool.exe query [--kind <family>] [--properties <id|name|context:k,...>] [--supported <all|id|name,...>] [--pid <pid|self>] [--tid <tid|self>] [--path <path>] [--file-id <hex32>] [--volume <guid>] [--stream <name>] [--name <desktop>] [--event-id <id>] [--guid <client-guid>] [--duplicate] [--context-*] [--from-notify [--rules <path>]] [--json]`
-- **Worker Hop**: Eligible when token mutation is required.
-- **Execution Modes**:
-  - **Count-`0` Export Sweep (No `--kind`)**: Invokes all 15 `EspQuery*Properties` exports with a count of `0` to test export linkage and session dispatch.
-  - **Targeted Family Query (`--kind <family>`)**: Accepts all 16 canonical families (`client`, `desktop`, `disk`, `event`, `fileobject`, `file`, `filestream`, `ktm`, `mailslot`, `pipe`, `process`, `registry-key-object`, `registry`, `thread`, `token`, and `volume`). Passing `--kind client --guid <client-guid>` reattaches to the target registered client via `ConnectExisting` (preserving registration on disconnect) before invoking `EspQueryClientProperties` or `EspIsClientPropertySupported`.
-  - **Property Specifiers (`--properties`)**: Accepts numeric IDs (`6,20`), symbolic schema names and aliases (see [PropertySchema and Official Property Catalog](#propertyschema-and-official-property-catalog)), and correlation keys (`context:1`, encoded by setting bit 31 [`0x80000000`] via `ESP_<FAMILY>_PROPERTY_ID_CONTEXT_KEY`). Returned buffers are wrapped in `UniqueEspBuffer` (`EspFreeMemory`) and formatted through `EspPropertyDecode` across all 33 `ESP_VARIANT_TYPE` codes.
-  - **Capability Probe (`--supported`)**: Passing `--supported all` (or any `--supported <list>` without `--properties`, `--duplicate`, or context-key flags) iterates schema property IDs defined for `<family>` in `EspFilterSchema.h` and invokes `EspIs*PropertySupported` directly on the session without requiring a live object reference handle across all 16 families (including `event`, `fileobject`, `registry-key-object`, and `ktm`).
-
-#### collections
-
-Creates, populates, opens, enumerates, and removes in-kernel value sets referenced by ROBDD collection comparands.
-
-- **Syntax**: `esptool.exe collections [--type <1|2|3>] [--collection-lifetime <1|2|3>] [--collection-id <guid>] [--collection-string-flags <0..3>] [--no-pattern-match] [--case-sensitive] [--collection-add <val>]... [--collection-remove <val>]... [--replace-all] [--enum-ids [--all-client]] [--open] [--guid <client-guid>]`
-- **Worker Hop**: Eligible when token mutation is required.
-- **ABI Contract (28-Byte `ESP_COLLECTION_DESCRIPTOR`)**:
-  - `+0..+15`: `CollectionId` (`GUID`, zero-initialized to request kernel GUID generation or populated explicitly via `--collection-id`).
-  - `+16`: `CollectionType` (`1 = INTEGER`, `2 = STRING`, `3 = BINARY`).
-  - `+20`: `Lifetime` (`1 = CLIENT_SESSION`, `2 = BOOT_SESSION`, `3 = PERSISTED`; honored on creation and `EspEnumerateCollectionIds`).
-  - `+24`: `StringFlags` (`0x1 = CASE_SENSITIVE` via `--case-sensitive`, `0x2 = SUPPORT_PATTERN_MATCH` cleared via `--no-pattern-match`, or explicit `--collection-string-flags <0..3>`; `EspRsSendCreateCollection` zeroes `StringFlags` when `CollectionType != 2`, and `esptool` passes `0` for non-string collections).
-  - For `CollectionType = 1`, `wesp.sys` `IntegerCollection` stores and compares unsigned `UINT64` values, `collections --type 1 --json` serializes enumerated entries as unsigned `UINT64` JSON numbers, and integer inputs follow the unsigned/two's-complement parsing rules in [18 ESP_COMPARISON_TYPE Encoders and Path Expansion](#18-esp_comparison_type-encoders-and-path-expansion).
-- **Key Options and Update ABI**: `EspUpdateCollection` submits 24-byte `ESP_COLLECTION_UPDATE_ENTRY` records (`1 = ADD`, `2 = REMOVE`) with optional `ESP_COLLECTION_UPDATE_FLAGS_REMOVE_ALL_EXISTING = 0x1` (`--replace-all`). Repeatable `--collection-add` and `--collection-remove` flags accept integer, UTF-16 string, and hex/IP binary entries. Passing `--guid <client-guid>` reattaches via `ConnectExisting` to inspect, reopen, or mutate collections across invocations.
-- **APIs Invoked**: `EspCreateCollection`, `EspOpenCollection`, `EspCloseCollection`, `EspGetCollectionId`, `EspGetCollectionType`, `EspUpdateCollection`, `EspEnumerateCollectionEntries`, `EspEnumerateCollectionIds`.
-
-#### context
-
-Sets, modifies, removes, and enumerates client-scoped correlation context keys on an active or reattached WESP client session.
-
-- **Syntax**: `esptool.exe context [--guid <client-guid>] [--context-set] [--context-remove] [--context-enum] [--context-key <0..0x7FFFFFFF>] [--context-value <val>] [--context-value-type <int|string|binary>] [--context-op <create|create-or-replace|create-if-not-found|remove|modify>] [--context-transform <add|sub|mul|div|mod|bitand|bitor|bitxor|bitnot>] [--context-lifetime <client-session|boot-session>]`
-- **Worker Hop**: Eligible when token mutation is required.
-- **ABI Contract**: `EspSetClientContextKey` submits 40-byte `ESP_CONTEXT_KEY_UPDATE` records (`+0 Key`, `+4 Lifetime`, `+8 Operation` `1..5`, `+12 Flags = 0`, `+16 NumericModifyOp` `0..9`, `+20 ValueType` `0..4`, `+24 Value` 16-byte `ESP_CONTEXT_KEY_VALUE`), supporting `UINT64`, `UNICODE_STRING`, and `BINARY` payloads plus all 9 numeric `modify` transforms (`div` and `mod` reject `0`). `EspEnumerateAllClientContextKeys` returns 32-byte `ESP_CONTEXT_KEY_INFO` arrays (`+0 Key`, `+4 Lifetime`, `+8 ValueType`, `+16 Value`) owned by `UniqueEspBuffer`. When no explicit `--context-*` mutation flag is passed, `context` runs the default set-and-enumerate sequence.
-
-### Diagnostic Sweeps and Raw Execution
-
-#### exercise
-
-Sweeps all 120 PE exports in `espclient.dll` (121 `EspExports.inc` rows including non-PE `_DllMainCRTStartup`) with ABI-classified probe inputs and `__try`/`__except` SEH protection (`EspExercise.cpp`).
-
-- **Syntax**: `esptool.exe exercise [--isolated]`
-- **Worker Hop**: Eligible when token mutation is required.
-- **Execution Modes**:
-  - **In-Process (Default)**: Connects one `EspSession`, invokes each resolved export sequentially with valid ABI probe inputs (such as `(PCWSTR, ESP_UNICODE_STRING*)` for `EspInitUnicodeString` and valid `const ESP_UNICODE_STRING*` values for `EspStringMatchesPattern`), and closes every probe handle, buffer, and IOCP handle before returning. Before releasing unarmed `0x1010`-byte notification buffers from `EspAllocateEventNotification` via `EspFreeEventNotification`, `esptool` defensively zeroes internal pointer slot `+88` (even though stock `espclient.dll` already zero-initializes it).
-  - **Per-Export Child Isolation (`--isolated`)**: `RunIsolated()` skips opening a parent `EspSession` so the parent process holds no `\EspFilterPort` registrations while spawning 120 `--worker ... --raw-exit call-one <name>` child processes, avoiding altitude and session collisions.
-- **Output Anatomy**:
-  ```text
-  export                                       arity  resolved   invoked      result     detail
-  _DllMainCRTStartup                           3      unresolved not-invoked  0x00000000 S_OK
-  EspAllocateEventNotification                 0      resolved   invoked      0x00000000 S_OK
-  ...
-  total 121, resolved 120, invoked 120, ok 32, failed 88, faulted 0
-  ```
-
-#### call-one
-
-Invokes a single `espclient.dll` export by exact symbol name using the same ABI-classified probe harness as `exercise`.
-
-- **Syntax**: `esptool.exe call-one <export_name> [--raw-exit]`
-- **Worker Hop**: Eligible when token mutation is required.
-- **Exit Code Contract**: Under standard CLI invocation, `call-one` follows the global `0`/`1`/`2` contract (`0` when the export resolves, executes without an SEH fault, and returns a succeeding `HRESULT`; `1` on an SEH fault or failing `HRESULT`; `2` on a missing or unknown export name). Passing `--raw-exit` (also accepted by `ipc call-one`) returns the raw 32-bit `HRESULT` exit code directly for `exercise --isolated` parent-child harvesting.
-
-### Trust, Privilege, and IFEO Utilities
-
-#### trust
-
-Inspects host Code Integrity, Secure Boot, `PS_PROTECTION`, `WESP://Permission` token claims, and IFEO `WespPermissions` state, optionally applies an `--ifeo-tag` mutation, and tests live `EspRegisterClient` + `EspConnectClient` admission (`--mvi-guid`).
-
-- **Syntax**: `esptool.exe trust [--mvi-guid[=<guid>]] [--ifeo-tag <exe>:<1|2|clear>] [--permission <1|2|full|restricted|none>]`
-- **Worker Hop**: Eligible when token mutation is required.
-
-#### ppl
-
-Queries `NtQueryInformationProcess(ProcessProtectionInformation)` on the current process and reports the raw `PS_PROTECTION` level byte (`0x31` = `ProtectedLight/Antimalware`, `0x39` = `Antimalware` with audit bit `0x08`), type, signer, audit flag, and `IsAntimalwareLight()` (`(level & 0xF7) == 0x31`).
-
-- **Syntax**: `esptool.exe ppl status`
-- **Worker Hop**: No.
-
-#### token
-
-Inspects or mutates the `WESP://Permission` security attribute (16-byte `WESP_CLAIMS_V1`) on the current primary token.
-
-- **Syntax**:
-  - `esptool.exe token status` (read-only; runs unprivileged without `SYSTEM` or `SeTcbPrivilege`).
-  - `esptool.exe token set [--permission <full|restricted|monitoring|1|2>]` (requires `NT AUTHORITY\SYSTEM` with `SeTcbPrivilege`).
-  - `esptool.exe token clear` (removes `WESP://Permission`; requires `NT AUTHORITY\SYSTEM` with `SeTcbPrivilege`).
-- **Worker Hop**: No (`token set` and `token clear` mutate the caller's primary token directly).
-
-#### provision
-
-Verifies `NT AUTHORITY\SYSTEM` identity and `SeTcbPrivilege` (`RequireSystemWithTcb`), stamps `WESP://Permission` (`1` or `2`) onto the active process token, and emits post-stamp claim diagnostics.
-
-- **Syntax**: `esptool.exe provision [--permission <full|restricted|1|2>]`
-- **Worker Hop**: Eligible (runs inside a child worker by default to isolate token mutation unless `--no-hop` is passed).
-
-#### ifeo-tag
-
-Configures or removes the `.9818+` IFEO `WespPermissions` `REG_DWORD` value under `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\<exe>` (see [IFEO WespPermissions Inspection and Debug Tagging](#ifeo-wesppermissions-inspection-and-debug-tagging) for build compatibility notes).
-
-- **Syntax**: `esptool.exe ifeo-tag <exe>:<1|2|clear>` (or `--ifeo-tag <exe>:<1|2|clear>`)
-- **Worker Hop**: No (requires Registry write access to `Image File Execution Options`).
-
-### Windows Service and Named-Pipe IPC Infrastructure
-
-`ProtectedService` (`ProtectedService.h`, `ProtectedService.cpp`) and `PipeServer` / `PipeClient` (`PipeChannel.h`, `PipeChannel.cpp`) provide a persistent `NT AUTHORITY\SYSTEM` service host and an authenticated named-pipe RPC channel (`\\.\pipe\<name>`, default `esptool`).
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Client as esptool ipc <subcmd>
-    participant Pipe as \\.\pipe\esptool (12 Standby Instances)
-    participant Server as PipeServer (TokenUser SDDL DACL)
-    participant Service as ProtectedService (Session Mutex)
-    participant Kernel as espclient.dll / wesp.sys
-
-    Service->>Server: Start(PipeName): Create Instance 0 (FIRST_PIPE_INSTANCE) + 11 Standby Instances
-    Service->>Kernel: Background Connect Thread: Connect() + CreateQueue() under Session Mutex
-    Client->>Pipe: CreateFileW (Byte Mode)
-    Server->>Server: Pop Front Instance, Replenish Standby Pool to 12
-    Client->>Server: Framed Request (Len + (RequestKind | 0x80000000) + Header + Payload + Wire v2 Options)
-    Server->>Service: HandleServiceRequest(Request)
-    Service->>Kernel: Acquire Session Mutex and Dispatch Operation
-    Kernel-->>Service: Result + Captured Output
-    Service-->>Server: Framed Response (Len + int32 Status + Payload)
-    Server-->>Client: Overlapped WriteFile + FlushFileBuffers
-    Client->>Client: Render Plain Text or --json Envelope
+```text
+esptool.exe query [--kind <family>] [--properties <id|name|context:k,...>] [--require-all-properties] [--supported <all|id|name,...>] [--pid <pid|self>] [--tid <tid|self>] [--path <path>] [--file-id <hex32>] [--volume <guid>] [--stream <name>] [--name <desktop>] [--event-id <id>] [--guid <client-guid>] [--duplicate] [--context-*] [--from-notify [--rules <path>]] [--json]
 ```
 
-#### Hardened PipeServer Architecture
+Without `--from-notify` or a family, `query` issues zero-count calls to the 15 live property query APIs. Specify `--kind` for property lists, support probes, duplication, or context operations in this mode. A family-specific query accepts numeric property IDs, names, and aliases. `--properties 6,20` selects the process ID and NT image path for the process family. `context:7` encodes the key as property `0x80000007`.
 
-`PipeServer` eliminates named-pipe race windows, remote SMB exposure, DACL lockouts under foreground elevation, and dangling stack `OVERLAPPED` hazards:
+A support-only query with `--supported all` or a list checks the requested IDs without acquiring a live object reference. The support probe and typed filter constructor exist for all 16 families. Event properties come from a notification. There is no separate live Event property query.
 
-- **Instance Zero Ownership and Remote Rejection**: Instance `0` is created with `FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE` and pipe mode `PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS` (64 KiB inbound and outbound buffers, 4 MiB maximum frame size). If another process already owns the pipe name, `Start()` fails immediately.
-- **`TokenUser`-Aware SDDL DACL (`BuildPipeSddlForCurrentProcess`)**: Queries `OpenProcessToken` + `GetTokenInformation(TokenUser)`. When running as `NT AUTHORITY\SYSTEM` (`S-1-5-18`), the DACL is `D:P(A;;GA;;;SY)(A;;GA;;;BA)`. When running in `service foreground` under a non-`SYSTEM` interactive user, `(A;;GA;;;<TokenUserSid>)` is appended so same-user `ipc` clients connect without `ERROR_ACCESS_DENIED`.
-- **12-Instance FIFO Standby Pool**: `Start()` pre-creates 12 listening handles in its FIFO standby pipe pool. On each `ServeOne()` iteration, the server pops the front handle, replenishes the standby pool back to 12 before serving the client, and pushes timed-out listening instances back to the front of the pool without calling `ReadFile` on an unconnected pipe.
-- **Safe Overlapped Cancellation (`CancelAndDrainOverlapped`)**: Every timeout or stop wakeup on `ConnectNamedPipe`, `ReadFile`, or `WriteFile` executes `CancelIoEx(pipe, &overlapped)` followed by a blocking `GetOverlappedResult(pipe, &overlapped, &transferred, TRUE)` drain before the stack frame unwinds.
+`--supported` accepts nonzero identifiers and property names such as `pid`. A dynamic key such as `context:7` is valid in `--properties` only. A failed support probe reports `ok: false`, its HRESULT, and `supported: null`. A successful probe can return `supported: false`.
 
-#### ProtectedService Lifecycle and Concurrency
+Inspect each property's `ok` field for individual failures. Use `--require-all-properties` with `query` or `refs` to fail the command if an individual property read fails. Both commands support this option through `ipc`. The tool checks the family and each property token before installing a rule document.
 
-`ProtectedService` serializes the background startup connection thread (`EspSession::Connect` plus pre-created `EspSession::CreateQueue()`), per-request `HandleServiceRequest` callbacks, and main-thread shutdown (`Disconnect()`) under a single session mutex. Both the optional foreground duration-timer thread and the startup connection thread are joined before `Disconnect()` runs on the main service thread. Service stop requests signal an internal stop event wired into single-pump waits (`PumpNotifications` and `PumpNotificationsIocp`), interrupting active `ipc monitor` (and timed `ipc rules`, `ipc refs --from-notify`, and `ipc query --from-notify`) callback and `--iocp` waits promptly.
+`--duplicate` and object context options require an object reference. A client property query or a support-only event query cannot perform those operations.
 
-The 4 `service` subcommands manage and run the host:
+### Notification queries
 
-- `esptool.exe service install [--service <name>] [--pipe <name>] [--dll <path>] [--no-provision]`: Registers a `SERVICE_WIN32_OWN_PROCESS` demand-start service under `LocalSystem` whose `ImagePath` (built by `BuildServiceBinaryPathName`) invokes `<esptool.exe> service run --service <name> --pipe <name> [--dll <path>] --log "<exe>.log" [--no-provision]`.
-- `esptool.exe service uninstall [--service <name>]`: Sends `SERVICE_CONTROL_STOP` when active and polls `QueryServiceStatusEx` every 100 ms (up to 15,000 ms) until the service reaches `SERVICE_STOPPED` before calling `DeleteService`, preventing `ERROR_SERVICE_MARKED_FOR_DELETE` races on subsequent installs.
-- `esptool.exe service run [--service <name>] [--pipe <name>] [--dll <path>]`: SCM dispatcher entry point (`StartServiceCtrlDispatcherW`).
-- `esptool.exe service foreground [--pipe <name>] [--dll <path>] [--duration <ms>]`: Runs the same `PipeServer` and `ProtectedService` handler in a foreground console, forwarding the pipe name, DLL path, provisioning flag, and optional `--duration <ms>` timeout to `ppl::RunForeground`. When `--duration` is set, a background timer thread invokes `RequestStop()` upon timeout; a console control handler (`SetConsoleCtrlHandler`) also triggers clean shutdown on `Ctrl+C`, `Ctrl+Break`, console close, and system shutdown events.
+`query --from-notify` and `refs --from-notify` wait for one matching delivery. Specify `--rules` to use a custom document. An unqualified `query --from-notify --properties` list applies to process objects. A `query` for client or event properties in this mode requires a rule document.
 
-#### ipc
+For both callbacks and IOCP, the event type must match a top-level rule committed by the current request. The delivered rule GUID must identify that rule or one of its descendants. A matching event type alone is insufficient, even when the command uses the default query.
 
-Transmits structured requests to `ProtectedService` over `\\.\pipe\<name>`. `PipeClient` enforces the 4 MiB maximum frame size before writing and scales its pipe I/O timeout per command: 15,000 ms default, 180,000 ms for `ipc exercise`, and `clamp(duration_ms + 15,000, 15,000, 3,600,000) ms` for duration-bounded `monitor`, `rules`, `persist-rules`, `query`, `refs`, and `connect` requests.
+The tool acknowledges unrelated deliveries and rearms the receive without running the requested property query, updating context, recording a hit, or consuming the requested result. The original deadline still applies. A timeout with only unrelated deliveries fails the command. A completion or rearm error also fails the command.
 
-Wire v2 frames set bit 31 (`0x80000000`) on the 32-bit `RequestKind` field and carry wire version `2`, while `DecodeStructuredBody` remains backward-compatible with wire version `1`:
+In direct and IPC JSON, `data.received` counts matching deliveries and `data.skipped_unrelated` counts skipped deliveries. `data.completed` and `data.rearmed` include successful operations on skipped deliveries and can exceed `data.received`. An ordinary [monitor](#monitor) counts all deliveries.
 
-| Frame Section | Field | Wire Encoding and Contents |
-|---|---|---|
-| Header | `RequestKind` | `uint32_t` with bit 31 (`0x80000000`) set to mark a structured frame. |
-| Header | `WireVersion` | `uint32_t` (`2`; `DecodeStructuredBody` also decodes `1`). |
-| v1 Base | Boolean Flags (31 flags) | First `uint32_t` bitmask covering 31 v1 boolean options. |
-| v1 Base | Numeric Parameters (4 fields) | Four `uint32_t` values: duration, max notifications, collection type, and collection lifetime. |
-| v1 Base | Request Payload | Length-prefixed string emitted first among all string fields (for example, raw XML text for `rules`, `persist-rules`, and `monitor`). |
-| v1 Base | String Options (28 fields) | 28 length-prefixed v1 option strings. |
-| v2 Tail | Boolean Flags (5 flags) | Second `uint32_t` bitmask (36 boolean flags total): collection string-flag presence, no-pattern-match, case-sensitive, max-workers presence, and queue-buffers presence. |
-| v2 Tail | Numeric Parameters (3 fields) | Three `uint32_t` values (7 numeric parameters total): collection string flags, max workers, and queue buffers. |
-| v2 Tail | String Options (4 fields) | 4 length-prefixed strings (32 option strings / 33 strings total including payload): context value type, context op, context transform, and queue GUID. |
-| v2 Tail | String Vectors (2 vectors) | 2 length-prefixed string vectors for repeatable collection additions and removals. |
+### collections
 
-- **Syntax**: `esptool.exe ipc <subcmd> [positional-arg] [options]`
-- **Worker Hop**: No (`ipc` executes directly under the caller token and delegates privileged work to the service).
-- **Complete 25-Opcode `RequestKind` Catalog**:
+```text
+esptool.exe collections [--type <1|2|3>] [--collection-lifetime <1|2|3>] [--collection-id <guid>] [--collection-string-flags <0..3>] [--no-pattern-match] [--case-sensitive] [--collection-add <val>]... [--collection-remove <val>]... [--replace-all] [--enum-ids [--all-client]] [--open] [--guid <client-guid>]
+```
 
-| Code | Subcommand | Positional / Primary Flags | Service Execution Summary |
-|---|---|---|---|
-| `1` | `ipc ping` | None | Acquires the service session mutex, checks `espclient.dll` and session readiness, and returns `"pong"`. |
-| `2` | `ipc status` | None | Reports service PID, loaded `espclient.dll` path, `PS_PROTECTION`, `WESP://Permission`, IFEO state, and session connection state. |
-| `3` | `ipc exports` | None | Reports resolved and total PE export summary counts (`resolved X of Y`) in the service `EspApi` instance. |
-| `4` | `ipc exercise` | `[--isolated]` | Runs the 120-export sweep inside the service context against an isolated disposable sub-session so probing does not mutate the persistent service session. |
-| `5` | `ipc rules` | `[<rules.xml>] [--rules <path>] [--add-or-replace] [--replace-all] [--queue-guid <g>] [--max-workers <n>] [--queue-buffers <n>] [--state-callback <m[:r]>] [--clear-queue]` | Reads the local XML file on the client, transmits the XML payload over the pipe, and installs rules on the service session honoring queue and state-callback options. |
-| `6` | `ipc connect` | `[--guid <g>] [--client-name <n>] [--altitude <a>] [--queue-guid <g>] [--max-workers <n>] [--queue-buffers <n>]` | Connects or reconnects a service `EspSession`, creates an event queue (honoring `--queue-guid`, `--max-workers`, and `--queue-buffers`), and arms notification buffers. |
-| `7` | `ipc persist-rules` | `[<rules.xml>] [--rules <path>] [--queue-guid <g>] [--max-workers <n>] [--queue-buffers <n>] [--state-callback <m[:r]>] [--clear-queue]` | Installs transmitted XML rules with `ESP_RULE_LIFETIME_PERSISTED` (`3`). |
-| `8` | `ipc enum-rules` | `[--guid <g>] [--lifetime <1..4>] [--all-client]` | Enumerates rule GUIDs via `EspEnumerateRuleIds`. |
-| `9` | `ipc remove-rules` | `[--guid <g>] [--rule-id <id>] [--lifetime <1..4>] [--all-client]` | Removes targeted or lifetime-scoped rules on the service session. |
-| `10` | `ipc monitor` | `[<rules.xml>] [--rules <path>] [--guid <g>] [--duration <ms>] [--max <n>] [--expect-zero \| --allow-zero] [--iocp] [--queue-guid <g>] [--max-workers <n>] [--queue-buffers <n>] [--state-callback <m[:r]>] [--clear-queue]` | Installs transmitted XML rules (with `EspOpenEventQueue` fallback when reattaching `--guid` + `--queue-guid`), runs a single stop-event-aware notification pump across callback and `--iocp` modes, and returns summary notification counts, installed rule IDs, and per-rule hit tallies (`by_rule` in `--json`). |
-| `11` | `ipc clients` | `[--connected] [--descriptor]` | Enumerates registered or connected WESP client GUIDs and optional descriptors. |
-| `12` | `ipc queues` | `[--guid <g>] [--queue-guid <g>] [--max-workers <n>] [--queue-buffers <n>] [--clear-queue]` | Enumerates event queue GUIDs and optionally invokes `EspClearEventQueue`. |
-| `13` | `ipc open-queue` | `[<queue-guid>] [--queue-guid <g>] [--guid <client-guid>] [--max-workers <n>] [--queue-buffers <n>]` | Opens an existing event queue via `EspOpenEventQueue` and reports `EspGetEventQueueId`. |
-| `14` | `ipc unregister` | `[--guid <g>] [--all]` | Unregisters one client GUID or purges all disconnected clients (`--all` skips the service's own active client GUID). |
-| `15` | `ipc refs` | `<kind> [natural-key-flags] [--guid <g>] [--properties <list>] [--duplicate] [--context-*] [--from-notify [--rules <path>]]` | Creates an object reference (or captures one from a live notification via `--from-notify`) in the service context and returns decoded view, property, and custom context-key output. |
-| `16` | `ipc query` | `[--kind <family>] [--guid <g>] [--properties <list>] [--supported <all\|list>] [--context-*] [--from-notify [--rules <path>]]` | Runs count-`0` sweep, targeted family property/capability/context queries, or `--from-notify` notification-scoped queries in the service. |
-| `17` | `ipc collections` | `[--type <1..3>] [--collection-lifetime <1..3>] [--collection-string-flags <0..3>] [--no-pattern-match] [--case-sensitive] [--collection-add <v>] [--collection-remove <v>] [--replace-all] [--enum-ids] [--open]` | Creates, updates, opens, or enumerates collections in the service session, supporting string flags and entry mutations. |
-| `18` | `ipc context` | `[--guid <g>] [--context-set] [--context-remove] [--context-enum] [--context-key <id>] [--context-value <val>] [--context-value-type <t>] [--context-op <op>] [--context-transform <tf>] [--context-lifetime <l>]` | Sets, modifies, removes, and enumerates client context keys in the service session across all value types and numeric transforms. |
-| `19` | `ipc capabilities` | `[--event <id\|name>]` | Queries `EspGetEventCapabilities` across 46 active events or a single event. |
-| `20` | `ipc trust` | `[--mvi-guid[=<g>]]` | Evaluates service trust state and live client connection admission. |
-| `21` | `ipc call-one` | `<export_name> [--raw-exit]` | Invokes a single `espclient.dll` export inside the service process against an isolated disposable sub-session; unknown export names exit `2` (unless `--raw-exit` is passed to return the raw `HRESULT`). |
-| `22` | `ipc match-pattern` | `--pattern <glob> --input <text> [--ignore-case]` | Evaluates `EspStringMatchesPattern` inside the service process. |
-| `23` | `ipc enable-rule` | `--rule-id <guid> [--guid <client-guid>]` | Submits `ESP_RULE_UPDATE_TYPE_ENABLE` (`4`) for the specified rule GUIDs (`--json` emits `data.enabled`). |
-| `24` | `ipc disable-rule` | `--rule-id <guid> [--guid <client-guid>]` | Submits `ESP_RULE_UPDATE_TYPE_DISABLE` (`5`) for the specified rule GUIDs (`--json` emits `data.disabled`). |
-| `25` | `ipc delete-rule` | `--rule-id <guid> [--guid <client-guid>]` | Submits `ESP_RULE_UPDATE_TYPE_REMOVE` (`3`) for the specified rule GUIDs (`--json` emits `data.removed`). |
+The command creates or opens a collection, updates entries, and enumerates IDs or values. `--collection-lifetime` and `--lifetime` set the same selector. Use one option. Only rules support lifetime 4. A collection ID is a GUID. `--enum-ids` selects identity enumeration. `--open` uses an existing collection. Addition and removal options can repeat.
 
-## Dynamic Export Linker and 120-Export ABI Surface
+| Option | Values and defaults |
+|---|---|
+| `--type` | 1 integer, 2 string (default), 3 binary |
+| `--collection-lifetime` | 1 client session (default), 2 boot session, 3 persisted |
+| `--collection-string-flags` | Bit 0 enables case sensitivity. Bit 1 enables patterns. The default is 2. |
+| `--case-sensitive`, `--no-pattern-match` | Set bit 0 or clear bit 1 for string collections. |
+| `--replace-all` | Remove existing values as part of the update. |
 
-`EspExports.inc`, `EspApi.h`, `EspApi.cpp`, and `EspCall.h` bind `espclient.dll` dynamically at runtime via `LoadLibraryExW` and `GetProcAddress`.
+The 28-byte `ESP_COLLECTION_DESCRIPTOR` holds the GUID at 0, type at 16, lifetime at 20, and string flags at 24. Integer results use unsigned 64-bit JSON numbers. The [collection limits](wesp_client_architecture.md#collections) count the input payload for each collection.
 
-### Export Catalog Breakdown
+When opening a collection for reading, check `entries_read` before interpreting an empty `entries` array. Enumerating collection IDs alone does not read their contents.
 
-`EspExports.inc` declares 121 rows: 120 `ESP_EXPORT` PE symbols across 10 subsystem categories plus 1 `ESP_NON_PE_EXPORT` entry (`_DllMainCRTStartup`, arity `3`, excluded from PE resolution):
+### context
 
-| Category | Count | Exports in `EspExports.inc` | Arity Range |
-|---|---|---|---|
-| Client Registration and Session | 7 | `EspRegisterClient`, `EspUnregisterClient`, `EspConnectClient`, `EspDisconnectClient`, `EspEnumerateRegisteredClients`, `EspEnumerateConnectedClients`, `EspQueryClientDescriptor` | `1..2` |
-| Event and Property Capability Probes | 17 | `EspGetEventCapabilities` plus 16 `EspIs<Family>PropertySupported` exports (`Client`, `Desktop`, `Disk`, `Event`, `File`, `FileObject`, `FileStream`, `KtmTransaction`, `Mailslot`, `Pipe`, `Process`, `RegistryKey`, `RegistryKeyObject`, `Thread`, `Token`, `Volume`) | `3` |
-| Event Queues and Notifications | 15 | `EspCreateEventQueue`, `EspOpenEventQueue`, `EspCloseEventQueue`, `EspClearEventQueue`, `EspGetEventQueueId`, `EspEnumerateEventQueueIds`, `EspConnectEventQueueWithCallback`, `EspConnectEventQueueWithIocp`, `EspDisconnectEventQueue`, `EspSetEventQueueStateChangeCallback`, `EspRemoveEventQueueStateChangeCallback`, `EspAllocateEventNotification`, `EspArmEventNotification`, `EspCompleteEventNotification`, `EspFreeEventNotification` | `0..5` |
-| Rule Lifecycle and Enumeration | 8 | `EspCreateRule`, `EspCloseRule`, `EspGetRuleId`, `EspUpdateRules`, `EspEnumerateRuleIds`, `EspEnumerateAllRulesForClient`, `EspRemoveRulesForClient`, `EspRemoveAllRulesForClient` | `1..4` |
-| Filter Constructors and Combinators | 22 | `EspCreateFilter` (`FFI 3`), 16 `EspCreate<Domain>Filter` exports (`ctors 1..16`), `EspCreateAndFilter`, `EspCreateOrFilter`, `EspCreateXorFilter`, `EspCreateNotFilter`, `EspCloseFilter` | `1..4` |
-| Collections | 8 | `EspCreateCollection`, `EspOpenCollection`, `EspCloseCollection`, `EspGetCollectionId`, `EspGetCollectionType`, `EspUpdateCollection`, `EspEnumerateCollectionEntries`, `EspEnumerateCollectionIds` | `1..4` |
-| Context Keys | 4 | `EspSetClientContextKey`, `EspEnumerateAllClientContextKeys`, `EspSetEventObjectContextKey`, `EspEnumerateAllEventObjectContextKeys` | `2..3` |
-| Object References and Views | 21 | 16 `EspCreate*Reference*` constructors, `EspDuplicateEventObjectReference`, `EspCloseEventObjectReference`, `EspGetEventObjectFromReference`, `EspGetEventObjectType`, `EspGetEventObjectId` | `1..5` |
-| Property Queries | 15 | `EspQueryClientProperties`, `EspQueryProcessProperties`, `EspQueryThreadProperties`, `EspQueryTokenProperties`, `EspQueryFileProperties`, `EspQueryFileObjectProperties`, `EspQueryFileStreamProperties`, `EspQueryVolumeProperties`, `EspQueryDiskProperties`, `EspQueryRegistryKeyProperties`, `EspQueryRegistryKeyObjectProperties`, `EspQueryDesktopProperties`, `EspQueryKtmTransactionProperties`, `EspQueryPipeProperties`, `EspQueryMailslotProperties` | `4` |
-| Memory and String Utilities | 3 | `EspFreeMemory`, `EspInitUnicodeString`, `EspStringMatchesPattern` | `1..3` |
-| **Total** | **120** | All PE exports (`_DllMainCRTStartup` excluded as non-PE) | `0..5` |
+```text
+esptool.exe context [--guid <client-guid>] [--context-set] [--context-remove] [--context-enum] [--context-key <0..0x7FFFFFFF>] [--context-value <val>] [--context-value-type <int|string|binary>] [--context-op <create|create-or-replace|create-if-not-found|remove|modify>] [--context-transform <add|sub|mul|div|mod|bitand|bitor|bitxor|bitnot>] [--context-lifetime <client-session|boot-session>]
+```
 
-Boundary arities across the catalog are `0` (`EspAllocateEventNotification`) and `5` (`EspSetEventQueueStateChangeCallback` and `EspCreateFileStreamReferenceById`). `Event` properties are retrieved through `<query kind="event">` in `ESP_EVENT_NOTIFICATION_DATA_V1.EventQuery` rather than a standalone `EspQuery*Properties` export.
+This command acts on client context. The same options on `refs` or `query` can select object context. A key fits in 31 bits. The operation distinguishes creation, replacement, creation only when absent, removal, and modification. The transform selects arithmetic or bitwise processing for modification. Use `context --context-enum` to list keys without writing. When combining enumeration with update parameters, specify `--context-set` or `--context-remove` explicitly.
 
-### x64 Direct Dispatch and Void Return Normalization
+The caller supplies a 40-byte update. Enumeration returns 32-byte records with the key at offset 0, lifetime at 4, value type at 8, and value at 16. A key belongs to the selected client or event object. Key 7 on the client and key 7 on a process identify separate values.
 
-`EspApi::Invoke` (`EspApi.cpp`) casts the resolved export address directly to a 5-argument x64 function pointer and passes a fixed 5-slot `uintptr_t` argument array without an intermediate wrapper thunk. Callers zero-initialize all unused slots when an export's arity is below 5 so all five x64 argument positions carry defined values regardless of arity.
+## Diagnostics and permissions
 
-- **SEH Isolation**: Every raw export call executes inside a Win32 `__try` / `__except (EXCEPTION_EXECUTE_HANDLER)` block that catches structured exceptions without crashing the host process and returns the sign-extended `GetExceptionCode()` directly to the caller.
-- **`void` Return Normalization**: `EspApi::Invoke` identifies the two `void`-returning exports (`EspFreeMemory` and `EspFreeEventNotification`, both arity `1`) by symbol name and normalizes their non-faulting return value to `0` (`S_OK`) so undefined volatile return values left by heap deallocation routines are not misinterpreted as `HRESULT` failures.
+### exercise
 
-## Declarative XML Rule Engine, Schemas, and Comparand Encoders
+```text
+esptool.exe exercise [--isolated]
+```
 
-`esptool` compiles declarative `<esptool>` XML documents (`model/RuleDocument.h`, `model/RuleParser.cpp`) into WESP filter handles, collections, event configuration blobs, and `ESP_RULE_DESCRIPTOR` structures. Full XML syntax and attribute tables appear in `rules/README.md`.
+Runs the export diagnostics for the 120 public DLL entries. `--isolated` runs each export in a separate child process. The diagnostic dispatcher supplies up to five argument positions and clears unused positions. A structured exception returns its exception code. A completed call to `EspFreeMemory` or `EspFreeEventNotification` records zero because these exports return no status.
 
-### Document Structure, MTA Parsing, and Altitude Retry
+A resolved address establishes availability. Each JSON row distinguishes `resolved` from `invoked`. The `stage` field records `not_invoked`, `startup`, `timeout`, `exception`, or `api`. An isolated call requires a worker result that matches the process exit code. A worker startup failure or timeout does not count as an invocation. The timeout is 20 seconds per isolated call.
+
+A successful sweep requires at least one resolved export, invocation of every resolved export, and no faults. Individual functions can return errors for the diagnostic arguments. Check `failed` and each row's `result` and `fault` fields.
+
+### call-one
+
+```text
+esptool.exe call-one <export_name> [--raw-exit]
+```
+
+Selects one export by exact name. The command uses the same diagnostic inputs as `exercise`. `--raw-exit` suppresses ordinary output and returns the 32-bit result. The JSON `fault` field distinguishes a caught exception from a returned error with the same numeric value.
+
+### trust
+
+```text
+esptool.exe trust [--mvi-guid[=<guid>]] [--ifeo-tag <exe>:<1|2|clear>] [--permission <1|2|full|restricted|none>]
+```
+
+Reports Code Integrity, Secure Boot, process protection, token permissions, and image settings. It also tests registration and connection. An image setting and the effective WESP permission are separate results. The [security model](wesp_security_model.md) covers the platform's admission checks.
+
+### ppl
+
+```text
+esptool.exe ppl status
+```
+
+Reports the current process protection level, signer, and audit bit. A protected process light (PPL) classification is separate from the client identity.
+
+### token
+
+```text
+esptool.exe token status
+esptool.exe token set [--permission <full|restricted|monitoring|1|2>]
+esptool.exe token clear
+```
+
+`status` inspects the process token. `set` and `clear` change the `WESP://Permission` token attribute and require the system account with `SeTcbPrivilege`. The permission selector accepts restricted or monitoring (1) and full (2).
+
+### provision
+
+```text
+esptool.exe provision [--permission <full|restricted|1|2>]
+```
+
+Checks the account and privilege required for token changes. On success it reports the token attribute after the change. The attribute belongs to the process token.
+
+### ifeo-tag
+
+```text
+esptool.exe ifeo-tag <exe>:<1|2|clear>
+```
+
+Changes the per-image `WespPermissions` registry setting. The tool reports this mechanism as unsupported on this build. A successful registry operation does not establish WESP authorization.
+
+### Process options
+
+| Option | Scope |
+|---|---|
+| `--permission <value>` | Request a permission or select `none` for no provisioning. |
+| `--mvi-guid[=<guid>]` | Request the MVI client identity format, with first GUID field `0x4D564900`. |
+| `--no-provision` | Skip permission stamping and automatic removal of an existing attribute. `--clear-attribute` still requests removal explicitly. |
+| `--force-provision` | Request explicit provisioning. |
+| `--no-auto-provision` | Disable automatic selection based on the environment. |
+| `--clear-attribute` | Request removal of an existing token attribute. |
+| `--no-hop` | Keep execution in the current process. |
+| `--force-hop` | Request a child process for commands that support a worker. |
+| `--no-elevate` | Suppress automatic elevation and worker creation. |
+
+A worker does not start another worker. For eligible commands the explicit process options take precedence over automatic worker selection. A matching token attribute can avoid a change. The tool validates command usage before attempting a worker launch. Explicit `--permission none` also suppresses automatic removal. When the tool chooses to skip provisioning automatically on a test-signing system, it can clear an existing attribute on a process that does not run as a protected process light.
+
+## Windows service
+
+```text
+esptool.exe service install [--service <name>] [--pipe <name>] [--dll <path>] [--no-provision]
+esptool.exe service uninstall [--service <name>]
+esptool.exe service run [--service <name>] [--pipe <name>] [--dll <path>]
+esptool.exe service foreground [--pipe <name>] [--dll <path>] [--duration <ms>]
+```
+
+`install` registers a demand-start service under LocalSystem. `run` enters the Windows service dispatcher. `uninstall` requests a stop when needed and polls the service state at 100 ms intervals for up to 15 seconds before deletion. `foreground` hosts the same request handler in a console. A duration limit or console control event can request shutdown.
+
+Startup, request processing, and disconnection serialize access to the active session. Each request starts with fresh diagnostics, delivery counts, and query results. A retained session keeps its committed rules and their associated queries. A stop event interrupts pending waits. Shutdown joins the startup and timer threads before disconnecting the session.
+
+### Service protocol
+
+`esptool.exe ipc <subcommand> [arguments] [options]` sends a request to the local pipe `\\.\pipe\<name>`. The service uses byte mode, overlapped operations, and 64 KiB input and output buffers. It rejects remote pipe clients. The first pipe instance reserves the name. The service maintains 12 standby instances.
+
+The pipe access list grants access to the system account and administrators. A foreground host also includes the current user when the account differs from LocalSystem. On timeout or shutdown the host cancels the pending operation and drains its completion before releasing the operation's storage.
+
+The 4 MiB frame limit includes the command or response code and body. The four-byte length prefix sits outside that limit. The default client timeout is 15 seconds. `ipc exercise` uses 180 seconds. For duration-bound `monitor`, `rules`, `persist-rules`, `query`, `refs`, and `connect`, the timeout adds 15 seconds to the duration and stays between 15 seconds and one hour.
+
+The client sends a length followed by a command code and a body. Bit 31 of the code marks a structured request. The client writes version 2. The reader accepts versions 1 and 2. Each integer field below occupies four bytes. Strings carry a length prefix.
+
+| Part | Contents in transmission order |
+|---|---|
+| Common header | Version, first option mask |
+| Numeric fields | Duration, maximum notifications, collection type, collection lifetime |
+| Payload | Command data, such as the XML text read by the requesting process |
+| Base options | 28 strings in the order below |
+| Version 2 flags | Second option mask |
+| Version 2 numbers | Collection string flags, worker count, queue buffer count |
+| Version 2 strings | Context value type, operation, transform, queue GUID |
+| Version 2 vectors | Addition strings, then removal strings, each prefixed with an element count |
+
+The first mask has 31 flags. Each row lists the bits in ascending order.
+
+| Bits | Meaning |
+|---|---|
+| 0 through 4 | Presence of duration, count limit, collection type, lifetime, and collection lifetime |
+| 5 through 8 | Client name, pattern, input, and MVI identity requested |
+| 9 through 12 | Isolated execution, JSON output, IOCP delivery, compatibility option |
+| 13 through 17 | Add or replace, replace all, fresh session, all registrations, all client lifetimes |
+| 18 through 23 | Connected only, descriptor, clear queue, ignore case, from notification, duplicate |
+| 24 through 28 | Set context, enumerate context, enumerate collection IDs, open collection, remove context |
+| 29 and 30 | Expect zero, allow zero |
+
+The second mask uses bits 0 through 5 for explicit string flags, disabled pattern matching, case sensitivity, explicit worker count, explicit buffer count, and `--require-all-properties`, respectively. The first 28 strings retain the same positions in both versions.
+
+| Positions | Contents |
+|---|---|
+| 1 to 5 | Client GUID, collection GUID, MVI GUID, client name, altitude |
+| 6 to 10 | Family, process ID, thread ID, path, file ID |
+| 11 to 15 | Volume, stream, object name, event ID, requested properties |
+| 16 to 20 | Support list, event selector, pattern, pattern input, rule ID |
+| 21 to 25 | Remove, enable, and disable lists, state callback thresholds, export name |
+| 26 to 28 | Context key, context value, context lifetime |
+
+### Service commands
+
+The table gives the service command code and the principal arguments. The command code belongs to the named pipe protocol. The corresponding direct command defines the option values.
+
+| Code | Command | Principal arguments | Operation |
+| ---: | --- | --- | --- |
+| `1` | `ipc ping` | None | Check service readiness. |
+| `2` | `ipc status` | None | Read service status. |
+| `3` | `ipc exports` | None | Count exports resolved by the service. |
+| `4` | `ipc exercise` | `[--isolated]` | Run export diagnostics in a separate session. |
+| `5` | `ipc rules` | `(<rules.xml> \| --rules <path>) [--fresh] [--add-or-replace] [--replace-all] [--queue-guid <g>] [--max-workers <n>] [--queue-buffers <n>] [--state-callback <m[:r]>] [--clear-queue]` | Install the XML payload. For an ID update, replace the XML path with `--guid` and one [update selector](#rule-id-selectors). |
+| `6` | `ipc connect` | `[--guid <g>] [--client-name <n>] [--altitude <a>] [--queue-guid <g>] [--max-workers <n>] [--queue-buffers <n>]` | Connect a client and arm notifications. |
+| `7` | `ipc persist-rules` | `(<rules.xml> \| --rules <path>) [--fresh] [--add-or-replace] [--replace-all] [--queue-guid <g>] [--max-workers <n>] [--queue-buffers <n>] [--state-callback <m[:r]>] [--clear-queue]` | Install persisted rules. |
+| `8` | `ipc enum-rules` | `[--guid <g>] [--lifetime <1..4>] [--all-client]` | List rule IDs. |
+| `9` | `ipc remove-rules` | `[--guid <g>] [--rule-id <id> \| --remove-rule <ids> \| --lifetime <1..4> \| --all-client]` | Remove selected or all rules. Bulk removal also accepts `--clear-queue`. |
+| `10` | `ipc monitor` | `(<rules.xml> \| --rules <path>) [--guid <g>] [--fresh] [--add-or-replace] [--replace-all] [--duration <ms>] [--max <n>] [--expect-zero \| --allow-zero] [--iocp] [--queue-guid <g>] [--max-workers <n>] [--queue-buffers <n>] [--state-callback <m[:r]>] [--clear-queue]` | Receive notifications. |
+| `11` | `ipc clients` | `[--connected] [--descriptor]` | List client IDs and descriptors. |
+| `12` | `ipc queues` | `[--guid <g>] [--queue-guid <g>] [--lifetime <1..3>] [--max-workers <n>] [--queue-buffers <n>] [--clear-queue]` | Enumerate queues. Clearing applies to the enumerated queues across the selected lifetimes. A queue GUID alone requests creation for a temporary client. |
+| `13` | `ipc open-queue` | `[<queue-guid> \| --queue-guid <g>] [--guid <client-guid>] [--lifetime <1..3>] [--max-workers <n>] [--queue-buffers <n>] [--clear-queue]` | Open an existing queue by positional ID or client selection. Otherwise create a queue and reopen it from its owner session. |
+| `14` | `ipc unregister` | `--guid <g> \| --all` | Remove disconnected registrations. The active service client is excluded from bulk removal. |
+| `15` | `ipc refs` | `<kind> [natural-key-flags] [--guid <g>] [--properties <list>] [--require-all-properties] [--supported <all\|list>] [--duplicate] [--context-*] [--from-notify [--rules <path>]]` | Acquire an object reference. |
+| `16` | `ipc query` | `[--kind <family>] [--guid <g>] [--properties <list>] [--require-all-properties] [--supported <all\|list>] [--context-*] [--from-notify [--rules <path>]]` | Check support or query values. |
+| `17` | `ipc collections` | `[--type <1..3>] [--collection-lifetime <1..3>] [--collection-string-flags <0..3>] [--no-pattern-match] [--case-sensitive] [--collection-add <v>] [--collection-remove <v>] [--replace-all] [--enum-ids] [--open]` | Update or enumerate a collection. |
+| `18` | `ipc context` | `[--guid <g>] [--context-set] [--context-remove] [--context-enum] [--context-key <id>] [--context-value <val>] [--context-value-type <t>] [--context-op <op>] [--context-transform <tf>] [--context-lifetime <l>]` | Update or enumerate context keys. |
+| `19` | `ipc capabilities` | `[--event <id\|name>]` | Report event capabilities. |
+| `20` | `ipc trust` | `[--mvi-guid[=<g>]]` | Check the service's trust state. |
+| `21` | `ipc call-one` | `<export_name> [--raw-exit]` | Select a single export diagnostic. |
+| `22` | `ipc match-pattern` | `--pattern <glob> --input <text> [--ignore-case]` | Match a string against a pattern. |
+| `23` | `ipc enable-rule` | `--rule-id <guid> [--guid <client-guid>]` | Enable selected rules. |
+| `24` | `ipc disable-rule` | `--rule-id <guid> [--guid <client-guid>]` | Disable selected rules. |
+| `25` | `ipc delete-rule` | `--rule-id <guid> [--guid <client-guid>]` | Remove selected rules. |
+
+<a id="declarative-xml-rule-engine-schemas-and-comparand-encoders"></a>
+
+## XML rule documents
+
+The [XML rule reference](../rules/README.md) defines the grammar. The root `<esptool>` contains client settings, optional collections, and rules. The parser uses XmlLite and limits the input file to 64 MiB and filter nesting to 16 levels. Unknown elements and attributes fail validation.
+
+The following document selects process creation and requests the target process ID and image path.
 
 ```xml
-<?xml version="1.0" encoding="utf-8"?>
 <esptool>
-  <client name="esptool-example" altitude="385000"/>
-
-  <collections>
-    <collection name="blocked-binaries" type="string" lifetime="client-session">
-      <entry>$nt:C:\Windows\Temp\blocked_target.exe</entry>
-    </collection>
-  </collections>
-
-  <rules>
-    <rule name="block-execution" event="ProcessCreate" eventType="1000"
-          lifetime="client-session" action="block" blockReason="not_found">
-      <filter type="process" scope="target" property="20" comparand="4"
-              op="in" collection="blocked-binaries"/>
-      <query kind="process" scope="target" properties="6,20,1,2"/>
-    </rule>
-  </rules>
+	<client name="esptool-example" altitude="385000"/>
+	<rules>
+		<rule name="process-create" event="ProcessCreate" lifetime="client-session" action="notify">
+			<query kind="process" scope="target" properties="6,20"/>
+		</rule>
+	</rules>
 </esptool>
 ```
 
-- **COM Apartment and `XmlLite` Limits**: `main.cpp` initializes COM with `COINIT_MULTITHREADED` (`UniqueComApartment`, MTA) so background worker and notification threads share a uniform apartment model. `RuleParser` streams XML through `IXmlReader` (`xmllite.lib`), enforcing a 64 MiB maximum file size and a 16-level maximum filter nesting depth, and rejecting unknown event names (when numeric `eventType` is omitted), unknown property names, unknown XML elements, and unrecognized XML attributes.
-- **Client Registration and 32-Step Altitude Arbitration**: `<client>` configures `name` (default `esptool`, 1..256 UTF-16 code units), decimal `altitude` (default `385000`), and optional `guid` (random `CoCreateGuid` when omitted, or `{4D564900-...}` with `--mvi-guid`). When `EspRegisterClient` returns `0x800700B7` (`ERROR_ALREADY_EXISTS`), `EspSession` retries up to 32 times, incrementing the decimal altitude by `10` per attempt.
+A rule selects an event by name or numeric `eventType`. The event determines the available subjects and fields. A `<filter>` on a property selects a family and scope. A `field` filter targets an event value. A `<query>` requests values to include with the notification.
 
-### EventSchema and ESP_*_CONFIG Structures
+### Subjects and filters
 
-`EspEventSchema.h`, `EspEventConfigAbi.h`, and `EspIoConfigAbi.h` define the 47-entry event schema table across all 47 sparse event IDs (`0 = NONE` plus 46 active events). Each active rule embeds top-level descriptor slots and a per-event configuration blob:
+Sibling filters on the same field combine with AND. Filters on different subjects attach independently. A top-level process filter can describe the actor while a second filter describes the file involved in the same operation. A field unavailable on the selected event produces `E_INVALIDARG`.
 
-- **Top-Level `ESP_RULE_DESCRIPTOR` Slots (`+40..+1071`, 16 Fallback Object Slots)**:
-  - `EventConfig` (`+40`, 64B, carrying the per-event `EventTypeConfig` pointer at `+96`).
-  - `ClientConfig` (`+104`, 56B).
-  - `CurrentThreadConfig` (`+160`, 520B, including `TokenConfig` at `+224`, `OwningProcessConfig` at `+288`, `OwningProcess.Token` at `+352`, `OwningProcess.ImageFile` at `+416..+608`, and `OwningProcess.ParentProcessConfig*` at `+672`).
-  - `CurrentProcessConfig` (`+680`, 392B, including `TokenConfig` at `+744`, `ImageFile` `FileStream`/`File`/`Volume`/`Disk` at `+808..+1000`, and `ParentProcessConfig*` at `+1064`).
-- **Per-Event Configuration Blob (0..1,864 Bytes)**: Sized per event in the event schema table (maximum 1,864 bytes on `3002` `FsSetFileInformation`) and populated with 14 domain object configuration blocks plus 19 value and composite configuration structures. Each domain object block starts with a 64-byte `ESP_<DOMAIN>_CONFIG` base header: `Flags` (`+0`), `Filter` (`+8`), `ContextKeyCount`/`Ptr` (`+16`/`+24`), `IncludeInNotification` (`+32`), `Bindings` (`+36`/`+40`), and `PropertyIdsCount`/`Ptr` (`+48`/`+56`).
-- **14 Standalone `FFI 3` Value Configs**:
+`<not>` requires one child. Each `<and>`, `<or>`, or `<xor>` requires at least two inputs for the same subject. An expression can test different properties of one object. Standalone values must share the field and comparison type. The builder combines the first two inputs, then combines that result with each remaining input in order.
 
-| Structure | Size | Notes |
-|---|---|---|
-| `ESP_INTEGER_CONFIG`, `ESP_BOOL_CONFIG`, `ESP_EA_LIST_CONFIG` | 16B | Scalar and EA-list value slots. |
-| `ESP_NETWORK_IP_ADDRESS_CONFIG`, `ESP_NETWORK_PORT_CONFIG` | 8B | Network address and port value slots. |
-| `ESP_STRING_CONFIG`, `ESP_BINARY_CONFIG`, `ESP_SID_CONFIG`, `ESP_SECURITY_DESCRIPTOR_CONFIG`, `ESP_MEMORY_ADDRESS_BASIC_CONFIG`, `ESP_REG_DATA_CONFIG` | 24B | Standard string, binary, security, memory, and registry-data value slots. |
-| `ESP_PATH_CONFIG` | 24B | `+20 Format` (`1 = DOS`, `2 = NT`). |
-| `ESP_BYTE_RANGE_CONFIG` | 24B | Supports standalone `lengthKey` binding. |
-| `ESP_ECP_LIST_CONFIG` | 24B | Carries `ESP_ECP_DESCRIPTOR_CONFIG[]` entries via `<include-value field="EcpList" ecpGuid="..." includeEcpContext="true\|false"/>`. |
+The generic constructor `EspCreateFilter` takes a comparison and an output argument. A typed constructor also takes the property ID first. See [filter types and SDK constructors](../rules/README.md#filter-types) for the XML mapping and [property names](../rules/README.md#property-names) for each family's IDs and aliases.
 
-- **5 Composite Event Configs**:
-  - `ESP_ECP_DESCRIPTOR_CONFIG` (24B).
-  - `ESP_REG_VALUE_QUERY_CONFIG` (64B): Supports standalone `OldData`/`NewData`/`Data` `IncludeInNotification`.
-  - `ESP_REMOTE_CLIENT_CONFIG` (88B): Supports standalone `RemoteClient` `IncludeInNotification`.
-  - `ESP_ACCESS_STATE_CONFIG` (152B): Exposes all 5 value fields plus `SubjectToken` at `scope="subject"` on `2000`, `2001`, `5000`, and `6000`.
-  - `ESP_IO_OPERATION_CONFIG` (1,384B): Present across all 19 I/O events (`2000..2004`, `3000..3009`, `4000`, `4002`, `5000`, `6000`). Exposes 5 base value slots (`IoFlags`, `IrpFlags`, `OperationFlags`, `RequestorModeIsKernelMode`, `IoPriorityHint`) plus nested `requestor-thread-process` (`process` `@144`, `token` `@208`), `requestor-thread-image` (`filestream..disk` `@272..@464`), and `requestor-image` (`filestream..disk` `@664..@856`). On the 17 non-pipe/mailslot I/O events, it also exposes `fileobject-volume` (`volume` `@1064`, `disk` `@1128`, union tag `2` at `+1056`).
-- **24 Canonical `ObjectSlotSpec` Scopes**: `EspEventSchema.h` defines 24 canonical event-slot scopes across the 47 event schemas, spanning `target*`, `source*`, `creator*`, `requestor*`, `lock-owner*`, `owning-process`, `process-image`, `parent`, `result`, `subject`, `file-ktm`, and `fileobject-volume` (see [Scope Routing and Top-Level Fallback Slots](../rules/README.md#scope-routing-and-top-level-fallback-slots) for the complete alphabetical list and per-event slot mappings).
-- **Object `Flags` and `ESP_PROCESS_CONFIG` Parent-Chain Ancestry (`scope="parent"` / `"ancestors"`)**:
-  - `IsValidDomainObjectFlags` enforces per-domain `Flags` bounds for `skipIfAbsent="true"` (`0x01`), `objectFlags`, and `processFlags`. Seven domain configs accept `SKIP_IF_OBJECT_ABSENT` (`0x01`): `Thread`, `Process`, `Token`, `FileStream`, `FileObject`, `Disk`, and `KtmTransaction`; the remaining seven (`File`, `Volume`, `RegistryKey`, `RegistryKeyObject`, `Desktop`, `Pipe`, and `Mailslot`) require `Flags == 0`.
-  - `ESP_PROCESS_CONFIG` accepts bitmask values `0x00..0x1F`: `0x01` (`SKIP_IF_OBJECT_ABSENT`), `0x02` (`INCLUDE_EVENT_OBJECT_PARENT_CHAIN`), `0x04` (`QUERY_PROPERTIES_PARENT_CHAIN`), `0x08` (`FILTER_MATCH_ANY_PARENT`), and `0x10` (`FILTER_MATCH_ALL_PARENTS`, mutually exclusive with `0x08`).
-  - `AttachParentChainProcessFilter` allocates 1..8 nested `ESP_PROCESS_CONFIG` nodes (`parentDepth="1..8"`, default `1`), chains each node's `ParentProcessConfig` pointer at offset `+384`, attaches the filter to the terminal depth node, and defaults `scope="ancestors"` to `0x08` (`FILTER_MATCH_ANY_PARENT`). It supports top-level descriptor slots (`ESP_RULE_DESCRIPTOR` `+680` `CurrentProcessConfig` and `+288` `CurrentThread.OwningProcess`) as well as qualified parent scopes (`actor-parent`, `actor-thread-parent`, `requestor-parent`, `source-parent`, `target-process-parent`, `lock-owner-parent`, `creator-parent`, `target-parent`, and their `-ancestors` variants). Union tags (`+0 = 2` on `8000`/`8001`) are applied before child-flag mutation, and parent `<query>`, `<bind-property>`, `<context-write>` (including nested token and image-file slots), and inclusion flags (via `PropagateProcessPtrInclusions`) propagate down the chain. All allocated parent-chain nodes are released during `EspSession::Disconnect()`.
-- **`VolumeMount` (`4000`) `TargetFileObject` Invariant**: On `4000` (`VolumeMount`), `ESP_IO_OPERATION_CONFIG.TargetFileObjectConfig.IncludeInNotification` (`+960`) must remain `0` because `EspFsVolumePreMount` passes a null `TargetFileObject` pointer; `wesp.sys` `Rule::build` accepts a non-zero `TargetFileObject` configuration, but runtime filter evaluation always yields `NotPresent` and setting `+960` non-zero aborts notification construction (`RelatedObjectCollection`).
+The families contain 143 standard IDs. Of those, 142 have comparison types. Token property 1 (`DEFAULT_DACL`) supports queries alone. A support result does not establish permission to use a property in a rule. A context-key property sets bit 31 of the key.
 
-### Multi-Slot Filter Routing and Combinator Left-Folding
+### Event configuration
 
-`AttachFilterToDescriptor` and `BuildAndAttachRuleConfig` (`EspRuleInstall.cpp`) validate every filter-to-slot mapping before submitting rules:
+An event-specific configuration can include objects, value fields, and requested properties. The common object configuration contains the filter, context configuration, inclusion flag, property count, and property array. The [SDK configuration records](wesp_re_tech_reference.md#configuration-records) give the x64 sizes and field offsets for each value type.
 
-- **Slot Attachment Validation**: `AttachFilterToDescriptor` returns `E_INVALIDARG` (`0x80070057`) whenever an object `<filter kind="..." scope="...">` or value `<filter field="...">` cannot map to a legal slot on the target `ESP_EVENT_TYPE`; silent no-op attachment is prohibited.
-- **Multi-Slot vs Same-Slot `<filter>` Siblings**: A `<rule>` can declare multiple `<filter>` children. Siblings resolving to distinct object or value slot offsets attach independently to their respective per-event configuration blob or `ESP_RULE_DESCRIPTOR` slots (enabling simultaneous actor-process, target-file, and standalone value predicates in one rule). Siblings resolving to the same slot combine automatically via `EspCreateAndFilter`.
-- **Homogeneous Combinator Trees and 3+-Child RAII Folding**: `ValidateHomogeneousFilterCtor` checks that `<and>`, `<or>`, `<xor>`, and `<not>` subtrees bind to a single constructor and slot before invoking `espclient.dll` combinator exports (`EspCreateAndFilter`, `EspCreateOrFilter`, and `EspCreateXorFilter` via `Filter::new_composite` reject cross-domain handles). Combinator nodes with 3 or more children left-fold binary `EspCreateAndFilter`, `EspCreateOrFilter`, or `EspCreateXorFilter` calls under RAII `UniqueFilterHandle` ownership (`EspCloseFilter`), preventing handle leaks on mid-tree errors.
+In an `esptool` document, `format` selects DOS or NT paths for notification values. A byte range can bind its length with `lengthKey` alone. For `<include-value field="EcpList">`, `ecpGuid` selects the extended create parameter and `includeEcpContext` requests its context. See the [XML attributes](../rules/README.md#bind-a-value) for binding options.
 
-### PropertySchema and Official Property Catalog
+An extended create parameter descriptor occupies 24 bytes. A registry value query configuration occupies 64 bytes. Remote client and access state configurations occupy 88 and 152 bytes respectively.
 
-`EspFilterSchema.h` catalogs 17 filter constructors (`ctor 0` = `EspCreateFilter` for standalone `FFI 3` value slots, plus `ctors 1..16` = `EspCreate<Domain>Filter`), separating public `Esp::FilterType` numbers from `espclient.dll` internal Rust FFI filter kinds via `EspFilterTypeToFfiCode` (`{1->3, 3->1, 6->7, 7->8, 8->6}` applied by `Esp::Details::CreateFilterInternal`), along with 143 official properties (142 filterable) and 16 correlation macros:
+The 19 I/O events with IDs 2000 through 2004, 3000 through 3009, 4000, 4002, 5000, and 6000 share a 1,384-byte operation configuration. It begins with flags at 0, the requesting thread at 16, the requesting process at 536, and the target file object at 928. Volume mount has no target file object for this purpose.
 
-| Ctor | Public `FilterType` | Rust FFI | Family (`kind`) | Export | Property IDs | Tier and Filter Notes |
-|---|---|---|---|---|---|---|
-| `0` | `1` | `3` | Standalone value (`field`) | `EspCreateFilter` (`FFI 3`) | Per-event value slots | Comparands `2..18` (`Comparand 14 = PATH` is exclusive to `FFI 3`). |
-| `1` | `2` | `2` | `client` | `EspCreateClientFilter` | `1` (`IS_CONNECTED`) | Tier 1 + `ESP_CLIENT_PROPERTY_ID_CONTEXT_KEY(k)`. |
-| `2` | `14` | `14` | `desktop` | `EspCreateDesktopFilter` | `1` (`NAME`) | Tier 1 + `CONTEXT_KEY(k)`. |
-| `3` | `10` | `10` | `disk` | `EspCreateDiskFilter` | `1..13` | Tier 1 + `CONTEXT_KEY(k)`. |
-| `4` | `3` | `1` | `event` | `EspCreateEventFilter` | `1..3` (`PREVIOUS_MODE_IS_KERNEL_MODE`, `NTSTATUS`, `EVENT_TIME`) | `Event:2` (`NTSTATUS`) is completion-only (`Action 2` or `RuleFlags 0x2`). |
-| `5` | `6` | `7` | `file` | `EspCreateFileFilter` | `1..18` | Tier 1 + `CONTEXT_KEY(k)`. |
-| `6` | `7` | `8` | `fileobject` | `EspCreateFileObjectFilter` | `1..28` | Tier 1 + `CONTEXT_KEY(k)`. |
-| `7` | `8` | `6` | `filestream` | `EspCreateFileStreamFilter` | `1..4` | Tier 1 + `CONTEXT_KEY(k)`. |
-| `8` | `11` | `11` | `registry` | `EspCreateRegistryKeyFilter` | `1..4` | Tier 1 + `CONTEXT_KEY(k)`. |
-| `9` | `12` | `12` | `registry-key-object` | `EspCreateRegistryKeyObjectFilter` | `1..2` | Tier 1 + `CONTEXT_KEY(k)`. |
-| `10` | `5` | `5` | `process` | `EspCreateProcessFilter` | `1..23` (`1 = COMMAND_LINE`, `2 = CREATE_TIME`, `6 = PID` [aliases `Pid`, `Id`, `ProcessId`], `13 = SESSION_ID`, `20 = IMAGE_FILE_NT_PATH`) | `Process:1..21` Tier 1; `Process:22..23` (`IS_WESP_CLIENT`, `IS_WESP_CLIENT_SELF`) Tier 0. |
-| `11` | `4` | `4` | `thread` | `EspCreateThreadFilter` | `1..11` (`1 = TID` [aliases `Tid`, `Id`, `ThreadId`], `2 = CREATE_TIME`, `3 = IS_SYSTEM_THREAD`, `4 = IS_ATTACHED_TO_HOST_SILO`) | Tier 1 + `CONTEXT_KEY(k)`. |
-| `12` | `18` | `18` | `token` | `EspCreateTokenFilter` | `1..12` | `Token:1` (`DEFAULT_DACL`) is query-only (`EspCreateTokenFilter` returns `0x80004001` `E_NOTIMPL`; `EspFilterSchema` rejects it with `E_NOTIMPL`). `Token:2..12` filterable. |
-| `13` | `9` | `9` | `volume` | `EspCreateVolumeFilter` | `1..16` | Tier 1 + `CONTEXT_KEY(k)`. |
-| `14` | `16` | `16` | `pipe` | `EspCreatePipeFilter` | `1..2` (`NT_PATH`, `DOS_PATH`) | Tier 1 + `CONTEXT_KEY(k)`. |
-| `15` | `17` | `17` | `mailslot` | `EspCreateMailslotFilter` | `1..2` (`NT_PATH`, `DOS_PATH`) | Tier 1 + `CONTEXT_KEY(k)`. |
-| `16` | `15` | `15` | `ktm` | `EspCreateKtmTransactionFilter` | `1..3` (`TRANSACTION_ID`, `STATE`, `OUTCOME`) | Tier 1 + `CONTEXT_KEY(k)`. |
+Pipe creation uses event 5000. Opening an existing pipe uses file-object open (2001) with file-object property 28 set to target type 3. The other target types are 0 for absent, 1 for a file stream, 2 for a volume, and 4 for a mailslot.
 
-Every family `1..16` also supports `ESP_<FAMILY>_PROPERTY_ID_CONTEXT_KEY(key)` (setting bit 31 [`0x80000000`] on a 31-bit key `0..0x7FFFFFFF`), which requires Tier 0 (`Permissions == 2` or unattributed test-signing).
+`skipIfAbsent="true"` selects object flag `0x01` for threads, processes, tokens, file streams, file objects, disks, and transactions. The remaining object configurations require zero flags. The process flags add the following choices.
 
-### 18 ESP_COMPARISON_TYPE Encoders and Path Expansion
+| Bit | Process behavior |
+|---|---|
+| `0x02` | Include the parent chain. |
+| `0x04` | Query properties along the parent chain. |
+| `0x08` | Match any parent. |
+| `0x10` | Match all parents. |
 
-`EspComparandEncode.h` and `EspComparandEncode.cpp` encode all 18 `ESP_COMPARISON_TYPE` structures (`1..18`; `0` is rejected):
+The final two choices are mutually exclusive. A parent or ancestor filter selects `parentDepth` from 1 through 8. Each linked process configuration occupies 392 bytes.
 
-| Code | `ESP_COMPARISON_TYPE` | Size | Wire Layout and Encoding Contract |
+### Comparison data
+
+The table describes the x64 input to filter construction. Byte offsets are relative to the selected comparison. The client compiles these values into predicates before transferring the rule.
+
+| Code | `ESP_COMPARISON_TYPE` | Size | Input layout and encoding |
 |---|---|---|---|
 | `1` | `CONTEXT_KEY` | 64B | `+0 ComparisonType` (`1 = KEY_EXISTS`, `2 = KEY_NOT_FOUND`, `3 = INTEGER`, `4 = STRING`, `5 = BINARY`), `+8` union of `ESP_INTEGER_COMPARISON` (56B), `ESP_STRING_COMPARISON` (32B), or `ESP_BINARY_COMPARISON` (48B). Empty-value inference resolves collection type when `collection="..."` is specified. |
-| `2` | `BOOL` | 16B | `+0 ComparisonType` (`1 = EQUALS`, `2 = NOT_EQUALS`), `+4 SourceType` (`1 = RAW`, `2 = BINDING_KEY`), `+8` union `{ BOOL Value; UINT64 BindingKey; }` (8B). |
-| `3` | `INTEGER` | 56B | `+0 ComparisonType` (`1..11`: `1..6` `==`, `!=`, `<`, `<=`, `>`, `>=`; `7 = ARE_ALL_FLAGS_SET`, `8 = ARE_ALL_FLAGS_CLEAR`, `9 = IS_ANY_FLAG_SET`, `10 = IS_ANY_FLAG_CLEAR`, `11 = IS_IN_COLLECTION`), `+8` 16B `LhsTransformList` (`ESP_NUMERICAL_TRANSFORM_TYPE` `1..9`: `ADD`, `SUBTRACT`, `MULTIPLY`, `DIVIDE`, `MODULO`, `BITWISE_AND`, `BITWISE_OR`, `BITWISE_XOR`, `BITWISE_NOT`), `+24` union of `ESP_COLLECTION` (for `11`, unsigned `UINT64` collection) or 32B `ESP_INTEGER_VALUE_SOURCE` (`SourceType`, `RhsTransformList`, `Raw`/`BindingKey`). |
-| `4` | `STRING` | 32B | `+0 ComparisonType` (`1 = EQUALS`, `2 = NOT_EQUALS`, `3 = PATTERN_MATCH`, `4 = IS_IN_COLLECTION`), `+8` `ESP_COLLECTION` or 24B `ESP_STRING_VALUE_SOURCE` (`+8 SourceType`, `+12 BOOL CaseSensitive` [4B], `+16 ESP_UNICODE_STRING` or `BindingKey`). XML `op="contains"` wraps the value in `*<escaped>*` after `EscapeWespPatternLiteral` (`\|` escape for `\|`, `*`, and `?`). |
+| `2` | `BOOL` | 16B | `+0 ComparisonType` (`1 = EQUALS`, `2 = NOT_EQUALS`), `+4 SourceType` (`1 = RAW`, `2 = BINDING_KEY`), `+8` union `{ BOOL Value. UINT64 BindingKey. }` (8B). |
+| `3` | `INTEGER` | 56B | `+0 ComparisonType` (`1..11`. Codes `1..6` select `==`, `!=`, `<`, `<=`, `>`, `>=`. `7 = ARE_ALL_FLAGS_SET`, `8 = ARE_ALL_FLAGS_CLEAR`, `9 = IS_ANY_FLAG_SET`, `10 = IS_ANY_FLAG_CLEAR`, `11 = IS_IN_COLLECTION`), `+8` 16B `LhsTransformList` (`ESP_NUMERICAL_TRANSFORM_TYPE` `1..9` in order are `ADD`, `SUBTRACT`, `MULTIPLY`, `DIVIDE`, `MODULO`, `BITWISE_AND`, `BITWISE_OR`, `BITWISE_XOR`, `BITWISE_NOT`), `+24` union of `ESP_COLLECTION` (for `11`, unsigned `UINT64` collection) or 32B `ESP_INTEGER_VALUE_SOURCE` (`SourceType`, `RhsTransformList`, `Raw`/`BindingKey`). |
+| `4` | `STRING` | 32B | `+0 ComparisonType` (`1 = EQUALS`, `2 = NOT_EQUALS`, `3 = PATTERN_MATCH`, `4 = IS_IN_COLLECTION`), `+8` `ESP_COLLECTION` or 24B `ESP_STRING_VALUE_SOURCE` (`+8 SourceType`, `+12 BOOL CaseSensitive` [4B], `+16 ESP_UNICODE_STRING` or `BindingKey`). |
 | `5` | `STRING_LIST` | 40B | `+0 ComparisonType` (`1 = CONTAINS`, `2 = DOES_NOT_CONTAIN`), `+8` embedded 32B `ESP_STRING_COMPARISON` (supporting raw strings, binding keys, and string `ESP_COLLECTION` handles across all 4 string operators). |
 | `6` | `BINARY` | 48B | `+0 ComparisonType` (`1 = EQUALS`, `2 = NOT_EQUALS`, `3 = IS_IN_COLLECTION`), `+4 LhsOffset`, `+8 LhsLength`, `+16` binary `ESP_COLLECTION` (`CollectionType = 3`) or 32B `ESP_BINARY_VALUE_SOURCE` (`SourceType`, `RhsOffset`, `RhsLength`, `ESP_BUFFER` / `BindingKey`). See binary literal decoding below. |
-| `7` | `EA_LIST` | 104B | `+0 ComparisonType` (`1 = CONTAINS`, `2 = DOES_NOT_CONTAIN`), `+8 EaName` (48B `ESP_BINARY_COMPARISON`), `+56 EaValue` (48B `ESP_BINARY_COMPARISON`). Sub-predicate XML attributes (`eaNameOp`, `eaNameLhsOffset`, `eaValueOp`, `eaValueCollection`, etc.) expose non-`EQUALS` ops, slices, collections, and binding keys. |
-| `8` | `ECP_LIST` | 120B | `+0 ComparisonType` (`1 = CONTAINS`, `2 = DOES_NOT_CONTAIN`), `+8 Ecp` (48B `ESP_BINARY_COMPARISON`), `+56 IsFromUserMode` (16B `ESP_BOOL_COMPARISON`), `+72 Contents` (48B `ESP_BINARY_COMPARISON`). Sub-predicate XML attributes (`ecpGuid*`, `ecpIsFromUserMode*`, `ecpContents*`) expose non-`EQUALS` ops, binary slices, collections, and binding keys. |
-| `9` | `BYTE_RANGE` | 24B | `+0 ComparisonType` (`1 = SUBSET`, `2 = INTERSECTING`, `3 = DISJOINT`), `+8 Offset`, `+16 Length` (`Length > 0` and non-overflow bounds are enforced by `esptool` and `wesp.sys`; `espclient.dll` `ComparisonFilterDescriptor::try_from_bytes` copies `Offset` and `Length` verbatim). |
+| `7` | `EA_LIST` | 104B | `+0 ComparisonType` (`1 = CONTAINS`, `2 = DOES_NOT_CONTAIN`), `+8 EaName` (48B `ESP_BINARY_COMPARISON`), `+56 EaValue` (48B `ESP_BINARY_COMPARISON`). XML attributes (`eaNameOp`, `eaNameLhsOffset`, `eaValueOp`, `eaValueCollection`, and related attributes) expose other operators, slices, collections, and binding keys. |
+| `8` | `ECP_LIST` | 120B | `+0 ComparisonType` (`1 = CONTAINS`, `2 = DOES_NOT_CONTAIN`), `+8 Ecp` (48B `ESP_BINARY_COMPARISON`), `+56 IsFromUserMode` (16B `ESP_BOOL_COMPARISON`), `+72 Contents` (48B `ESP_BINARY_COMPARISON`). XML attributes (`ecpGuid*`, `ecpIsFromUserMode*`, `ecpContents*`) expose other operators, binary slices, collections, and binding keys. |
+| `9` | `BYTE_RANGE` | 24B | `+0 ComparisonType` (1 subset, 2 intersecting, 3 disjoint). The offset starts at 8 and the positive length at 16. Their sum must fit. |
 | `10` | `REG_DATA` | 64B | `+0 ComparisonType` (`1 = INTEGER`, `2 = STRING`, `3 = BINARY`), `+8` union of `ESP_INTEGER_COMPARISON`, `ESP_STRING_COMPARISON`, or `ESP_BINARY_COMPARISON`. |
 | `11` | `SID` | 16B | `+0 ComparisonType` (`1 = EQUALS`, `2 = NOT_EQUALS`), `+4 Format` (`1 = BINDING_KEY`, `2 = RAW`, `3 = SDDL`), `+8` `SID*` / `PCWSTR` / `BindingKey`. |
-| `12` | `TOKEN_GROUPS` | 80B | `+0 ComparisonType` (`1 = CONTAINS`, `2 = DOES_NOT_CONTAIN`), `+8 SidComparison` (16B `ESP_SID_COMPARISON`), `+24 AttributesComparison` (56B `ESP_INTEGER_COMPARISON`). Sub-predicate XML attributes (`tokenSid*`, `tokenAttributes*`) expose non-`EQUALS` ops, transforms, collections, and binding keys. |
-| `13` | `TOKEN_PRIVILEGES` | 112B | `+0 ComparisonType` (`1 = CONTAINS`, `2 = DOES_NOT_CONTAIN`), `+8 LuidComparison` (48B `ESP_BINARY_COMPARISON` over 8B `LUID` via `LookupPrivilegeValueW`), `+56 AttributesComparison` (56B `ESP_INTEGER_COMPARISON`). Sub-predicate XML attributes (`tokenLuid*`, `tokenAttributes*`) expose non-`EQUALS` ops, transforms, collections, and binding keys. |
-| `14` | `PATH` | 40B | Exclusive to `FFI 3` (`EspCreateFilter` on `ESP_PATH_CONFIG` value slots; rejected on `ctors 1..16` with `E_INVALIDARG`). Carries `+0 ESP_PATH_FORMAT` (`1 = DOS`, `2 = NT`) and `+8 ESP_STRING_COMPARISON` (32B). |
+| `12` | `TOKEN_GROUPS` | 80B | `+0 ComparisonType` (`1 = CONTAINS`, `2 = DOES_NOT_CONTAIN`), `+8 SidComparison` (16B `ESP_SID_COMPARISON`), `+24 AttributesComparison` (56B `ESP_INTEGER_COMPARISON`). XML attributes (`tokenSid*`, `tokenAttributes*`) expose other operators, transforms, collections, and binding keys. |
+| `13` | `TOKEN_PRIVILEGES` | 112B | `+0 ComparisonType` (`1 = CONTAINS`, `2 = DOES_NOT_CONTAIN`), `+8 LuidComparison` (48B `ESP_BINARY_COMPARISON` over 8B `LUID` via `LookupPrivilegeValueW`), `+56 AttributesComparison` (56B `ESP_INTEGER_COMPARISON`). XML attributes (`tokenLuid*`, `tokenAttributes*`) expose other operators, transforms, collections, and binding keys. |
+| `14` | `PATH` | 40B | For `ESP_PATH_CONFIG` with `EspCreateFilter`. Format 1 denotes DOS and 2 denotes NT. The embedded `ESP_STRING_COMPARISON` starts at 8. |
 | `15` | `NETWORK_IP_ADDRESS` | 56B | `+0 ComparisonType` (`1 = INCLUDES`, `2 = IN_RANGE` span or CIDR subnet, `3 = IS_IN_COLLECTION`), IPv4 (4B) or IPv6 (16B) address or binary IP `ESP_COLLECTION` (`CollectionType = 3`). |
 | `16` | `NETWORK_PORT` | 16B | `+0 ComparisonType` (`1 = EQUALS`, `2 = NOT_EQUALS`, `3 = IN_RANGE`, `4 = IS_IN_COLLECTION`), 16-bit host-order port scalar, inclusive range, or integer port `ESP_COLLECTION` (`CollectionType = 1`). |
-| `17` | `MEMORY_ADDRESS_BASIC` | 448B | 8 inline 56B `ESP_INTEGER_COMPARISON` slots (`BaseAddress`, `AllocationBase`, `AllocationProtect`, `PartitionId` at `+168`, `RegionSize`, `State`, `Protect`, `Type`), with full `mbi<Field>*` sub-predicate ops, transforms, collections, and binding keys. |
-| `18` | `SECURITY_DESCRIPTOR` | 80B | `+0 Owner` (16B `ESP_SID_COMPARISON`), `+16 PrimaryGroup` (16B `ESP_SID_COMPARISON`), `+32 Raw` (48B `ESP_BINARY_COMPARISON`, hex or SDDL via `ConvertStringSecurityDescriptorToSecurityDescriptorW`); no separate DACL/SACL comparison fields exist in the WESP SDK. Sub-predicate XML attributes (`sdOwner*`, `sdGroup*`, `sdRaw*`) expose non-`EQUALS` ops, slices, collections, and binding keys. |
+| `17` | `MEMORY_ADDRESS_BASIC` | 448B | 8 inline 56B `ESP_INTEGER_COMPARISON` slots (`BaseAddress`, `AllocationBase`, `AllocationProtect`, `PartitionId` at `+168`, `RegionSize`, `State`, `Protect`, `Type`), with full `mbi<Field>*` field operations, transforms, collections, and binding keys. |
+| `18` | `SECURITY_DESCRIPTOR` | 80B | `+0 Owner` (16B `ESP_SID_COMPARISON`), `+16 PrimaryGroup` (16B `ESP_SID_COMPARISON`), `+32 Raw` (48B `ESP_BINARY_COMPARISON`, hex or SDDL via `ConvertStringSecurityDescriptorToSecurityDescriptorW`). The SDK has no separate DACL or SACL comparison field. XML attributes (`sdOwner*`, `sdGroup*`, `sdRaw*`) expose other operators, slices, collections, and binding keys. |
 
-**Binary Literal Decoding (`ParseBinaryText`)**: Explicit `guid:<value>` prefixes and canonical hyphenated or braced GUIDs (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` or `{...}`) encode in mixed-endian Windows `GUID` byte order (`Data1..3` little-endian). Bare 32-hex strings without hyphens and `0x...` hex literals decode as sequential raw bytes, while `ascii:` encodes literal ASCII bytes.
+Binary literals with `guid:` or a canonical hyphenated GUID use the Windows GUID byte layout. The first three components use little-endian storage. A bare 32-digit hexadecimal string and a `0x` byte sequence preserve byte order. The prefix `ascii:` selects literal ASCII bytes.
 
-**Unsigned 64-Bit Integer and Negative-Literal Parsing**: `wesp.sys` (`evaluate_numeric_op` and `IntegerCollection`) performs unsigned 64-bit arithmetic and comparisons. `esptool` accepts `0..UINT64_MAX`, an optional leading `+`, and signed two's-complement negative inputs for equality/bitmask operators and integer collections, while rejecting negative literals on ordered comparisons (`lt`, `le`, `gt`, `ge`, ops `3..6`).
+Integer comparisons and integer collections use unsigned 64-bit values. Equality and bitmask operations accept signed negative input in two's complement form. Ordered comparisons reject negative literals. The string operator `contains` escapes pattern characters before adding a wildcard on either side.
 
-#### Path Prefix Expansion
+### Path expansion
 
-Path prefix macros in XML `<entry>` / `<filter value="...">` and CLI `--path` arguments on `refs` and `query` expand to native NT kernel paths before encoding (`EspNtPath.cpp`):
+The tool expands path prefixes before creating the filter or reference descriptor. The prefix `$nt:` selects a native device path. The prefix `$reg:` selects a registry path.
 
-| Macro / Input Prefix | Kernel Expansion (`ExpandWin32ToNtDevice` / `ExpandRegistryPath`) |
+| Input prefix | Expansion |
 |---|---|
 | `$nt:\\?\UNC\...`, `$nt:\\server\share...` | `\Device\Mup\...` |
 | `$nt:\\.\pipe\...`, `$nt:\\?\pipe\...` | `\Device\NamedPipe\...` |
@@ -841,273 +690,160 @@ Path prefix macros in XML `<entry>` / `<filter value="...">` and CLI `--path` ar
 | `$reg:HKCC\...` | `\Registry\Machine\System\CurrentControlSet\Hardware Profiles\Current\...` |
 | `$reg:HKCU\...` | `\Registry\User\<CurrentProcessTokenUserSid>\...` |
 
-For literal drive targets, `ExpandWin32ToNtDevice` opens existing paths via `CreateFileW` (`NtQueryInformationFile` and `GetFinalPathNameByHandleW`), resolves the drive prefix via `QueryDosDeviceW` (falling back to the final NT path prefix), and walks path components with `FindFirstFileW` to produce `\Device\HarddiskVolumeN\...` with on-disk casing. When the input contains WESP wildcard or escape characters (`*`, `?`, or `|`), `ExpandWin32ToNtDevice` bypasses `CreateFileW` and skips `FindFirstFileW` probing from the first wildcard segment onward so pattern tokens remain verbatim.
+For an existing path the tool can resolve the device name and on-disk casing. A wildcard pattern retains its pattern text during expansion. The 24-byte `ESP_PATH` holds the format at 0 and the counted string at 8. Format 1 denotes a DOS path and 2 an NT path.
 
-## Rule Descriptor ABI, Native Enforcement, Rule Updates, and EventModify
+### Rule descriptor
 
-### Binary ESP_RULE_DESCRIPTOR Layout
+The x64 `ESP_RULE_DESCRIPTOR` occupies 1,128 bytes. `esptool` reserves 1,152 bytes for a padded copy with the same field offsets. The table uses offsets from the start of the descriptor. The event-specific configuration is a separate allocation whose size depends on the event.
 
-`EspRuleInstall.cpp` compiles each rule specification into the 1,128-byte `ESP_RULE_DESCRIPTOR` ABI structure (`EspRuleAbi.h` zero-initializes 1,152 bytes) and passes it to `EspCreateRule`:
+| Offset | Size | Field and layout |
+|---:|---:|---|
+| 0 | 16 | `RuleId` identifies the rule. |
+| 16 | 8 | `OrderGroup` orders top-level rules within a client. |
+| 24 | 4 | `Lifetime` selects client session, boot session, persisted, or early boot. |
+| 28 | 4 | `RuleFlags` uses bit 0 for disabled and bit 1 for completion processing. |
+| 32 | 4 | `EventType` selects the sparse event ID. |
+| 40 | 64 | Event configuration. The event-specific pointer starts at 96. |
+| 104 | 56 | Client configuration. |
+| 160 | 520 | Current thread configuration. |
+| 680 | 392 | Current process configuration. |
+| 1,072 | 16 | Extension count and pointer. Both are zero. |
+| 1,088 | 16 | Modification type at 1,088, data size at 1,092, and data pointer at 1,096. |
+| 1,104 | 4 | Action. |
+| 1,112 | 16 | Action-specific data. |
 
-| Offset | Official Field | Size | ABI Contract |
-|---|---|---|---|
-| `+0` | `RuleId` | 16B | Rule `GUID` (`CoCreateGuid` when omitted in XML). |
-| `+16` | `OrderGroup` | 8B | Rule evaluation priority group (default `100`). |
-| `+24` | `Lifetime` | 4B | `ESP_RULE_LIFETIME`: `1 = CLIENT_SESSION`, `2 = BOOT_SESSION`, `3 = PERSISTED`, `4 = PERSISTED_EARLY_BOOT`. |
-| `+28` | `RuleFlags` | 4B | `ESP_RULE_FLAGS`: `0x0 = NONE`, `0x1 = DISABLED`, `0x2 = NOTIFY_ON_COMPLETION`. |
-| `+32` | `EventType` | 4B | Sparse `ESP_EVENT_TYPE` (`1..3`, `1000..1002`, `2000..2004`, `3000..3011`, `4000..4002`, `5000`, `6000`, `7000..7014`, `8000..8001`, `9000`). |
-| `+36` | `RuleConfig` (with 4B pad) | 1,052B | 4B alignment pad (`+36..+39`) + 1,048B `RuleConfig` (`+40 EventConfig`, `+104 ClientConfig`, `+160 CurrentThreadConfig`, `+680 CurrentProcessConfig`, `+1072 ExtensionsCount = 0`, `+1080 Extensions = nullptr`). |
-| `+1088` | `EventModify.Type` | 4B | `ESP_EVENT_MODIFY_TYPE` (`0 = NONE`, `1 = OB_CREATE_HANDLE`, `2 = OB_DUPLICATE_HANDLE`, `3 = FO_CREATE`, `4 = FS_QUERY_OPEN_FILE`). Must be `0` for pure `Action = 5` (`BLOCK`) rules. |
-| `+1092` | `EventModify.DataSize` | 4B | `0` for `Type = 0`; `16` for `Types 1..3`; `4` for `Type = 4`. |
-| `+1096` | `EventModify.Data` | 8B | `nullptr` for `Type = 0`; pointer to `ESP_ACCESS_MASK_MODIFICATION_LIST` (`1..3`) or `ESP_FS_QUERY_OPEN_FILE_MODIFY` (`4`). |
-| `+1104` | `Action` | 4B | `ESP_RULE_ACTION` (`1..9`; `0` is rejected). |
-| `+1108` | Alignment pad | 4B | Zero-filled alignment padding. |
-| `+1112` | `u` (Action union primary) | 8B | `ESP_EVENT_QUEUE` handle for `Actions 1, 2, 6`; `uint32_t Block.Reason` (`1..5`) for `Action 5`; `uint32_t SubrulesCount` for `Action 7`. |
-| `+1120` | `u` (Action union secondary) | 8B (32B tail buffer) | Optional `ESP_EVENT_QUEUE` (`Block.AsyncEventQueue`) at `+1120` for `Action 5` when `notify="true"`; `ESP_RULE* Subrules` array pointer at `+1120` for `Action 7`. |
+The rule builder creates local handles before calling `EspUpdateRules`. Each 24-byte update entry contains the operation at 0. At offset 8 it holds a handle for add and add-or-replace or a GUID for remove, enable, and disable. The SDK supports multiple top-level entries per batch. Direct XML installation submits one top-level entry at a time. Referenced subrules belong to their parent.
 
-When `EspUpdateRules` executes, `espclient.dll` (`RuleBddBuilder`) lowers attached filter handles into canonical 32-byte ROBDD nodes deduplicated by an FNV-1a hash-consing table, packs comparands into arena storage, and sends a Kind `0` message over `\EspFilterPort` to `wesp.sys`.
+### Actions
 
-### ESP_RULE_ACTION Catalog and Native BLOCK Enforcement
+In XML, omitting `action` or setting `action="0"` selects `notify` (1) by default. The [process creation example](../rules/monitor_process_create.xml) uses this shorthand. Zero is not a valid action in the SDK rule descriptor.
 
-`esptool` supports all 9 `ESP_RULE_ACTION` selectors (`1..9`) against stock `espclient.dll`:
+An explicit `selector` overrides a numeric `action`. When both a name and a selector appear, they must agree. Installation rejects conflicting names and selectors, as well as selectors outside 1 through 9, including `selector="0"`. Selector 9 is valid only on a subrule.
 
-| Action | Official Name | XML `action` Spelling | Queue / Tail Contract |
-|---|---|---|---|
-| `1` | `ESP_RULE_ACTION_NOTIFY` | `notify` | Requires `ESP_EVENT_QUEUE` at `+1112`. |
-| `2` | `ESP_RULE_ACTION_NOTIFY_ON_COMPLETION` | `notifyOnCompletion` | Requires `ESP_EVENT_QUEUE` at `+1112` and a paired pre-operation rule on the same event with `RuleFlags = 0x2` (`notifyOnCompletion="true"`). Enables completion-only fields such as `Event:2` (`NtStatus`). |
-| `3` | `ESP_RULE_ACTION_NO_NOTIFY` | `noNotify` | Null queue handle; terminates matching without emitting telemetry. |
-| `4` | `ESP_RULE_ACTION_IGNORE` | `ignore`, `suppress` | Null queue handle; suppresses telemetry for matching benign activity. |
-| `5` | `ESP_RULE_ACTION_BLOCK` | `block`, `deny` | `EventModify.Type = 0` (`+1088`), `Block.Reason` (`1..5`) at `+1112`, optional `Block.AsyncEventQueue` at `+1120` when `notify="true"`. |
-| `6` | `ESP_RULE_ACTION_ALLOW` | `allow` | Explicit allow decision; optional `Allow.AsyncEventQueue` at `+1112` when `notify="true"`. |
-| `7` | `ESP_RULE_ACTION_MATCH_SUBRULES` | `matchSubrules` | Parent rule stores `SubrulesCount` at `+1112` and `ESP_RULE*` array at `+1120`. Only parent rules are submitted in `EspUpdateRules` (`EspRsSendUpdateRules` automatically serializes referenced subrules and rejects standalone child submission). |
-| `8` | `ESP_RULE_ACTION_CONTINUE_MATCHING_NEXT_RULE` | `continueRule` | Evaluates side effects (such as context-key bindings) and continues matching subsequent top-level rules. |
-| `9` | `ESP_RULE_ACTION_CONTINUE_MATCHING_NEXT_SUBRULE` | `continueSubrule` | Valid inside `Action 7` child subrules; continues matching subsequent sibling subrules. |
+| Code | XML action | Associated data or effect |
+|---:|---|---|
+| 1 | `notify` | Queue at 1,112. |
+| 2 | `notifyOnCompletion` | Queue at 1,112. A pre-operation match for the client requests completion processing. |
+| 3 | `noNotify` | Apply the configured side effects without sending a notification. |
+| 4 | `ignore`, `suppress` | Suppress notification for the match. |
+| 5 | `block`, `deny` | Reason at 1,112 and optional queue at 1,120. |
+| 6 | `allow` | Optional queue at 1,112. |
+| 7 | `matchSubrules` | Count at 1,112 and pointer to the child handles at 1,120. |
+| 8 | `continueRule` | Continue with the next top-level rule. |
+| 9 | `continueSubrule` | Continue with the next sibling subrule. |
 
-#### Native Action = 5 (BLOCK) Enforcement
+The static masks mark 33 block-capable events. The 32 runtime events use reason 1 for infection, 2 for access denied, or 3 for a missing target. The boot driver event uses reasons 4 and 5 and lifetime 4. A block action can use modification type zero. The action and modification fields serve different purposes.
 
-In stock `espclient.dll`, `EventModify::from_ffi` returns success immediately when `EventModify.Type` (`+1088`) is `0`, regardless of `EventType`. Setting `Action = 5` (`ESP_RULE_ACTION_BLOCK`) with `EventModify.Type = 0` therefore compiles and installs natively across all 33 block-capable WESP events (capability bit `0x02`, `ESP_EVENT_CAPABILITY_BLOCK`):
+A matching pre-operation rule must request completion for that client. Set `notifyOnCompletion="true"` or set bit `0x2` in `flags`. An explicit Boolean setting overrides that bit. Action 2 selects the completion notification rule. That rule can query the final status through event property 2. See [completion correlation](wesp_event_model.md#pre-operation-and-completion-correlation).
 
-- **Runtime Block Events (32 events, `Block.Reason 1..3`)**: `1 = VIRUS_INFECTED` (`STATUS_VIRUS_INFECTED`), `2 = ACCESS_DENIED` (`STATUS_ACCESS_DENIED`), and `3 = NOT_FOUND` (`STATUS_NOT_FOUND` / Win32 `0x80070490` `ERROR_NOT_FOUND`). `espclient.dll` maps `1..5` to wire indices `0..4`; `wesp.sys` accepts wire indices `0..2` (`Reasons 1..3`) on the 32 runtime block events. Two filesystem callbacks apply status overrides: `EspFltPreAcquireSectionSync` (`3000` `FsCreateFileSection`) discards the disposition status and unconditionally returns `STATUS_INSUFFICIENT_RESOURCES` (`0xC000009A`), and `EspFltPreMountVolume` (`4000` `VolumeMount`) overrides to `STATUS_UNRECOGNIZED_VOLUME` (`0xC000014F`) when `SL_ALLOW_RAW_MOUNT` (`0x01`) is set.
-- **Early-Boot Driver Block (`9000` `BootLoadDriver`, `Block.Reason 4..5`)**: Requires `Lifetime = 4` (`ESP_RULE_LIFETIME_PERSISTED_EARLY_BOOT`), Tier 0 (`Permissions == 2`), and `Block.Reason` `4 = BAD_IMAGE` or `5 = BAD_IMAGE_BOOT_CRITICAL` (wire indices `3..4`).
-- **Build `29712` Callback Enforcement**: All 33 events with capability bit `0x02` (`1000`, `2000..2003`, `3000..3006`, `3008`, `4000`, `4002`, `5000`, `6000`, `7000..7014`, and `9000`) accept `Action = 5` installation via `EspCreateRule` + `EspUpdateRules` (`S_OK`). On Build `29712`, `7000` (`RegCreateKey`) and `7001` (`RegOpenKey`) enforce pre-operation `BLOCK` vetoes inside `cm::callback::registry_callback`, returning the disposition `NTSTATUS` directly to Configuration Manager. For `5000` (`PipeCreate`) and `6000` (`MailslotCreate`), the driver synchronizes in pre-create and enforces `BLOCK` in post-create (`EspFltPipePostCreate` and `EspFltMailslotPostCreate`) via `FltCancelFileOpen` when `FltSupportsStreamContexts != 0`.
-- **Deprecated Compatibility Flags**: `--enforce-compat` and `--bypass-eventtype` are retained as deprecated CLI compatibility no-ops (see [`rules`](#rules)).
+### Event modification
 
-### ESP_RULE_UPDATE_TYPE and ESP_EVENT_MODIFY
+| Type | Event | Size | Data |
+|---:|---|---:|---|
+| 0 | Any supported event | 0 | No modification |
+| 1 | 8000, handle creation | 16 | Access-mask modification list |
+| 2 | 8001, handle duplication | 16 | Access-mask modification list |
+| 3 | 2000, file-object creation | 16 | Access-mask modification list for desired access |
+| 4 | 3007, query-open | 4 | Boolean `ShouldVetoBinding` |
 
-#### Rule Update Operations (24-Byte `ESP_RULE_UPDATE_ENTRY`)
+An access-mask list holds the count at 0 and the array pointer at 8. Each eight-byte entry contains `AccessToSet` at 0 and `AccessToClear` at 4. The tool requires disjoint masks. Registry events 7000 and 7001 advertise modification capability, but the DLL provides no corresponding nonzero modification type.
 
-`EspUpdateRules(client, flags, count, entries)` accepts `flags = 0x0` or `0x1` (`ESP_RULE_UPDATE_FLAGS_REMOVE_ALL_EXISTING`, `--replace-all`) and an array of 24-byte `ESP_RULE_UPDATE_ENTRY` structures (`+0 uint32_t UpdateType`, `+4 pad`, `+8` union of `ESP_RULE` handle or 16-byte `RuleId` `GUID`):
+## Notifications and property data
 
-- **`1` (`ADD`)** and **`2` (`ADD_OR_REPLACE`, `--add-or-replace`)**: Read an `ESP_RULE` handle at `+8`.
-- **`3` (`REMOVE`, `delete-rule` / `--remove-rule`)**, **`4` (`ENABLE`, `enable-rule` / `--enable-rule`)**, and **`5` (`DISABLE`, `disable-rule` / `--disable-rule`)**: Read the 16-byte `RuleId` `GUID` inline at `+8..+23` without constructing a new `ESP_RULE` descriptor. In `wesp.sys` (`ClientRules::update_rules` and `ClientRuleCollection::update_rules_persisted`), `REMOVE` (`3`) on an absent `RuleId` is a silent `S_OK` (`STATUS_SUCCESS`) no-op, while `ENABLE` (`4`) and `DISABLE` (`5`) on an absent `RuleId` return `0x80070490` (`STATUS_NOT_FOUND`). Targeting a non-top-level child subrule returns `0x8007139F` (`ERROR_INVALID_STATE`, from `0xC000A003`) for `ENABLE`/`DISABLE` and `0x80070005` (`E_ACCESSDENIED`) for `REMOVE`.
+The application can receive notifications in a callback or from an IOCP. The DLL returns a duplicate completion port handle for the caller to close. The [notification lifetime](wesp_client_architecture.md#notification-lifetime) covers the 32-byte public header and 168-byte version 1 record.
 
-#### In-Place Event Modification (`ESP_EVENT_MODIFY 1..4`)
+A packet with completion key zero carries a notification. A packet with key one, zero bytes, and a null pointer ends the IOCP binding. A disconnected flag in event data indicates a buffered event. A notification with a null data pointer cannot supply parameters or object views.
 
-Six events set capability bit `0x10` (`ESP_EVENT_CAPABILITY_MODIFY`) in the `wesp.sys` static read-only capability table (`2000`, `3007`, `7000`, `7001`, `8000`, `8001`), of which four (`2000`, `3007`, `8000`, `8001`) implement in-place kernel `ESP_EVENT_MODIFY` payloads alongside rule actions. In `wesp.sys` `Rule::build`, all four non-zero `EventModify` types (`1..4`) require Tier 0 (`Full`) permission:
+The tool reads the event type before selecting a parameter layout. The current thread and process describe the executing context. Other objects come from the event parameters. The formatter can include the rule ID, event ID, action, flags, parameters, and requested properties. Counts by rule track notifications observed by the command.
 
-| `EventModify.Type` | Target Event | `DataSize` | Payload Structure and Validation Contract |
-|---|---|---|---|
-| `1` | `8000` (`ObCreateHandle`) | 16B | `ESP_ACCESS_MASK_MODIFICATION_LIST` (`+0 Count`, `+8 Items*`) pointing to 8-byte `ESP_ACCESS_MASK_MODIFICATION` entries (`+0 UINT32 AccessToSet`, `+4 UINT32 AccessToClear`). `esptool` requires `(AccessToSet & AccessToClear) == 0`; neither `espclient.dll` (`AccessMaskModificationList::from_ffi`) nor `wesp.sys` rejects overlapping bits, and the kernel evaluates `mask = (mask \| AccessToSet) & ~AccessToClear` (clearing overlapping bits). |
-| `2` | `8001` (`ObDuplicateHandle`) | 16B | Same 16B `ESP_ACCESS_MASK_MODIFICATION_LIST` and 8B `{AccessToSet, AccessToClear}` contract as Type `1`. |
-| `3` | `2000` (`FoCreate`) | 16B | Same 16B `ESP_ACCESS_MASK_MODIFICATION_LIST` and 8B `{AccessToSet, AccessToClear}` contract for `DesiredAccess` rewriting during `IRP_MJ_CREATE`. |
-| `4` | `3007` (`FsQueryOpenFile`) | 4B | `ESP_FS_QUERY_OPEN_FILE_MODIFY` (`+0 BOOL ShouldVetoBinding`). `esptool` validates boolean XML input; `espclient.dll` (`EventModify::from_ffi`) coerces any non-zero `UINT32` via `!= 0`. See veto path below. |
+Teardown removes the state callback, disconnects the queue, and closes the queue handle before freeing the notification allocations. The tool then closes local rules, filters, collections, and object references before disconnecting the client.
 
-**`Type 4` (`3007` `FsQueryOpenFile`) Veto Behavior**: When `ShouldVetoBinding` is set, `wesp.sys` `EspFltPreQueryOpen` acknowledges `ECP_TYPE_VETO_BINDING` via `FltAcknowledgeEcp` and returns internal verdict `7`, which `fltmgr::callback::pre_query_open_callback` translates to `FLT_PREOP_DISALLOW_FSFILTER_IO` (`6`). This vetoes `bindflt.sys` bind-link resolution during `IRP_MJ_NETWORK_QUERY_OPEN` without failing the subsequent fallback `IRP_MJ_CREATE`. Separately, `Action = 5` (`BLOCK`) is rejected at rule-install time because `3007` does not set capability bit `0x02`.
+### Property variants
 
-## Asynchronous Telemetry, Notification Decoding, and Property Accessors
+Each 16-byte `ESP_PROPERTY` contains the ID at 0, the type at 4, and an eight-byte value slot at 8. The slot holds an inline value or a pointer. The allocation remains live through formatting. The tool releases an independent query result with `EspFreeMemory`.
 
-The telemetry plane delivers memory-budgeted event envelopes from `wesp.sys` through `espclient.dll` to user-mode listeners (`EspNotifyAbi.h`, `EspNotifyDecode.h`, `EspNotifyFormat.cpp`, `EspPropertyDecode.h`, `EspSession.cpp`).
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant App as Monitored Thread
-    participant Kernel as wesp.sys (Callback)
-    participant Queue as Kernel Event Queue
-    participant DLL as espclient.dll
-    participant Tool as esptool (EspSession / EspNotifyDecode)
-
-    Tool->>DLL: EspCreateEventQueue (32B ESP_EVENT_QUEUE_DESCRIPTOR)
-    Tool->>DLL: EspAllocateEventNotification (Tracked by EspSession)
-    Tool->>DLL: EspConnectEventQueueWithCallback or EspConnectEventQueueWithIocp
-    Tool->>DLL: EspArmEventNotification(Queue, Notification) (Post Overlapped FilterGetMessage)
-    App->>Kernel: Executive Operation Matches Action 1, 2, 5 (notify=true), or 6 (notify=true)
-    Kernel->>Queue: Enqueue Envelope + Variable Parameter Slab (Charge Queue Quota)
-    Queue-->>DLL: Overlapped Port Retrieval + Pointer Fixup Relocation
-    DLL-->>Tool: Deliver 32B ESP_EVENT_NOTIFICATION (+0 EventQueueId, +24 NotificationData)
-    Tool->>Tool: Decode 168B DATA_V1 + 46 ESP_<EVENT>_PARAMETERS + 14 ESP_<OBJECT>_INFO
-    Tool->>Tool: Decode Properties via 33-Variant EspPropertyDecode
-    Tool->>DLL: EspCompleteEventNotification (Refund Kernel Pool Quota)
-    Note over Tool,DLL: Shutdown Order: TeardownQueueGracefully() Before FreeOwnedNotifications()
-    Tool->>DLL: EspCloseEventQueue + Drain In-Flight Callbacks/IOCP
-    Tool->>DLL: EspFreeEventNotification(packet) for Each Owned Packet
-```
-
-### Notification Envelope Layout
-
-Once `espclient.dll` (`EspRsInitNotification`) relocates internal offsets into user-mode virtual addresses, `DecodeEventNotification` (`EspNotifyDecode.h`) walks fixed C ABI structures without heuristic scanning:
-
-#### 32-Byte `ESP_EVENT_NOTIFICATION`
-
-| Offset | Field | Size | ABI Contract |
-|---|---|---|---|
-| `+0` | `EventQueueId` | 16B | `GUID` of the delivering `ESP_EVENT_QUEUE`. |
-| `+16` | `Version` | 4B | `ESP_EVENT_NOTIFICATION_VERSION_1` (`1`). |
-| `+20` | `Reserved` | 4B | Alignment padding. |
-| `+24` | `NotificationData` | 8B | Pointer to 168-byte `ESP_EVENT_NOTIFICATION_DATA_V1` (`nullptr` if payload retrieval via `Esp::EventQueue::GetPayloadBuffer` or pointer relocation via `EspRsInitNotification` fails in `Esp::EventQueue::NotificationCallback`; queue-disconnect sentinels deliver a non-null `ESP_EVENT_NOTIFICATION_DATA_V1` with `EventType == 0` and `NotificationFlags & 0x1` at `+28`). |
-
-#### 168-Byte `ESP_EVENT_NOTIFICATION_DATA_V1`
-
-| Offset | Field | Size | ABI Contract |
-|---|---|---|---|
-| `+0` | `EventId` | 8B | Monotonic 64-bit kernel event identifier. |
-| `+8` | `RuleId` | 16B | Matching `ESP_RULE` `GUID`. |
-| `+24` | `RuleAction` | 4B | Triggered `ESP_RULE_ACTION` (`1`, `2`, `5`, or `6`). |
-| `+28` | `NotificationFlags` | 4B | `ESP_EVENT_NOTIFICATION_FLAGS` (`0x0 = NONE`, `0x1 = DISCONNECTED`). |
-| `+32` | `CurrentThread` | 40B | Inline `ESP_THREAD_INFO` (`+0` 24B `ESP_EVENT_OBJECT_INFO`, `+24` `TokenInfo*`, `+32` `OwningProcessInfo*`). |
-| `+72` | `CurrentProcess` | 48B | Inline `ESP_PROCESS_INFO` (`+0` 24B `ESP_EVENT_OBJECT_INFO`, `+24` `TokenInfo*`, `+32` `ImageFileInfo*`, `+40` `ParentProcessInfo*`). |
-| `+120` | `EventType` | 4B | Sparse `ESP_EVENT_TYPE` (`1..9000`). |
-| `+124` | `Reserved` | 4B | Alignment padding. |
-| `+128` | `ClientQuery` | 16B | `ESP_PROPERTY_QUERY` (`+0 Count`, `+8 const ESP_PROPERTY*`) for `<query kind="client">`. |
-| `+144` | `EventQuery` | 16B | `ESP_PROPERTY_QUERY` for `<query kind="event">` (such as completion `Event:2` `NtStatus`). |
-| `+160` | `EventParameters` | 8B | Pointer to the event-specific `ESP_<EVENT>_PARAMETERS` structure (46 typed layouts, 24 to 184 bytes). |
-
-#### 46 Event Parameter Layouts and 14 Object Info Structures
-
-`EspNotifyAbi.h` defines typed `ESP_<EVENT>_PARAMETERS` structures for all 46 active sparse events, ranging from 24B (`KtmTransactionCommit`, `KtmTransactionRollback`), 32B (`VolumeDismount`), and 40B (`ThreadStart`, `ThreadTerminate`) up to 184B (`FoCreate`). It also defines all 14 `ESP_<OBJECT>_INFO` structures: `Thread`, `Process`, `Token`, `FileObject` (`TargetObjectType`: `1 = FILE_STREAM`, `2 = VOLUME`, `3 = PIPE`, `4 = MAILSLOT`), `FileStream`, `File`, `Volume`, `Disk`, `RegistryKeyObject`, `RegistryKey`, `Desktop`, `KtmTransaction`, `Pipe`, and `Mailslot`.
-
-`DecodeEventParameters` (`EspNotifyDecode.h`) decodes all event parameter families:
-
-- **Access State and Process Image**: `AccessState` (`Flags`, `RemainingDesiredAccess`, `PreviouslyGrantedAccess`, `OriginalGrantedAccess`, `SecurityDescriptor`, `SubjectToken`) and `ProcessLoadImage.ImageBaseBasic` (all 8 fields).
-- **Create, Open, and I/O Payloads**: `FoCreate`, `FoOpen`, `PipeCreate`, and `MailslotCreate` (`FileAttributes`, `ShareAccess`, `AllocationSize`, `CreateOptions`, `EcpList` entries, `RemoteClient.{ShareName, UserSid, IpAddress, Port}`), `FoWrite.WriteBuffer`, `FsSetFileInformation` (`InformationBufferSize`, `InformationBuffer`), `FsFsctlFile` and `VolumeFsctl` `InputBuffer`, and `FsSetEa` per-entry `ESP_EA_DESCRIPTOR`.
-- **Security, Registry, and Early-Boot Payloads**: `SecurityDescriptor` on `FsSetFileSecurity`, `RegCreateKey`, and `RegSetKeySecurity`; `Wow64Flags` and `Attributes` on `RegCreateKey` and `RegOpenKey`; `OldData`, `NewData`, and `Data` bytes on `RegSetValueKey` and `RegDeleteValueKey`; and `ImageHash` / `CertificateThumbprint` on `BootLoadDriver`.
-
-`EspNotifyFormat.{h,cpp}` provides both text and structured JSON formatters (`FormatNotificationKeysJson`, `FormatQueueNotificationJson`). Before dereferencing any pointer in a notification slab, `IsReadableMemoryRange` (`EspSession.cpp`) checks page commit and readability via `VirtualQuery`, `FormatSecurityDescriptorSafe` validates and copies self-relative `SECURITY_DESCRIPTOR` blobs into bounded local buffers prior to Win32 conversion, and `ParentProcessInfo` chains are bounded to 64 levels.
-
-### EspPropertyDecode Variant Accessors
-
-`EspPropertyDecode.h` and `EspPropertyDecode.cpp` implement all 33 `EspGetProperty*` accessors (`ESP_VARIANT_TYPE` `0..32`) over 16-byte `ESP_PROPERTY` records (`+0 UINT32 PropertyId`, `+4 UINT32 Type`, `+8 UINT64 Value`):
-
-- **Inline Scalars (20 Variants Inline at `+8`)**:
-  - `0` (`ERROR`): 4-byte `HRESULT`. When a non-error accessor encounters `Type == 0`, `CheckScalarProperty` propagates the per-property `HRESULT` directly.
-  - `2` (`BOOL`): 4-byte Win32 `BOOL` at `+8..+11`.
-  - `3` (`UINT8`) and `14` (`SIGNING_LEVEL`): 1-byte scalar at `+8`.
-  - `4` (`UINT16`): 2-byte scalar at `+8..+9`.
-  - `5` (`UINT32`), `7` (`INT32`), `9` (`NTSTATUS`), `22` (`IMPERSONATION_LEVEL`), and `25..32` (`TOKEN_TYPE`, `TOKEN_ELEVATION_TYPE`, `TRANSACTION_OUTCOME`, `TRANSACTION_STATE`, `STORAGE_BUS_TYPE`, `DEVICE_TYPE`, `SUBSYSTEM_INFORMATION_TYPE`, `FO_TARGET_OBJECT_TYPE`): 4-byte scalars at `+8..+11`, formatted with human-readable enum labels (including `StorageBusType` and `DeviceType`) alongside decimal/hex values.
-  - `6` (`UINT64`), `10` (`FILETIME`), and `13` (`USN`): 8-byte inline scalars at `+8..+15` (stored directly rather than pointer-backed).
-- **Pointer-Backed Value Accessors (8 Variants)**:
-  - `1` (`CONTEXT_KEY_INFO` 32B), `11` (`MEMORY_ADDRESS_BASIC` 48B, formatting all 8 fields including `AllocationProtect` and `PartitionId` in text and JSON), `12` (`FILE_ID_128` 16B), `15` (`EA_LIST` 16B), `17` (`BUFFER` 16B), `18` (`STRING_LIST` 16B), and `19` (`GUID` 16B) validate target readability and copy fixed headers into `T*`.
-  - `8` (`UNICODE_STRING` 16B): `DecodeCountedUnicodeString` slices `Buffer` using the exact counted length (`Length / sizeof(wchar_t)`) without assuming NUL termination.
-- **Security Pointer Accessors (5 `T**` Accessors)**:
-  - `16` (`SECURITY_DESCRIPTOR`), `20` (`ACL`), `21` (`SID`), `23` (`TOKEN_PRIVILEGES`), and `24` (`TOKEN_GROUPS`) return `const T**` into the property buffer. `EspGetPropertyAcl` (`20`) permits a null pointer payload (`0`, outputting `nullptr` with `S_OK`) because objects with a `NULL` DACL emit a valid null `ACL*` payload. `TokenPrivileges` and `TokenGroups` format up to 256 entries and emit explicit total, shown, and truncation metadata when truncated.
-
-### Event Queue Delivery, Buffer Ownership, and Teardown Order
-
-- **Callback Mode (Default)**: `EspConnectEventQueueWithCallback(Queue, MaxWorkerThreadCount, Callback, CallbackContext)` (4 arguments; `--max-workers <n>`, `0` = core count, `1` = serial) delivers `ESP_EVENT_NOTIFICATION*` packets asynchronously on `espclient.dll` worker threads across 1..1024 pre-armed buffers (`--queue-buffers <n>`).
-- **IOCP Mode (`--iocp`)**: Binds the queue via `EspConnectEventQueueWithIocp(Queue, MaxWorkerThreadCount, &IocpHandle)` (3 arguments; WESP creates and returns the Win32 completion port handle wrapped in `UniqueHandle`), dequeuing packets with `GetQueuedCompletionStatus` (`ESP_IOCP_COMPLETION_KEY_NOTIFICATION = 0`, `ESP_IOCP_COMPLETION_KEY_TEARDOWN = 1`).
-- **Buffered Disconnect Flag vs Disconnect Sentinel (`ESP_EVENT_NOTIFICATION_FLAGS_DISCONNECTED = 0x1`)**: Per the WESP event notification specification, `0x1` marks events that occurred while the event queue was disconnected (such as early-boot events or events buffered between `EspUpdateRules` and `EspConnectEventQueue*`). `EmitCompleteAndRearm` delivers, formats, completes (`EspCompleteEventNotification`), and re-arms real buffered events (`EventType != 0` with `Flags & 0x1`). When a disconnect sentinel arrives (`EventType == 0` with `Flags & 0x1`), it stops the pump cleanly without incrementing `NotificationsReceived()`, completing, or re-arming.
-- **Queue State-Change Callback (`--state-callback <m[:r]>`)**: Invokes `EspSetEventQueueStateChangeCallback` (5 arguments) to register memory-pressure (`1..99%`) and recovery (`1..98%`, less than the memory threshold) watermark notifications. `Esp::EventQueue::StateChangeCallback` invokes the user callback with signature `(UINT32 State, PVOID ReservedOrNull, PVOID Context)`, passing `NULL` as argument 2.
-- **RAII Buffer Ownership (`UniqueEspBuffer`)**: Every heap slab returned by `EspQuery*Properties`, `EspQueryClientDescriptor`, `EspEnumerate*`, `EspEnumerateCollectionEntries`, and `EspEnumerate*ContextKeys` is owned by `UniqueEspBuffer` (`EspFreeMemory` deleter).
-- **Reversed Queue-Before-Notification Teardown**: `EspSession` tracks all allocated notification packets internally. During `Disconnect()`, `TeardownQueueGracefully()` closes the `ESP_EVENT_QUEUE` handle and drains any in-flight callback or `ESP_EVENT_NOTIFICATION_FLAGS_DISCONNECTED` (`0x1`) delivery before `FreeOwnedNotifications()` invokes `EspFreeEventNotification`, preventing use-after-free races during session shutdown.
-
-## Unit Test Suite and Live Smoke Verification
-
-### Host Unit Tests (`esptool_tests.exe`)
-
-`esptool/tests/esptool_tests.vcxproj` compiles 32 `doctest` suites (230 test cases, 16,348 assertions) executing offline without requiring `wesp.sys` or elevation:
-
-| Suite Group | Components Covered | Key Scope |
+| Type numbers | Storage | Values |
 |---|---|---|
-| Event, Filter, and Comparand ABI | `EspEventConfigAbi`, `EspEventSchema`, `EspFilterSchema`, `EspComparandEncode` | 47-event and 19-event `IoOperationConfig` schemas; 16 families, 143 properties, and `EspFilterTypeToFfiCode` permutation; 18 comparands, numeric transforms `1..9`, pattern escaping, and path expansion. |
-| Rule, Notification, Property, and Ref ABI | `EspRuleAbi`, `EspNotifyAbi`, `EspNotifyDecode`, `EspPropertyDecode`, `EspRefAbi` | Rule descriptor, update-entry, and `EventModify 1..4` layouts; notification headers, 46 parameter structs, and `DISCONNECTED` sentinel handling; 33 property variants and reference/collection/context ABIs. |
-| CLI, Trust, Process, and JSON | `Options`, `Commands`, `TrustPlan`, `TokenAttribute`, `SameImage`, `JsonWriter` | All 89 parsed CLI tokens, boolean/`--state-callback` parsing, and `0`/`1`/`2` exit codes; `TrustPlan`, `ValidateRetailMviGate`, and token-claim decoding; worker handle-list splicing, `JsonWriter` UTF-8 envelopes, and mocked `CommandEnvironment` dispatch. |
-| IPC Concurrency and XML Corpus | `PipeChannel`, `ProtectedService`, `RuleParser` | 16-thread `PipeServer` concurrency (64 parallel RPCs) and wire v2/v1 compatibility; `ProtectedService` stop-event cancellation, `--from-notify`, and isolated sub-sessions; `RuleParser` compilation and SHA-256 verification across all 177 XML files. |
+| 0 | Inline, 4 bytes | Property-specific `HRESULT` |
+| 3, 14 | Inline, 1 byte | Unsigned byte, signing level |
+| 4 | Inline, 2 bytes | Unsigned 16-bit integer |
+| 2, 5, 7, 9, 22 | Inline, 4 bytes | Boolean, unsigned and signed 32-bit integers, native status, impersonation level |
+| 25 through 32 | Inline, 4 bytes | Token type, elevation, transaction outcome and state, storage bus, device, subsystem, file-object target |
+| 6, 10, 13 | Inline, 8 bytes | Unsigned 64-bit integer, `FILETIME`, update sequence number |
+| 1, 11 | Pointer | Context key information (32 bytes), memory information (48 bytes) |
+| 8, 12, 15, 17, 18, 19 | Pointer | Counted Unicode string, file ID, extended attributes, buffer, string list, GUID. Each header occupies 16 bytes. |
+| 16, 20, 21, 23, 24 | Pointer | Security descriptor, access control list, security identifier, token privileges, token groups |
 
-Key invariants verified by each suite group:
+Counted Unicode values use the declared byte length. A null access control list can be a successful value. The formatter displays up to 256 token group or privilege entries and reports truncation separately from the total count.
 
-- **Event, Filter, and Comparand ABI**: Validates all 47 events (including 33 block-capable events), 19-event `IoOperationConfig` base and nested slots, `AccessState` + `SubjectToken`, per-event blob bounds, and `ESP_PROCESS_CONFIG` flags (`0x08` / `0x10`). Filter and comparand tests cover `Process:6` and `Thread:1` aliases, `Token:1` `E_NOTIMPL`, composite sub-predicates, unsigned `UINT64` / two's-complement integer parsing, `EscapeWespPatternLiteral`, and `$nt:` / `$reg:` path expansion.
-- **Rule, Notification, Property, and Ref ABI**: Verifies `ESP_RULE_DESCRIPTOR`, `ESP_RULE_UPDATE_ENTRY`, 32B + 168B + 46 parameter structs, bounded `SECURITY_DESCRIPTOR` validation, cycle/bounds guards, and the `StateChangeCallback` ABI. Decoder and reference tests cover unsigned `UINT64` collection JSON serialization, 256-entry token truncation metadata, `ESP_FILE_PATH_DESCRIPTOR`, `FILE_ID_DESCRIPTOR`, `ESP_COLLECTION_DESCRIPTOR`, `ESP_CONTEXT_KEY_UPDATE`, and Volume/Desktop/Stream-by-ID reference factories.
-- **CLI, Trust, Process, and JSON**: Exercises all 89 parsed CLI tokens (84 table-driven flags plus 5 specially parsed tokens: `--`, `--mvi-guid`, `--collection-add`, `--collection-remove`, and `--worker`), strict `--flag=true|1|false|0` parsing, `--state-callback` `1..99` validation, `service foreground --duration` forwarding, and `ValidateUsageBeforeHop`. Trust and process tests verify `DecodeWespPermissionBlob` rejection of malformed claims, plus `SameImage` `2>&1` handle-list deduplication and pre-`--` splicing. JSON and dispatch tests cover `JsonWriter` UTF-8 validation (`\ufffd` replacement), `--json` error/`--help` envelopes, and mocked `CommandEnvironment` paths (`query --supported all`, `query --kind client --guid`, and `monitor --guid --queue-guid` fallback).
-- **IPC Concurrency and XML Corpus**: Exercises end-to-end `ProtectedService` wire v2 option handling and wire v1 backward compatibility, single-pump stop-event cancellation, `ipc refs`/`query --from-notify`, `ipc unregister --all` self-skip, isolated `ipc exercise`/`call-one` sub-sessions, PID/DLL reporting, and timed foreground auto-stop. Corpus tests verify `RuleParser` AST compilation and SHA-256 checksums across all 177 XML files in `rules/`.
+## Diagnostic statuses
 
-### Live Kernel Smoke Harness (`Run-EsptoolSmoke.ps1`)
+| Status | Symbol | Typical context |
+|---|---|---|
+| `0x00000000` | `S_OK` | Operation succeeded. A Boolean result can still be false. |
+| `0x80070057` | `E_INVALIDARG` | Invalid selector, missing argument, or filter field unavailable for the event |
+| `0x80004001` | `E_NOTIMPL` | Filter on a query-only property such as Token property 1 |
+| `0x80004003` | `E_POINTER` | Required pointer unavailable during property decoding |
+| `0x80070005` | `E_ACCESSDENIED` | The caller lacks permission for the requested operation. |
+| `0x80070490` | `ERROR_NOT_FOUND` | Missing queue or absent target rule ID |
+| `0x80070015` | `ERROR_NOT_READY` | Disk lookup could not resolve a mounted volume. |
+| `0x8007007B` | `ERROR_INVALID_NAME` | Invalid path syntax |
+| `0x8007007E` | `ERROR_MOD_NOT_FOUND` | The loader could not find the client DLL. |
+| `0x800700B7` | `ERROR_ALREADY_EXISTS` | Registration or altitude conflict |
+| `0x8007139F` | `ERROR_INVALID_STATE` | An active registration cannot be removed. |
+| `0x800703E5` | `ERROR_IO_PENDING` | An overlapped read is outstanding. |
+| `0x800705B4` | `ERROR_TIMEOUT` | A wait expired or a property query exhausted its sizing attempts. |
 
-`smoke/rules.manifest.json` indexes 177 declarative XML rule documents spanning monitor, deny (including `disposition="virus"`), allow, modify, completion, subrule, and persisted lifecycles. Across those documents, the corpus exercises all 18 comparands and composite sub-predicates, parent-chain ancestry walks, `<bind-property>` / `bindingKey`, `<include-value>` (`EcpList`, `RemoteClient`, `RegValueQuery`), `skipIfAbsent` / `objectFlags`, `IoOperationConfig` base slots, `AccessState` + `SubjectToken`, 64-bit integer and literal string collections, and context-key transforms.
+## Event matrix
 
-`smoke/Run-EsptoolSmoke.ps1` runs live end-to-end tests on provisioned Windows 11 WESP hosts in two modes:
+The event ID is the sparse WESP value. The name column gives the CLI spelling. The configuration and parameter sizes use bytes. The mask bits are `0x01` for monitor, `0x02` for block, `0x04` for allow, `0x08` for completion notification, and `0x10` for modification. The final column gives the supported client modification type. Zero denotes no nonzero modification type.
 
-- **`-DenyOnly` Gate (118 Assertions)**: Exercises native `Action = 5` (`BLOCK`, `EventModify.Type = 0`) installation and live pre-operation denial across all 33 block-capable events and all 4 `ESP_EVENT_MODIFY` types. Coverage includes `ProcessCreate`, `FoCreate` (including `disposition="virus"` -> `0x800700E1`), `FoOpen`, `FoRead`, `FoWrite`, filesystem callbacks, combined DLL load and pre-opened handle `SEC_IMAGE` / `SEC_IMAGE_NO_EXECUTE` section creation, `VolumeFsctl`, registry callbacks, and early-boot `9000` (`BootLoadDriver`).
-- **Full End-to-End Suite (556 Assertions)**: Exercises all 59 CLI and `ipc` commands (34 direct + 25 `ipc`), all 97 tracked CLI option forms, all 17 filter constructors (`FFI 3` + `ctors 1..16`), and all 21 object reference and view exports via live `refs` and `monitor` cases. It also covers all 46 active event schemas, `exercise` and `exercise --isolated` across all 120 resolved exports, `ProtectedService` foreground and SCM `ipc` modes, and all 177 manifest XML rules. The 97 tracked smoke option forms consist of 88 plain tokens (87 of the 89 parser tokens plus the unknown-option negative probe `--helpfulness`) and 9 explicit `--flag=value` variants; the remaining 2 parser tokens (`--expect-zero` and `--allow-zero`) are covered by the host unit-test suite.
-
-## Diagnostic Status Codes and 47-Event Reference Matrix
-
-### Diagnostic Status Codes
-
-| Status Code | Symbolic Name | Root Cause | Resolution |
-|---|---|---|---|
-| `0x00000000` | `S_OK` | Operation succeeded. | None. |
-| `0x80070057` | `E_INVALIDARG` | Out-of-range action, lifetime, comparand, unmapped event slot, `Comparand 14` (`PATH`) passed to `ctors 1..16`, overlapping `AccessToSet` and `AccessToClear` bits (rejected by `esptool`), or standalone subrule passed to `EspUpdateRules`. | Match the event and property against `EspEventSchema.h` and `EspFilterSchema.h`. |
-| `0x80004001` | `E_NOTIMPL` | Filter creation requested on query-only property `Token:1` (`DEFAULT_DACL`). | Query `Token:1` via `refs` / `query` or `<query kind="token">`; use `Token:2..12` in `<filter>`. |
-| `0x80004003` | `E_POINTER` | Null output pointer or unreadable/null property payload (`EspPropertyDecode`). | Ensure a non-null output buffer and readable notification slab. |
-| `0x80070005` | `E_ACCESSDENIED` | Missing `SYSTEM` / `SeTcbPrivilege` during token mutation, retail `!testsigning` MVI/permission mismatch (`ClientManager::handle_connect_request`), Tier-0-only feature (`9000`, `Process:22..23`, `CONTEXT_KEY`, `Lifetime 2..4` [`BOOT_SESSION`, `PERSISTED`, `PERSISTED_EARLY_BOOT`], `EventModify 1..4`) under a Tier-1 session, or `ESP_RULE_UPDATE_TYPE_REMOVE` (`3`) targeting a child subrule GUID. | Run elevated for `SYSTEM` worker hop; pair `Permissions == 2` (AM-PPL) with `--mvi-guid` on retail hosts; remove child subrules by removing their parent rule. |
-| `0x80070490` | `ERROR_NOT_FOUND` | Expected Win32 status when an operation matches an active `Action = 5` (`BLOCK`) rule configured with `Block.Reason = 3` (`NOT_FOUND`), or when `EspUpdateRules` `ENABLE` (`4`) / `DISABLE` (`5`) targets an absent rule GUID. | Confirm the blocked target matched the active rule predicate, or confirm the target rule GUID is currently installed. |
-| `0x80070015` | `ERROR_NOT_READY` | Raw physical drive path (such as `\Device\Harddisk0\DR0`) passed to `EspCreateDiskReference` on Build `29712` (`STATUS_FLT_VOLUME_NOT_FOUND` from `EspFltGetVolumeFromName`). | Pass a mounted volume path (`C:` or `\Device\HarddiskVolume4`) to `refs disk` on Build `29712`. |
-| `0x8007007B` | `ERROR_INVALID_NAME` | Invalid DOS-to-NT path syntax passed under `Type = 1` (`DOS`) to `Esp::EnsureNtPath`. | Supply a valid DOS (`Type = 1`) or NT (`Type = 2`) path matching the descriptor type. |
-| `0x8007007E` | `ERROR_MOD_NOT_FOUND` | `espclient.dll` not present in the loader search path. | Pass `--dll <path>` pointing to `espclient.dll`. |
-| `0x800700B7` | `ERROR_ALREADY_EXISTS` | Filter Manager altitude collision during `EspRegisterClient`, or duplicate rule ID on `UpdateType = 1` (`ADD`). | `EspSession` retries `+10` altitude up to 32 steps automatically; use `--add-or-replace` (`UpdateType = 2`) when replacing existing rule IDs. |
-| `0x8007139F` | `ERROR_INVALID_STATE` | `EspUnregisterClient` called on a currently connected client GUID, or `EspUpdateRules` `ENABLE` (`4`) / `DISABLE` (`5`) targeting a non-top-level child subrule GUID (from kernel `0xC000A003`). | Disconnect the active session before unregistering the client GUID; enable or disable only top-level rule GUIDs. |
-| `0x800703E5` | `ERROR_IO_PENDING` | Expected asynchronous status while an overlapped queue or pipe operation is pending. | Await callback, IOCP completion, or `GetOverlappedResult`. |
-
-### Complete 47-Event Schema Matrix
-
-Capability mask bits reported by `EspGetEventCapabilities` and `EspEventSchema.h`: `0x01 = MONITOR`, `0x02 = BLOCK` (33 events), `0x04 = ALLOW` (`9000` in the `wesp.sys` static read-only capability table), `0x08 = NOTIFY_ON_COMPLETION` (35 events), and `0x10 = MODIFY` (4 runtime types: `2000`, `3007`, `8000`, `8001`; also set on `7000`, `7001` in the static capability table). For full kernel status-override and callback details, see [Native Action = 5 (BLOCK) Enforcement](#native-action--5-block-enforcement) and [In-Place Event Modification (`ESP_EVENT_MODIFY 1..4`)](#in-place-event-modification-esp_event_modify-14).
-
-| Dense | Sparse | Official Symbolic Name | Blob Size | Caps | Block | Modify | Lifecycle and Notes |
-|---|---|---|---|---|---|---|---|
-| `0` | `0` | `ESP_EVENT_TYPE_NONE` | 0B | `0x00` | No | `0` | Sentinel non-event entry (index `0` in the event schema table). |
-| `1` | `1` | `ESP_EVENT_TYPE_THREAD_CREATE` | 536B | `0x01` | No | `0` | Notify only (`Thread`, `Token`, `OwningProcess`, value slots). |
-| `2` | `2` | `ESP_EVENT_TYPE_THREAD_START` | 520B | `0x01` | No | `0` | Notify only. |
-| `3` | `3` | `ESP_EVENT_TYPE_THREAD_TERMINATE` | 520B | `0x01` | No | `0` | Notify only. |
-| `4` | `1000` | `ESP_EVENT_TYPE_PROCESS_CREATE` | 1,328B | `0x03` | Yes (`1..3`) | `0` | Native `Action = 5` block via `PS_CREATE_NOTIFY_INFO.CreationStatus`. |
-| `5` | `1001` | `ESP_EVENT_TYPE_PROCESS_TERMINATE` | 392B | `0x01` | No | `0` | Notify only. |
-| `6` | `1002` | `ESP_EVENT_TYPE_PROCESS_LOAD_IMAGE` | 880B | `0x01` | No | `0` | Notify only. |
-| `7` | `2000` | `ESP_EVENT_TYPE_FO_CREATE` | 1,760B | `0x1B` | Yes (`1..3`) | `3` (16B) | Pre/post notify, native `Action = 5` block, `AccessMask` modify. |
-| `8` | `2001` | `ESP_EVENT_TYPE_FO_OPEN` | 1,728B | `0x03` | Yes (`1..3`) | `0` | Includes `Pipe` (`tag=3`) and `Mailslot` (`tag=4`) `FileObject` union targets; native block via `FltCancelFileOpen`. |
-| `9` | `2002` | `ESP_EVENT_TYPE_FO_READ` | 1,408B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify + native `Action = 5` block. |
-| `10` | `2003` | `ESP_EVENT_TYPE_FO_WRITE` | 1,448B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify + native `Action = 5` block. |
-| `11` | `2004` | `ESP_EVENT_TYPE_FO_CLEANUP` | 1,384B | `0x09` | No | `0` | Pre/post notify (`IRP_MJ_CLEANUP`). |
-| `12` | `3000` | `ESP_EVENT_TYPE_FS_CREATE_FILE_SECTION` | 1,432B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify + native `Action = 5` block (returns `STATUS_INSUFFICIENT_RESOURCES` `0xC000009A`). |
-| `13` | `3001` | `ESP_EVENT_TYPE_FS_QUERY_FILE_INFORMATION` | 1,400B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify + native `Action = 5` block. |
-| `14` | `3002` | `ESP_EVENT_TYPE_FS_SET_FILE_INFORMATION` | 1,864B | `0x0B` | Yes (`1..3`) | `0` | Maximum per-event configuration blob (1,864B); includes `parent` `FileObject` hierarchy. |
-| `15` | `3003` | `ESP_EVENT_TYPE_FS_SET_FILE_SECURITY` | 1,424B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify + native `Action = 5` block. |
-| `16` | `3004` | `ESP_EVENT_TYPE_FS_QUERY_DIRECTORY_INFORMATION` | 1,424B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify + native `Action = 5` block. |
-| `17` | `3005` | `ESP_EVENT_TYPE_FS_FSCTL_FILE` | 1,440B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify + native `Action = 5` block. |
-| `18` | `3006` | `ESP_EVENT_TYPE_FS_SET_EA` | 1,400B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify + native `Action = 5` block. |
-| `19` | `3007` | `ESP_EVENT_TYPE_FS_QUERY_OPEN_FILE` | 1,416B | `0x19` | No | `4` (4B) | Pre/post notify + `ShouldVetoBinding` (`Modify = 4`, `ECP_TYPE_VETO_BINDING` / `FLT_PREOP_DISALLOW_FSFILTER_IO`); `Action = 5` rejected (`0x02` clear). |
-| `20` | `3008` | `ESP_EVENT_TYPE_FS_LOCK_FILE` | 1,848B | `0x0B` | Yes (`1..3`) | `0` | Includes `lock-owner` `Process`/`Token` slots + native block. |
-| `21` | `3009` | `ESP_EVENT_TYPE_FS_UNLOCK_FILE` | 1,832B | `0x09` | No | `0` | Pre/post notify + `lock-owner` `Process`/`Token` slots. |
-| `22` | `3010` | `ESP_EVENT_TYPE_KTM_TRANSACTION_COMMIT` | 64B | `0x01` | No | `0` | Notify only (`Ktm` slot at `+0`). |
-| `23` | `3011` | `ESP_EVENT_TYPE_KTM_TRANSACTION_ROLLBACK` | 64B | `0x01` | No | `0` | Notify only (`Ktm` slot at `+0`). |
-| `24` | `4000` | `ESP_EVENT_TYPE_VOLUME_MOUNT` | 1,528B | `0x0B` | Yes (`1..3`) | `0` | Omits `TargetFileObject` (`+960 = 0`); native `Action = 5` block (overrides to `STATUS_UNRECOGNIZED_VOLUME` `0xC000014F` under `SL_ALLOW_RAW_MOUNT`). |
-| `25` | `4001` | `ESP_EVENT_TYPE_VOLUME_DISMOUNT` | 128B | `0x01` | No | `0` | Notify only (`Volume` + `Disk` slots; dispatched in `EspFsInstanceTeardownComplete`). |
-| `26` | `4002` | `ESP_EVENT_TYPE_VOLUME_FSCTL` | 1,568B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify + native `Action = 5` block. |
-| `27` | `5000` | `ESP_EVENT_TYPE_PIPE_CREATE` | 1,680B | `0x0B` | Yes (`1..3`) | `0` | Pre-create sync; post-create `Action = 5` block via `FltCancelFileOpen` (`FltSupportsStreamContexts != 0`). |
-| `28` | `6000` | `ESP_EVENT_TYPE_MAILSLOT_CREATE` | 1,648B | `0x0B` | Yes (`1..3`) | `0` | Pre-create sync; post-create `Action = 5` block via `FltCancelFileOpen` (`FltSupportsStreamContexts != 0`). |
-| `29` | `7000` | `ESP_EVENT_TYPE_REG_CREATE_KEY` | 384B | `0x1B` | Yes (`1..3`) | `0` | Optional early-boot (`Lifetime 4`); pre-op `Action = 5` veto in `cm::callback::registry_callback`. |
-| `30` | `7001` | `ESP_EVENT_TYPE_REG_OPEN_KEY` | 336B | `0x1B` | Yes (`1..3`) | `0` | Optional early-boot (`Lifetime 4`); pre-op `Action = 5` veto in `cm::callback::registry_callback`. |
-| `31` | `7002` | `ESP_EVENT_TYPE_REG_DELETE_KEY` | 192B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify, optional early-boot, native `Action = 5` block. |
-| `32` | `7003` | `ESP_EVENT_TYPE_REG_SET_VALUE_KEY` | 344B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify, optional early-boot, native `Action = 5` block. |
-| `33` | `7004` | `ESP_EVENT_TYPE_REG_DELETE_VALUE_KEY` | 280B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify, optional early-boot, native `Action = 5` block. |
-| `34` | `7005` | `ESP_EVENT_TYPE_REG_RENAME_KEY` | 216B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify, optional early-boot, native `Action = 5` block. |
-| `35` | `7006` | `ESP_EVENT_TYPE_REG_REPLACE_KEY` | 240B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify, optional early-boot, native `Action = 5` block. |
-| `36` | `7007` | `ESP_EVENT_TYPE_REG_RESTORE_KEY` | 600B | `0x0B` | Yes (`1..3`) | `0` | Includes `HiveFileObject` union (`+320 = 1`) + native `Action = 5` block. |
-| `37` | `7008` | `ESP_EVENT_TYPE_REG_SET_KEY_SECURITY` | 232B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify, optional early-boot, native `Action = 5` block. |
-| `38` | `7009` | `ESP_EVENT_TYPE_REG_QUERY_KEY` | 208B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify, optional early-boot, native `Action = 5` block. |
-| `39` | `7010` | `ESP_EVENT_TYPE_REG_QUERY_VALUE_KEY` | 232B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify, optional early-boot, native `Action = 5` block. |
-| `40` | `7011` | `ESP_EVENT_TYPE_REG_SAVE_KEY` | 600B | `0x0B` | Yes (`1..3`) | `0` | Includes `HiveFileObject` union (`+320 = 1`) + native `Action = 5` block. |
-| `41` | `7012` | `ESP_EVENT_TYPE_REG_LOAD_KEY` | 320B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify, optional early-boot, native `Action = 5` block. |
-| `42` | `7013` | `ESP_EVENT_TYPE_REG_ENUM_KEY` | 224B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify, optional early-boot, native `Action = 5` block. |
-| `43` | `7014` | `ESP_EVENT_TYPE_REG_ENUM_VALUE_KEY` | 224B | `0x0B` | Yes (`1..3`) | `0` | Pre/post notify, optional early-boot, native `Action = 5` block. |
-| `44` | `8000` | `ESP_EVENT_TYPE_OB_CREATE_HANDLE` | 576B | `0x19` | No | `1` (16B) | Target union (`1=Thread`, `2=Process`, `10=Desktop`) + `AccessMask` modify (`Type 1`). |
-| `45` | `8001` | `ESP_EVENT_TYPE_OB_DUPLICATE_HANDLE` | 1,360B | `0x19` | No | `2` (16B) | Source/Target Process + Target union + `AccessMask` modify (`Type 2`). |
-| `46` | `9000` | `ESP_EVENT_TYPE_BOOT_LOAD_DRIVER` | 224B | `0x07` | Yes (`4..5`) | `0` | Mandatory `Lifetime = 4` (`PERSISTED_EARLY_BOOT`) and Tier 0 (`Permissions == 2`); 11 value slots. |
+| Event ID | CLI name | SDK event | Config | Parameters | Mask | Modify |
+| ---: | --- | --- | ---: | ---: | --- | ---: |
+| 0 | `None` | `ESP_EVENT_TYPE_NONE` | 0 | 0 | `0x00` | 0 |
+| 1 | `ThreadCreate` | `ESP_EVENT_TYPE_THREAD_CREATE` | 536 | 48 | `0x01` | 0 |
+| 2 | `ThreadStart` | `ESP_EVENT_TYPE_THREAD_START` | 520 | 40 | `0x01` | 0 |
+| 3 | `ThreadTerminate` | `ESP_EVENT_TYPE_THREAD_TERMINATE` | 520 | 40 | `0x01` | 0 |
+| 1000 | `ProcessCreate` | `ESP_EVENT_TYPE_PROCESS_CREATE` | 1328 | 152 | `0x03` | 0 |
+| 1001 | `ProcessTerminate` | `ESP_EVENT_TYPE_PROCESS_TERMINATE` | 392 | 48 | `0x01` | 0 |
+| 1002 | `ProcessLoadImage` | `ESP_EVENT_TYPE_PROCESS_LOAD_IMAGE` | 880 | 152 | `0x01` | 0 |
+| 2000 | `FoCreate` | `ESP_EVENT_TYPE_FO_CREATE` | 1760 | 184 | `0x1B` | 3 |
+| 2001 | `FoOpen` | `ESP_EVENT_TYPE_FO_OPEN` | 1728 | 168 | `0x03` | 0 |
+| 2002 | `FoRead` | `ESP_EVENT_TYPE_FO_READ` | 1408 | 64 | `0x0B` | 0 |
+| 2003 | `FoWrite` | `ESP_EVENT_TYPE_FO_WRITE` | 1448 | 80 | `0x0B` | 0 |
+| 2004 | `FoCleanup` | `ESP_EVENT_TYPE_FO_CLEANUP` | 1384 | 48 | `0x09` | 0 |
+| 3000 | `FsCreateFileSection` | `ESP_EVENT_TYPE_FS_CREATE_FILE_SECTION` | 1432 | 64 | `0x0B` | 0 |
+| 3001 | `FsQueryFileInformation` | `ESP_EVENT_TYPE_FS_QUERY_FILE_INFORMATION` | 1400 | 56 | `0x0B` | 0 |
+| 3002 | `FsSetFileInformation` | `ESP_EVENT_TYPE_FS_SET_FILE_INFORMATION` | 1864 | 128 | `0x0B` | 0 |
+| 3003 | `FsSetFileSecurity` | `ESP_EVENT_TYPE_FS_SET_FILE_SECURITY` | 1424 | 64 | `0x0B` | 0 |
+| 3004 | `FsQueryDirectoryInformation` | `ESP_EVENT_TYPE_FS_QUERY_DIRECTORY_INFORMATION` | 1424 | 72 | `0x0B` | 0 |
+| 3005 | `FsFsctlFile` | `ESP_EVENT_TYPE_FS_FSCTL_FILE` | 1440 | 64 | `0x0B` | 0 |
+| 3006 | `FsSetEa` | `ESP_EVENT_TYPE_FS_SET_EA` | 1400 | 64 | `0x0B` | 0 |
+| 3007 | `FsQueryOpenFile` | `ESP_EVENT_TYPE_FS_QUERY_OPEN_FILE` | 1416 | 56 | `0x19` | 4 |
+| 3008 | `FsLockFile` | `ESP_EVENT_TYPE_FS_LOCK_FILE` | 1848 | 128 | `0x0B` | 0 |
+| 3009 | `FsUnlockFile` | `ESP_EVENT_TYPE_FS_UNLOCK_FILE` | 1832 | 128 | `0x09` | 0 |
+| 3010 | `KtmTransactionCommit` | `ESP_EVENT_TYPE_KTM_TRANSACTION_COMMIT` | 64 | 24 | `0x01` | 0 |
+| 3011 | `KtmTransactionRollback` | `ESP_EVENT_TYPE_KTM_TRANSACTION_ROLLBACK` | 64 | 24 | `0x01` | 0 |
+| 4000 | `VolumeMount` | `ESP_EVENT_TYPE_VOLUME_MOUNT` | 1528 | 88 | `0x0B` | 0 |
+| 4001 | `VolumeDismount` | `ESP_EVENT_TYPE_VOLUME_DISMOUNT` | 128 | 32 | `0x01` | 0 |
+| 4002 | `VolumeFsctl` | `ESP_EVENT_TYPE_VOLUME_FSCTL` | 1568 | 96 | `0x0B` | 0 |
+| 5000 | `PipeCreate` | `ESP_EVENT_TYPE_PIPE_CREATE` | 1680 | 128 | `0x0B` | 0 |
+| 6000 | `MailslotCreate` | `ESP_EVENT_TYPE_MAILSLOT_CREATE` | 1648 | 120 | `0x0B` | 0 |
+| 7000 | `RegCreateKey` | `ESP_EVENT_TYPE_REG_CREATE_KEY` | 384 | 112 | `0x1B` | 0 |
+| 7001 | `RegOpenKey` | `ESP_EVENT_TYPE_REG_OPEN_KEY` | 336 | 88 | `0x1B` | 0 |
+| 7002 | `RegDeleteKey` | `ESP_EVENT_TYPE_REG_DELETE_KEY` | 192 | 40 | `0x0B` | 0 |
+| 7003 | `RegSetValueKey` | `ESP_EVENT_TYPE_REG_SET_VALUE_KEY` | 344 | 88 | `0x0B` | 0 |
+| 7004 | `RegDeleteValueKey` | `ESP_EVENT_TYPE_REG_DELETE_VALUE_KEY` | 280 | 72 | `0x0B` | 0 |
+| 7005 | `RegRenameKey` | `ESP_EVENT_TYPE_REG_RENAME_KEY` | 216 | 56 | `0x0B` | 0 |
+| 7006 | `RegReplaceKey` | `ESP_EVENT_TYPE_REG_REPLACE_KEY` | 240 | 88 | `0x0B` | 0 |
+| 7007 | `RegRestoreKey` | `ESP_EVENT_TYPE_REG_RESTORE_KEY` | 600 | 96 | `0x0B` | 0 |
+| 7008 | `RegSetKeySecurity` | `ESP_EVENT_TYPE_REG_SET_KEY_SECURITY` | 232 | 56 | `0x0B` | 0 |
+| 7009 | `RegQueryKey` | `ESP_EVENT_TYPE_REG_QUERY_KEY` | 208 | 48 | `0x0B` | 0 |
+| 7010 | `RegQueryValueKey` | `ESP_EVENT_TYPE_REG_QUERY_VALUE_KEY` | 232 | 64 | `0x0B` | 0 |
+| 7011 | `RegSaveKey` | `ESP_EVENT_TYPE_REG_SAVE_KEY` | 600 | 96 | `0x0B` | 0 |
+| 7012 | `RegLoadKey` | `ESP_EVENT_TYPE_REG_LOAD_KEY` | 320 | 112 | `0x0B` | 0 |
+| 7013 | `RegEnumKey` | `ESP_EVENT_TYPE_REG_ENUM_KEY` | 224 | 48 | `0x0B` | 0 |
+| 7014 | `RegEnumValueKey` | `ESP_EVENT_TYPE_REG_ENUM_VALUE_KEY` | 224 | 48 | `0x0B` | 0 |
+| 8000 | `ObCreateHandle` | `ESP_EVENT_TYPE_OB_CREATE_HANDLE` | 576 | 72 | `0x19` | 1 |
+| 8001 | `ObDuplicateHandle` | `ESP_EVENT_TYPE_OB_DUPLICATE_HANDLE` | 1360 | 168 | `0x19` | 2 |
+| 9000 | `BootLoadDriver` | `ESP_EVENT_TYPE_BOOT_LOAD_DRIVER` | 224 | 128 | `0x07` | 0 |

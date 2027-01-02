@@ -4,6 +4,7 @@
 #include "esp/EspCore.h"
 #include "esp/EspRefAbi.h"
 #include "esp/EspRuleAbi.h"
+#include "esp/EspSession.h"
 #include "ipc/PipeChannel.h"
 #include "ppl/ProtectedService.h"
 
@@ -41,6 +42,10 @@ namespace {
 struct ConcurrencyMockTracker {
   std::atomic<int> active_in_session{0};
   std::atomic<int> overlap_violations{0};
+  std::atomic<int> register_client_calls{0};
+  std::atomic<int> unregister_client_calls{0};
+  std::atomic<int> enumerate_client_calls{0};
+  std::atomic<int> update_rule_calls{0};
   std::atomic<int> connect_client_calls{0};
   std::atomic<int> create_queue_calls{0};
   std::atomic<int> close_queue_calls{0};
@@ -56,12 +61,15 @@ struct ConcurrencyMockTracker {
   std::uint32_t last_max_workers = 0xFFFFFFFFu;
   std::atomic<int> arm_calls{0};
   std::atomic<int> clear_queue_calls{0};
+  std::uint32_t update_type = 0;
+  std::uint32_t update_flags = 0;
   std::uint8_t last_state_mem_pct = 0;
   std::uint8_t last_state_rec_pct = 0;
   esptool::esp::EspCollectionDescriptorRaw last_col_desc{};
   std::uint32_t last_col_upd_flags = 0;
   std::uint32_t last_col_upd_count = 0;
   int current_col_type = 2;
+  std::atomic<int> client_context_writes{0};
   esptool::esp::EspContextKeyUpdateRaw last_client_ctx{};
   esptool::esp::EspContextKeyUpdateRaw last_obj_ctx{};
 
@@ -88,6 +96,7 @@ void __fastcall MockFreeMem(void* p) { std::free(p); }
 
 EspResult __fastcall MockRegClient(ClientRegisterDescriptor*) {
   ConcurrencyMockTracker::SessionCallGuard g(*g_svc_mock);
+  ++g_svc_mock->register_client_calls;
   return kOk;
 }
 EspResult __fastcall MockConnClient(Guid*, void** out) {
@@ -103,6 +112,7 @@ EspResult __fastcall MockDiscClient(void**) {
 }
 EspResult __fastcall MockUnregClient(Guid*) {
   ConcurrencyMockTracker::SessionCallGuard g(*g_svc_mock);
+  ++g_svc_mock->unregister_client_calls;
   return kOk;
 }
 EspResult __fastcall MockCreateQueue(void**, void* raw_desc, void** out) {
@@ -165,6 +175,7 @@ EspResult __fastcall MockGetRuleId(void**, Guid* id) {
 EspResult __fastcall MockUpdateRules(void**, std::uint32_t, std::uint32_t,
                                      const void*) {
   ConcurrencyMockTracker::SessionCallGuard g(*g_svc_mock);
+  ++g_svc_mock->update_rule_calls;
   return kOk;
 }
 EspResult __fastcall MockEnumRuleIds(void**, int, int* count, void** list) {
@@ -286,7 +297,7 @@ EspResult __fastcall MockEnumColEntries(void**, int* count, void** out) {
   *out = nullptr;
   return kOk;
 }
-EspResult __fastcall MockEnumAllCols(void**, int* count, void** out) {
+EspResult __fastcall MockEnumCollectionIds(void**, int, int* count, void** out) {
   ConcurrencyMockTracker::SessionCallGuard g(*g_svc_mock);
   *count = 0;
   *out = nullptr;
@@ -295,6 +306,7 @@ EspResult __fastcall MockEnumAllCols(void**, int* count, void** out) {
 EspResult __fastcall MockSetClientCtx(void**, const void* raw) {
   ConcurrencyMockTracker::SessionCallGuard g(*g_svc_mock);
   if (raw != nullptr) {
+    ++g_svc_mock->client_context_writes;
     std::memcpy(&g_svc_mock->last_client_ctx, raw,
                 sizeof(g_svc_mock->last_client_ctx));
   }
@@ -397,8 +409,8 @@ std::unique_ptr<EspApi> MakeServiceMockApi(const std::wstring& dll_path,
                         reinterpret_cast<FARPROC>(&MockUpdateCol));
   (void)api->BindExport("EspEnumerateCollectionEntries",
                         reinterpret_cast<FARPROC>(&MockEnumColEntries));
-  (void)api->BindExport("EspEnumerateAllCollectionsForClient",
-                        reinterpret_cast<FARPROC>(&MockEnumAllCols));
+  (void)api->BindExport("EspEnumerateCollectionIds",
+                        reinterpret_cast<FARPROC>(&MockEnumCollectionIds));
   (void)api->BindExport("EspSetClientContextKey",
                         reinterpret_cast<FARPROC>(&MockSetClientCtx));
   (void)api->BindExport("EspEnumerateAllClientContextKeys",
@@ -424,6 +436,373 @@ struct ServiceThreadGuard {
 };
 
 }  // namespace
+
+TEST_CASE("IPC validates scope, verifies persisted GUIDs and preserves queue ownership") {
+  using namespace esptool::esp;
+  ConcurrencyMockTracker tracker;
+  g_svc_mock = &tracker;
+  auto api = MakeServiceMockApi(L"", nullptr);
+  EspSession session(*api);
+  session.SetQuietOutput(true);
+  auto send = [&](const Request& req) {
+    Response reply;
+    esptool::ppl::HandleServiceRequest(*api, session, req, reply);
+    return reply;
+  };
+  Request req;
+  req.has_options = true;
+  req.options.json = true;
+  const char* client = "{11223344-5566-7788-99AA-BBCCDDEEFF00}";
+  req.options.guid = client;
+
+  SUBCASE("refuse conflicting or malformed selectors before attachment") {
+    req.kind = RequestKind::RemoveRules;
+    req.options.enable_rule = client;
+    CHECK(send(req).status == kInvalidArg);
+    req.options.rule_id = client;
+    CHECK(send(req).status == kInvalidArg);
+    req.options.enable_rule.clear();
+    req.options.rule_id = " ";
+    CHECK(send(req).status == kInvalidArg);
+    req.kind = RequestKind::Rules;
+    req.options.rule_id.clear();
+    req.options.remove_rule = client;
+    req.options.all_client = true;
+    CHECK(send(req).status == kInvalidArg);
+    CHECK(tracker.connect_client_calls.load() == 0);
+    CHECK(tracker.remove_all_rules_calls.load() == 0);
+  }
+  SUBCASE("rule mutation rejects incomplete lists and positional payloads") {
+    req.kind = RequestKind::RemoveRules;
+    for (const auto& list : {std::string(",") + client, std::string(client) + ", ",
+                             std::string(client) + ",," + client,
+                             std::string(client) + ",  ," + client}) {
+      req.options.rule_id = list;
+      CHECK(send(req).status == kInvalidArg);
+    }
+    req.options.rule_id.clear();
+    req.payload = client;
+    CHECK(send(req).status == kInvalidArg);
+    CHECK(tracker.connect_client_calls.load() == 0);
+    CHECK(tracker.update_rule_calls.load() == 0);
+    CHECK(tracker.remove_all_rules_calls.load() == 0);
+    req.payload.clear();
+    req.options.rule_id = client;
+    CHECK(send(req).status == kOk);
+    CHECK(tracker.update_rule_calls.load() == 1);
+    CHECK(tracker.remove_all_rules_calls.load() == 0);
+  }
+  SUBCASE("reject object operations without an object and malformed query lists") {
+    req.kind = RequestKind::Query;
+    req.options.context_set = true;
+    req.options.context_key = "7";
+    req.options.kind = "client";
+    req.options.properties = "1";
+    CHECK(send(req).status == kInvalidArg);
+    req.options.kind = "event";
+    req.options.properties.clear();
+    req.options.supported = "1";
+    CHECK(send(req).status == kInvalidArg);
+    req.options.context_key.clear();
+    req.options.context_set = false;
+    req.options.duplicate = true;
+    CHECK(send(req).status == kInvalidArg);
+    req.options.kind = "client";
+    CHECK(send(req).status == kInvalidArg);
+    req.options.duplicate = false;
+    req.options.kind = "process";
+    req.options.supported = "pid,,6";
+    CHECK(send(req).status == kInvalidArg);
+    req.options.supported.clear();
+    for (auto kind : {RequestKind::Query, RequestKind::Refs}) {
+      req.kind = kind;
+      for (const char* ids : {" ", ",", ",pid", "pid,,6", "6, ", "0"}) {
+        req.options.properties = ids;
+        CHECK(send(req).status == kInvalidArg);
+      }
+    }
+    CHECK(tracker.connect_client_calls.load() == 0);
+    CHECK(tracker.client_context_writes.load() == 0);
+  }
+  SUBCASE("invalid notification query or client settings cannot begin cleanup") {
+    REQUIRE(api->BindExport("EspEnumerateRegisteredClients",
+        reinterpret_cast<FARPROC>(+[](int* count, void** ids) -> EspResult {
+          ++g_svc_mock->enumerate_client_calls;
+          *count = 0;
+          *ids = nullptr;
+          return kOk;
+        })));
+    // If validation regresses, stop before any notification trigger.
+    REQUIRE(api->BindExport("EspCreateEventQueue",
+        reinterpret_cast<FARPROC>(+[](void**, void*, void**) -> EspResult {
+          return kAccessDenied;
+        })));
+    req.options.fresh = true;
+    req.options.from_notify = true;
+    req.payload = R"(<esptool><rule event="ProcessCreate" action="notify"/></esptool>)";
+    for (auto kind : {RequestKind::Query, RequestKind::Refs}) {
+      req.kind = kind;
+      req.options.kind = "unknown-family";
+      CHECK(send(req).status == kInvalidArg);
+      req.options.kind = "process";
+      req.options.properties = "pid, ";
+      CHECK(send(req).status == kInvalidArg);
+      req.options.properties.clear();
+    }
+    req.kind = RequestKind::Rules;
+    req.options.kind.clear();
+    req.options.from_notify = false;
+    constexpr auto zero = "{00000000-0000-0000-0000-000000000000}";
+    req.options.guid = zero;
+    CHECK(send(req).status == kInvalidArg);
+    req.options.guid.clear();
+    req.options.queue_guid = zero;
+    CHECK(send(req).status == kInvalidArg);
+    req.options.queue_guid.clear();
+    auto queue = req;
+    queue.kind = RequestKind::OpenQueue;
+    queue.payload = zero;
+    CHECK(send(queue).status == kInvalidArg);
+    queue.payload = "{33445566-1122-3344-5566-778899AABBCC}";
+    queue.options.queue_guid = queue.payload;
+    CHECK(send(queue).status == kInvalidArg);
+    auto query = req;
+    query.kind = RequestKind::Query;
+    query.options.from_notify = true;
+    query.options.rule_id = queue.payload;
+    CHECK(send(query).status == kInvalidArg);
+    req.options.altitude.assign(257, '1');
+    CHECK(send(req).status == kInvalidArg);
+    req.options.altitude.clear();
+    req.options.client_name_set = true;
+    req.options.client_name.assign(255, 'a');
+    req.options.client_name += "\xF0\x9F\x98\x80";  // Two UTF-16 units.
+    CHECK(send(req).status == kInvalidArg);
+    req.options.client_name.clear();
+    CHECK(send(req).status == kInvalidArg);
+    req.options.client_name_set = false;
+    req.payload = R"(<esptool><rule event="ProcessCreate" action="no-notify"/></esptool>)";
+    req.options.max_workers_set = true;
+    req.options.max_workers = 1;
+    CHECK(send(req).status == kInvalidArg);
+    CHECK(tracker.enumerate_client_calls.load() == 0);
+    CHECK(tracker.register_client_calls.load() == 0);
+    CHECK(tracker.connect_client_calls.load() == 0);
+    CHECK(tracker.remove_all_rules_calls.load() == 0);
+    CHECK(tracker.update_rule_calls.load() == 0);
+    req.options.max_workers_set = false;
+    req.options.fresh = false;
+    req.options.client_name_set = true;
+    req.options.client_name.assign(254, 'a');
+    req.options.client_name += "\xF0\x9F\x98\x80";
+    req.options.altitude.assign(256, '1');
+    CHECK(send(req).status == kOk);
+    CHECK(tracker.update_rule_calls.load() == 1);
+  }
+  SUBCASE("persisted precommit failure releases only the registration it created") {
+    REQUIRE(api->BindExport("EspCreateEventQueue",
+        reinterpret_cast<FARPROC>(+[](void**, void*, void**) -> EspResult {
+          return kAccessDenied;
+        })));
+    req.kind = RequestKind::PersistRules;
+    req.payload = R"(<esptool><rule event="ProcessCreate" action="notify"/></esptool>)";
+    CHECK(send(req).status == kAccessDenied);
+    CHECK(tracker.register_client_calls.load() == 0);
+    CHECK(tracker.unregister_client_calls.load() == 0);
+    req.options.guid.clear();
+    CHECK(send(req).status == kAccessDenied);
+    CHECK(tracker.register_client_calls.load() == 1);
+    CHECK(tracker.unregister_client_calls.load() == 1);
+    CHECK(tracker.remove_all_rules_calls.load() == 0);
+    CHECK(tracker.update_rule_calls.load() == 0);
+  }
+  SUBCASE("only a committed persistent rule retains a new registration") {
+    REQUIRE(api->BindExport("EspGetRuleId",
+        reinterpret_cast<FARPROC>(+[](void**, Guid* id) -> EspResult {
+          id->data1 = 0x11223343u +
+              static_cast<std::uint32_t>(g_svc_mock->create_rule_calls.load());
+          return kOk;
+        })));
+    REQUIRE(api->BindExport("EspUpdateRules",
+        reinterpret_cast<FARPROC>(+[](void**, std::uint32_t, std::uint32_t,
+                                     const RuleUpdateEntry*) -> EspResult {
+          return ++g_svc_mock->update_rule_calls == 1 ? kOk : kAccessDenied;
+        })));
+    req.options.guid.clear();
+    req.payload =
+        R"(<esptool><rule name="first" event="ProcessCreate" action="no-notify"/>)"
+        R"(<rule name="second" event="FoCreate" lifetime="persisted" action="no-notify"/></esptool>)";
+    SUBCASE("first rule promoted to persistent") {
+      req.kind = RequestKind::PersistRules;
+    }
+    SUBCASE("first rule remains transient") {
+      req.kind = RequestKind::Rules;
+    }
+    const auto reply = send(req);
+    CHECK(reply.status == kAccessDenied);
+    CHECK(reply.payload.find("\"committed\":true") != std::string::npos);
+    CHECK(reply.payload.find("\"committed\":false") != std::string::npos);
+    CHECK(tracker.update_rule_calls.load() == 2);
+    CHECK(tracker.register_client_calls.load() == 1);
+    CHECK(tracker.unregister_client_calls.load() ==
+          (req.kind == RequestKind::Rules ? 1 : 0));
+  }
+  SUBCASE("notification context needs an object before attaching or installing") {
+    req.kind = RequestKind::Query;
+    req.options.from_notify = true;
+    req.payload =
+        R"(<esptool><rule event="ProcessCreate" action="notify"/></esptool>)";
+    req.options.kind = "client";
+    req.options.context_enum = true;
+    CHECK(send(req).status == kInvalidArg);
+    req.options.kind = "event";
+    req.options.context_enum = false;
+    req.options.context_set = true;
+    CHECK(send(req).status == kInvalidArg);
+    req.options.context_set = false;
+    req.payload.clear();
+    CHECK(send(req).status == kInvalidArg);
+    CHECK(tracker.connect_client_calls.load() == 0);
+    CHECK(tracker.create_rule_calls.load() == 0);
+  }
+  SUBCASE("read-only context enumeration never writes") {
+    req.kind = RequestKind::Context;
+    req.options.context_enum = true;
+    req.options.context_key = "7";
+    CHECK(send(req).status == kInvalidArg);
+    CHECK(tracker.connect_client_calls.load() == 0);
+    req.options.context_key.clear();
+    CHECK(send(req).status == kOk);
+    CHECK(tracker.client_context_writes.load() == 0);
+  }
+  SUBCASE("support probes preserve explicitly requested context operations") {
+    REQUIRE(api->BindExport("EspIsProcessPropertySupported",
+        reinterpret_cast<FARPROC>(+[](void**, unsigned id, std::uint32_t* supported) -> EspResult {
+          *supported = id == 6;
+          return kOk;
+        })));
+    req.kind = RequestKind::Query;
+    req.options.kind = "process";
+    req.options.pid = "self";
+    req.options.supported = "pid";
+    req.options.context_set = true;
+    req.options.context_key = "7";
+    const auto reply = send(req);
+    CHECK(reply.status == kOk);
+    CHECK(reply.payload.find("\"supported\":true") != std::string::npos);
+    CHECK(tracker.last_obj_ctx.key_id == 7);
+  }
+  SUBCASE("open requires a collection target") {
+    req.kind = RequestKind::Collections;
+    req.options.open_collection = true;
+    const auto reply = send(req);
+    CHECK(reply.status == kNotFound);
+    CHECK(reply.payload.find("\"entries_read\":false") != std::string::npos);
+  }
+  SUBCASE("verify the actual persisted rule and distinguish unrelated IDs from read errors") {
+    req.kind = RequestKind::PersistRules;
+    req.payload = R"(<esptool><rule name="r" event="ProcessCreate" action="no-notify"/></esptool>)";
+    const auto good = send(req);
+    CHECK(good.status == kOk);
+    CHECK(good.payload.find("\"verified\":true") != std::string::npos);
+    REQUIRE(api->BindExport("EspEnumerateRuleIds",
+        reinterpret_cast<FARPROC>(+[](void**, int, int* count, void** ids) -> EspResult {
+          *count = 1;
+          auto* unrelated = static_cast<Guid*>(std::calloc(1, sizeof(Guid)));
+          unrelated->data1 = 99;
+          *ids = unrelated;
+          return kOk;
+        })));
+    const auto missing = send(req);
+    CHECK(missing.status == kNotFound);
+    CHECK(missing.payload.find("\"committed\":true") != std::string::npos);
+    CHECK(missing.payload.find("\"verified\":false") != std::string::npos);
+    REQUIRE(api->BindExport("EspEnumerateRuleIds",
+        reinterpret_cast<FARPROC>(+[](void**, int, int*, void**) -> EspResult {
+          return kAccessDenied;
+        })));
+    CHECK(send(req).status == kAccessDenied);
+  }
+  SUBCASE("query and refs preserve replacement scope, even on refusal") {
+    REQUIRE(api->BindExport("EspUpdateRules",
+        reinterpret_cast<FARPROC>(+[](void**, std::uint32_t flags, std::uint32_t,
+                                      const RuleUpdateEntry* entry) -> EspResult {
+          g_svc_mock->update_type = entry->operation;
+          g_svc_mock->update_flags = flags;
+          return kAccessDenied;  // Stop before any trigger or receive.
+        })));
+    req.options.from_notify = true;
+    req.payload = R"(<esptool><rule name="m" event="ProcessCreate" action="notify"/></esptool>)";
+    for (const auto kind : {RequestKind::Query, RequestKind::Refs}) {
+      req.kind = kind;
+      req.options.kind = kind == RequestKind::Refs ? "event" : "";
+      req.options.add_or_replace = true;
+      req.options.replace_all = false;
+      CHECK(send(req).status == kAccessDenied);
+      CHECK(tracker.update_type == kRuleUpdateTypeAddOrReplace);
+      CHECK(tracker.update_flags == kRuleUpdateFlagsNone);
+      req.options.add_or_replace = false;
+      req.options.replace_all = true;
+      CHECK(send(req).status == kAccessDenied);
+      CHECK(tracker.update_type == kRuleUpdateTypeAdd);
+      CHECK(tracker.update_flags == kRuleUpdateFlagRemoveAllExisting);
+      req.options.add_or_replace = true;
+      CHECK(send(req).status == kAccessDenied);
+      CHECK(tracker.update_type == kRuleUpdateTypeAddOrReplace);
+      CHECK(tracker.update_flags == kRuleUpdateFlagRemoveAllExisting);
+    }
+    CHECK(tracker.remove_all_rules_calls.load() == 0);
+    const auto connections = tracker.connect_client_calls.load();
+    req.options.supported = "pid";
+    CHECK(send(req).status == kInvalidArg);
+    CHECK(tracker.connect_client_calls.load() == connections);
+  }
+  SUBCASE("a second queue uses the active client without replacing its handle") {
+    Guid id{};
+    id.data1 = 13;
+    REQUIRE(session.ConnectExisting(id));
+    REQUIRE(session.CreateQueue());
+    const auto queue = session.QueueHandle().abi();
+    REQUIRE(api->BindExport("EspGetEventQueueId",
+        reinterpret_cast<FARPROC>(+[](void**, Guid* current) -> EspResult {
+          current->data1 = 1;
+          return kOk;
+        })));
+    REQUIRE(api->BindExport("EspEnumerateEventQueueIds",
+        reinterpret_cast<FARPROC>(+[](void**, int, int* count, void** list) -> EspResult {
+          *count = 2;
+          auto* ids = static_cast<Guid*>(std::calloc(2, sizeof(Guid)));
+          ids[0].data1 = 1;
+          ids[1].data1 = 2;
+          *list = ids;
+          return kOk;
+        })));
+    req.kind = RequestKind::Queues;
+    req.options.guid.clear();
+    req.options.lifetime_set = true;
+    req.options.clear_queue = true;
+    CHECK(send(req).status == kOk);
+    CHECK(session.QueueHandle().abi() == queue);
+    CHECK(tracker.connect_client_calls.load() == 1);
+    CHECK(tracker.clear_queue_calls.load() == 2);
+    CHECK(tracker.last_opened_queue.data1 == 2);
+    CHECK(tracker.close_queue_calls.load() == 1);
+  }
+  SUBCASE("positive success codes survive call-one") {
+    REQUIRE(api->BindExport("EspGetEventCapabilities",
+        reinterpret_cast<FARPROC>(+[](void**, int, std::uint32_t*) -> EspResult {
+          return 1;
+        })));
+    req.kind = RequestKind::CallOne;
+    req.options.call_one_target = "EspGetEventCapabilities";
+    const auto reply = send(req);
+    CHECK(reply.status == 1);
+    CHECK(reply.payload.find("\"ok\":true") != std::string::npos);
+    CHECK(reply.payload.find("\"guid\"") == std::string::npos);
+  }
+  session.Disconnect();
+  g_svc_mock = nullptr;
+}
 
 TEST_CASE("BuildServiceBinaryPathName quotes --service, --pipe, --dll, and --no-provision") {
   const std::wstring cmd = BuildServiceBinaryPathName(
@@ -466,7 +845,7 @@ TEST_CASE("ProtectedService serializes 16 concurrent IPC client threads under se
   CHECK(seen_dll == L"C:\\mock\\custom_espclient.dll");
 
   // Flood 16 concurrent client threads issuing mixed IPC requests (including
-  // native unpatched Action=5 BLOCK rules + notify rules + JSON queries) while
+  // block rules, notification rules and JSON queries) while
   // ServiceCtrlHandlerEx(SERVICE_CONTROL_STOP) fires concurrently!
   constexpr int kThreads = 16;
   std::latch start_latch(kThreads);
@@ -671,7 +1050,7 @@ TEST_CASE("ProtectedService sequential ipc rules closes prior rules, trims rule 
   g_svc_mock = nullptr;
 }
 
-TEST_CASE("NEW-ET-09 & ET-03: ProtectedService consumes all wire-v2 IPC options, reports PID/DLL in status, and auto-stops after duration_ms") {
+TEST_CASE("Protected service accepts wire version 2 options, reports PID and DLL and stops after the requested duration") {
   using namespace esptool::esp;
   ConcurrencyMockTracker tracker;
   g_svc_mock = &tracker;
@@ -892,7 +1271,7 @@ TEST_CASE("NEW-ET-09 & ET-03: ProtectedService consumes all wire-v2 IPC options,
   service.RequestStop();
   service_thread.join();
 
-  // 5. ET-03: ProtectedService with duration_ms auto-stops cleanly without RequestStop.
+  // 5. ProtectedService with duration_ms auto-stops cleanly without RequestStop.
   {
     ServiceConfig timed_cfg;
     timed_cfg.service_name = L"esptool-ut-timed";
@@ -921,8 +1300,8 @@ TEST_CASE("NEW-ET-09 & ET-03: ProtectedService consumes all wire-v2 IPC options,
   g_svc_mock = nullptr;
 }
 
-TEST_CASE("CA-H01/H07/H08/H09/H12/H14 & CA-M05..M09/M13: ProtectedService IPC regression suite") {
-  // 1. CA-M13(c): BuildServiceBinaryPathName forwards --permission, --log, --level.
+TEST_CASE("Protected service handles IPC startup, queue reuse, client descriptors, rule changes and unregister scope") {
+  // 1. BuildServiceBinaryPathName forwards --permission, --log, --level.
   {
     const std::wstring cmd = BuildServiceBinaryPathName(
         L"MySvc", L"my_pipe", L"C:\\esp.dll", L"C:\\esptool.exe", false,
@@ -934,7 +1313,7 @@ TEST_CASE("CA-H01/H07/H08/H09/H12/H14 & CA-M05..M09/M13: ProtectedService IPC re
     CHECK(cmd.find(L"--no-provision") == std::wstring::npos);
   }
 
-  // 2. CA-H01 + CA-H08 + CA-H09: Synchronous connect before on_ready & single-connect
+  // 2. Synchronous connect before on_ready & single-connect
   //    ipc monitor callback delivery after >100 ms (no 50 ms reset/reconnect loop).
   {
     struct MonitorMockState {
@@ -948,6 +1327,8 @@ TEST_CASE("CA-H01/H07/H08/H09/H12/H14 & CA-M05..M09/M13: ProtectedService IPC re
       std::atomic<int> close_queue_calls{0};
       std::atomic<int> clear_queue_calls{0};
       std::atomic<bool> fail_clear_queue{false};
+      std::atomic<bool> fail_completion{false};
+      std::atomic<bool> fail_rearm{false};
       std::atomic<bool> fail_update_rules{false};
       std::atomic<bool> include_self_in_enum{false};
       Guid service_client_id{};
@@ -1039,6 +1420,9 @@ TEST_CASE("CA-H01/H07/H08/H09/H12/H14 & CA-M05..M09/M13: ProtectedService IPC re
       (void)api->BindExport(
           "EspArmEventNotification",
           reinterpret_cast<FARPROC>(+[](void**, void* notif) -> EspResult {
+            if (g_mon->delivered.load() && g_mon->fail_rearm.load()) {
+              return esptool::esp::kAccessDenied;
+            }
             if (!g_mon->delivered.exchange(true) &&
                 g_mon->saved_cb != nullptr) {
               auto cb = g_mon->saved_cb;
@@ -1047,7 +1431,7 @@ TEST_CASE("CA-H01/H07/H08/H09/H12/H14 & CA-M05..M09/M13: ProtectedService IPC re
                 g_mon->delivery_thread.join();
               }
               g_mon->delivery_thread = std::thread([cb, ctx, notif]() {
-                // Deliver after 110 ms (> old 50 ms reset/reconnect loop).
+                // Delay delivery beyond two 50 ms polling intervals.
                 Sleep(110);
                 cb(notif, ctx);
               });
@@ -1058,7 +1442,8 @@ TEST_CASE("CA-H01/H07/H08/H09/H12/H14 & CA-M05..M09/M13: ProtectedService IPC re
           "EspCompleteEventNotification",
           reinterpret_cast<FARPROC>(+[](void**, void*) -> EspResult {
             ++g_mon->complete_calls;
-            return kOk;
+            return g_mon->fail_completion.load() ? esptool::esp::kAccessDenied
+                                                 : kOk;
           }));
       (void)api->BindExport(
           "EspSetEventQueueStateChangeCallback",
@@ -1113,7 +1498,7 @@ TEST_CASE("CA-H01/H07/H08/H09/H12/H14 & CA-M05..M09/M13: ProtectedService IPC re
           "EspQueryClientDescriptor",
           reinterpret_cast<FARPROC>(
               +[](const Guid* g, void** out) -> EspResult {
-                // Fail descriptor lookup on first client, succeed on second (CA-M07).
+                // Fail descriptor lookup on first client, succeed on second.
                 if (g == nullptr || g->data1 == 0x10000001u) {
                   return esptool::esp::kAccessDenied;
                 }
@@ -1144,7 +1529,7 @@ TEST_CASE("CA-H01/H07/H08/H09/H12/H14 & CA-M05..M09/M13: ProtectedService IPC re
       REQUIRE(client.Exchange(req, resp, err));
     };
 
-    // CA-H09: Very first status request is already synchronously connected!
+    // Very first status request is already synchronously connected!
     {
       Request st;
       st.kind = RequestKind::Status;
@@ -1156,7 +1541,7 @@ TEST_CASE("CA-H01/H07/H08/H09/H12/H14 & CA-M05..M09/M13: ProtectedService IPC re
       CHECK(resp.payload.find("\"connected\":true") != std::string::npos);
     }
 
-    // CA-H01: ipc monitor connects ONCE, accumulates notification delivered at 110ms,
+    // ipc monitor connects ONCE, accumulates notification delivered at 110ms,
     // emits both "received":1 and "notifications":1, and disconnects cleanly.
     {
       mon.cb_connect_calls = 0;
@@ -1186,7 +1571,102 @@ TEST_CASE("CA-H01/H07/H08/H09/H12/H14 & CA-M05..M09/M13: ProtectedService IPC re
       CHECK(mresp.payload.find("\"notifications\":1") != std::string::npos);
     }
 
-    // CA-M05: Two consecutive ipc rules --state-callback calls on persistent queue
+    // A no-queue request cannot prove zero delivery and must not reuse the
+    // preceding successful result, even with the same long-lived connection.
+    {
+      Request req;
+      req.kind = RequestKind::Monitor;
+      req.has_options = true;
+      req.options.json = true;
+      req.options.duration_set = true;
+      req.options.duration_ms = 10;
+      req.options.expect_zero = true;
+      req.payload =
+          R"(<esptool><rule event="ProcessCreate" action="no-notify"/></esptool>)";
+      Response reply;
+      const auto removed = tracker.remove_all_rules_calls.load();
+      const auto created = tracker.create_rule_calls.load();
+      auto reject_before_install = [&]() {
+        send(req, reply);
+        CHECK(reply.status == esptool::esp::kInvalidArg);
+        CHECK(tracker.remove_all_rules_calls.load() == removed);
+        CHECK(tracker.create_rule_calls.load() == created);
+      };
+      reject_before_install();
+      req.kind = RequestKind::Rules;
+      req.options.duration_set = false;
+      req.options.expect_zero = false;
+      req.options.iocp = true;
+      reject_before_install();
+      req.options.iocp = false;
+      req.options.queue_buffers_set = true;  // Explicit even at default count.
+      reject_before_install();
+      req.options.queue_buffers_set = false;
+      req.options.clear_queue = true;
+      reject_before_install();
+      req.options.clear_queue = false;
+      Request zero = req;
+      zero.kind = RequestKind::Monitor;
+      zero.options.expect_zero = true;
+      zero.payload =
+          R"(<esptool><rule event="ProcessCreate" action="notify"/></esptool>)";
+      zero.options.duration_ms = 0;
+      send(zero, reply);
+      CHECK(reply.status == esptool::esp::kInvalidArg);
+      zero.options.duration_ms = 100;
+      zero.options.max_notifications = 0;
+      send(zero, reply);
+      CHECK(reply.status == esptool::esp::kInvalidArg);
+      CHECK(tracker.remove_all_rules_calls.load() == removed);
+      CHECK(tracker.create_rule_calls.load() == created);
+      send(req, reply);
+      CHECK(reply.status == kOk);
+      CHECK(reply.payload.find("\"notifications\":0") != std::string::npos);
+      CHECK(reply.payload.find("\"first_failure\":\"0x00000000\"") != std::string::npos);
+    }
+    {
+      Request req;
+      req.kind = RequestKind::Monitor;
+      req.has_options = true;
+      req.options.json = true;
+      req.options.duration_set = true;
+      req.options.duration_ms = 600;
+      req.options.max_notifications_set = true;
+      req.options.max_notifications = 2;
+      req.payload =
+          R"(<esptool><rule name="m1" event="ProcessCreate" action="notify"/></esptool>)";
+      for (bool completion : {true, false}) {
+        mon.delivered = false;
+        mon.fail_completion = completion;
+        mon.fail_rearm = !completion;
+        Response reply;
+        send(req, reply);
+        if (mon.delivery_thread.joinable()) {
+          mon.delivery_thread.join();
+        }
+        CHECK(reply.status == esptool::esp::kAccessDenied);
+        CHECK(reply.payload.find("\"received\":1") != std::string::npos);
+        CHECK(reply.payload.find(completion ? "\"completed\":0" : "\"completed\":1") != std::string::npos);
+        CHECK(reply.payload.find(completion ? "completion_failed" : "rearm_failed") != std::string::npos);
+        CHECK(reply.payload.find(completion ? "\"rearm_failures\":0" : "\"rearm_failures\":1") != std::string::npos);
+      }
+      mon.fail_completion = false;
+      mon.fail_rearm = false;
+      const int removed = tracker.remove_all_rules_calls.load();
+      const int created = tracker.create_rule_calls.load();
+      mon.fail_clear_queue = true;
+      req.kind = RequestKind::Rules;
+      req.options.duration_set = false;
+      req.options.clear_queue = true;
+      Response reply;
+      send(req, reply);
+      CHECK(reply.status == esptool::esp::kAccessDenied);
+      CHECK(tracker.remove_all_rules_calls.load() == removed);
+      CHECK(tracker.create_rule_calls.load() == created);
+      mon.fail_clear_queue = false;
+    }
+
+    // Two consecutive ipc rules --state-callback calls on persistent queue
     // clean up via EspRemoveEventQueueStateChangeCallback and both succeed!
     {
       mon.state_cb_set_calls = 0;
@@ -1208,7 +1688,7 @@ TEST_CASE("CA-H01/H07/H08/H09/H12/H14 & CA-M05..M09/M13: ProtectedService IPC re
       CHECK(mon.state_cb_remove_calls.load() == 2);
     }
 
-    // CA-M06: ipc queues --clear-queue without --guid does NOT close persistent queue,
+    // ipc queues --clear-queue without --guid does NOT close persistent queue,
     // and propagates EspClearEventQueue failure.
     {
       mon.close_queue_calls = 0;
@@ -1233,7 +1713,7 @@ TEST_CASE("CA-H01/H07/H08/H09/H12/H14 & CA-M05..M09/M13: ProtectedService IPC re
       mon.fail_clear_queue = false;
     }
 
-    // CA-M07: ipc clients --descriptor preserves 1:1 alignment when client[0] fails.
+    // ipc clients --descriptor preserves 1:1 alignment when client[0] fails.
     {
       Request creq;
       creq.kind = RequestKind::Clients;
@@ -1254,7 +1734,7 @@ TEST_CASE("CA-H01/H07/H08/H09/H12/H14 & CA-M05..M09/M13: ProtectedService IPC re
       CHECK(pos_name > pos2);
     }
 
-    // CA-H07 + CA-M09(i) + BUG-CLI-08: rule mutations on ipc rules (empty XML) and
+    // rule mutations on ipc rules (empty XML) and
     // enable-rule/disable-rule emit "enabled"/"disabled" (NOT "removed").
     {
       Request en;
@@ -1289,7 +1769,7 @@ TEST_CASE("CA-H01/H07/H08/H09/H12/H14 & CA-M05..M09/M13: ProtectedService IPC re
       CHECK(rm_resp.payload.find("\"disabled\":true") != std::string::npos);
     }
 
-    // CA-H12: empty --client-name rejected; persisted XML under ipc rules keeps
+    // empty --client-name rejected; persisted XML under ipc rules keeps
     // client registered; failed PersistRules reverts to unregister-on-disconnect.
     {
       Request empty_name;
@@ -1332,7 +1812,7 @@ TEST_CASE("CA-H01/H07/H08/H09/H12/H14 & CA-M05..M09/M13: ProtectedService IPC re
       CHECK(mon.unreg_calls.load() == 1);
     }
 
-    // CA-M08, CA-M09(e), CA-M10(d), BUG-CLI-10: exports ok:false on partial mock,
+    // exports ok:false on partial mock,
     // invalid lifetime rejected, unknown call-one export rejected, collections --open
     // with custom ops without --guid rejected.
     {
@@ -1377,7 +1857,7 @@ TEST_CASE("CA-H01/H07/H08/H09/H12/H14 & CA-M05..M09/M13: ProtectedService IPC re
       CHECK(col_resp.status == esptool::esp::kInvalidArg);
     }
 
-    // CA-H14 / BUG-CLI-03: ipc unregister --all skips service's own ClientId.
+    // ipc unregister --all skips service's own ClientId.
     {
       mon.include_self_in_enum = true;
       mon.unreg_calls = 0;
@@ -1425,6 +1905,7 @@ TEST_CASE("ProtectedService isolates RequestKind::Exercise and CallOne from pers
     std::atomic<int> persistent_client_mutated_during_probe{0};
     std::atomic<bool> probe_phase{false};
 
+    std::atomic<EspResult> clear_override{kOk};
     std::atomic<EspResult> connect_cb_override{kOk};
     std::atomic<EspResult> connect_iocp_override{kOk};
     std::atomic<EspResult> arm_override{kOk};
@@ -1557,7 +2038,7 @@ TEST_CASE("ProtectedService isolates RequestKind::Exercise and CallOne from pers
               static_cast<void*>(queue) == g_iso->persistent_queue) {
             ++g_iso->persistent_queue_mutated_during_probe;
           }
-          return kOk;
+          return g_iso->clear_override.load();
         }));
     (void)api->BindExport(
         "EspConnectEventQueueWithCallback",
@@ -1688,6 +2169,18 @@ TEST_CASE("ProtectedService isolates RequestKind::Exercise and CallOne from pers
     CHECK(c1_resp.status == 0);
     CHECK(c1_resp.payload.find("\"export\":\"EspClearEventQueue\"") !=
           std::string::npos);
+
+    // A failing API return with NT error bits is still an API result.
+    const auto raw_failure = static_cast<EspResult>(0xC0000001u);
+    iso.clear_override.store(raw_failure);
+    send(c1, c1_resp);
+    CHECK(c1_resp.status == raw_failure);
+    CHECK(c1_resp.payload.find("\"fault\":false") != std::string::npos);
+    send(ex, ex_resp);
+    CHECK(ex_resp.status == kOk);
+    CHECK(ex_resp.payload.find("\"seh_fault_count\":0") != std::string::npos);
+    CHECK(ex_resp.payload.find("0xC0000001") != std::string::npos);
+    iso.clear_override.store(kOk);
 
     Request c2 = c1;
     c2.options.call_one_target = "EspDisconnectEventQueue";

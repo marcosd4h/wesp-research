@@ -1,5 +1,6 @@
 #include <doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -10,6 +11,7 @@
 #include "esp/EspExercise.h"
 #include "esp/EspRefAbi.h"
 #include "esp/EspSession.h"
+#include "process/SameImage.h"
 
 namespace {
 
@@ -70,7 +72,7 @@ TEST_CASE("CallOne on excluded _DllMainCRTStartup returns kInvalidArg") {
 
   CHECK(EspExercise::CallOne(api, session, "_DllMainCRTStartup") ==
         kInvalidArg);
-  // EspCreateFileStreamReferenceById is now a 5-arg PE export (not excluded).
+  // EspCreateFileStreamReferenceById takes five arguments.
   CHECK(EspExercise::CallOne(api, session,
                              "EspCreateFileStreamReferenceById") ==
         kModNotFound);
@@ -262,7 +264,7 @@ TEST_CASE("EspExercise RunInProcess and CallOne free heap buffers and close refe
   CHECK(g_exercise_closed_refs == 2);
 }
 
-TEST_CASE("EspExercise binds exact prototypes for all 6 remediated RC-07 call groups and invokes all 120 PE exports") {
+TEST_CASE("Export exercise uses matching prototypes and calls all 120 PE exports") {
   using namespace esptool::esp;
 
   static int temp_rules_created = 0;
@@ -417,7 +419,7 @@ TEST_CASE("EspExercise binds exact prototypes for all 6 remediated RC-07 call gr
   session.Disconnect();
 }
 
-TEST_CASE("CA-M15/CA-M17: InvokeAllocateAndFreeNotification guards SEH/missing free, EspUnregisterClient uses synthetic probe GUID, and CallOne queue-connect disconnects cleanly") {
+TEST_CASE("Notification cleanup handles exceptions and missing exports, unregister uses a synthetic ID and queue probes disconnect") {
   using namespace esptool::esp;
 
   static Guid seen_unreg_guid{};
@@ -491,12 +493,12 @@ TEST_CASE("CA-M15/CA-M17: InvokeAllocateAndFreeNotification guards SEH/missing f
   spec.hasGuid = true;
   REQUIRE(session.Connect(spec));
 
-  // CA-M15a: Missing EspFreeEventNotification returns kModNotFound without allocating.
+  // Missing EspFreeEventNotification returns kModNotFound without allocating.
   CHECK(EspExercise::CallOne(api, session, "EspAllocateEventNotification") ==
         kModNotFound);
   CHECK(alloc_calls == 0);
 
-  // CA-M15b: Negative SEH exception return does not dereference or crash.
+  // Negative SEH exception return does not dereference or crash.
   REQUIRE(api.BindExport(
       "EspFreeEventNotification",
       reinterpret_cast<FARPROC>(+[](void*) {})));
@@ -504,11 +506,11 @@ TEST_CASE("CA-M15/CA-M17: InvokeAllocateAndFreeNotification guards SEH/missing f
         kStatusAccessViolation);
   CHECK(alloc_calls == 1);
 
-  // CA-M17a: EspUnregisterClient probe must NOT pass session.ClientId().
+  // EspUnregisterClient probe must NOT pass session.ClientId().
   CHECK(EspExercise::CallOne(api, session, "EspUnregisterClient") == kOk);
   CHECK(seen_unreg_guid != session.ClientId());
 
-  // CA-M17b: CallOne queue-connect probes invoke EspDisconnectEventQueue on cleanup.
+  // CallOne queue-connect probes invoke EspDisconnectEventQueue on cleanup.
   disconnect_calls = 0;
   CHECK(EspExercise::CallOne(api, session, "EspConnectEventQueueWithCallback") ==
         kOk);
@@ -518,4 +520,115 @@ TEST_CASE("CA-M15/CA-M17: InvokeAllocateAndFreeNotification guards SEH/missing f
   CHECK(disconnect_calls == 2);
 
   session.Disconnect();
+}
+
+TEST_CASE("Isolated exercise distinguishes worker failures from returned API status") {
+  using namespace esptool::esp;
+  esptool::process::LaunchOutcome worker;
+  ExportOutcome outcome;
+  outcome.name = "EspGetRuleId";
+  outcome.resolved = true;
+  worker.error = "synthetic launch failure";
+  EspExercise::ClassifyIsolated(outcome, worker);
+  CHECK(outcome.stage == "startup");
+  CHECK_FALSE(outcome.invoked);
+  CHECK(outcome.result == kFail);
+  CHECK(outcome.detail == worker.error);
+
+  worker = {};
+  worker.spawned = true;
+  worker.created = true;
+  for (const std::uint32_t code : {0u, 1u, 2u, 0x80070005u}) {
+    worker.exit_code = code;
+    EspExercise::ClassifyIsolated(outcome, worker);
+    CHECK(outcome.stage == "startup");
+    CHECK_FALSE(outcome.invoked);
+  }
+  worker.exit_code = static_cast<std::uint32_t>(kStatusAccessViolation);
+  EspExercise::ClassifyIsolated(outcome, worker);
+  CHECK(outcome.stage == "exception");
+  CHECK_FALSE(outcome.invoked);
+  CHECK(outcome.result == kStatusAccessViolation);
+
+  worker.result_confirmed = true;
+  for (const std::uint32_t code : {0u, 1u, 0x80070005u, 0xC0000005u, 0xD0000005u}) {
+    worker.exit_code = code;
+    EspExercise::ClassifyIsolated(outcome, worker);
+    CHECK(outcome.stage == "api");
+    CHECK(outcome.invoked);
+    CHECK(outcome.result == static_cast<EspResult>(code));
+  }
+  worker.caught = true;
+  EspExercise::ClassifyIsolated(outcome, worker);
+  CHECK(outcome.stage == "exception");
+  CHECK(outcome.invoked);
+  worker.timed_out = true;
+  worker.exit_code = static_cast<std::uint32_t>(kStatusCancelled);
+  EspExercise::ClassifyIsolated(outcome, worker);
+  CHECK(outcome.stage == "timeout");
+  CHECK_FALSE(outcome.invoked);
+  CHECK(outcome.result == kStatusCancelled);
+  CHECK(outcome.name == "EspGetRuleId");
+  CHECK(outcome.resolved);
+}
+
+TEST_CASE("Exercise and call-one distinguish a returned code from caught SEH") {
+  using namespace esptool::esp;
+  EspApi api;
+  EspSession session(api);
+  EspExercise exercise(api, session);
+  constexpr auto name = "EspGetCollectionId";
+  bool caught = true;
+  for (const bool raise : {false, true}) {
+    const auto normal = +[](void**, Guid*) -> EspResult {
+      return kStatusAccessViolation;
+    };
+    const auto fault = +[](void**, Guid*) -> EspResult {
+      RaiseException(static_cast<DWORD>(kStatusAccessViolation), 0, 0, nullptr);
+      return kFail;
+    };
+    REQUIRE(api.BindExport(name, reinterpret_cast<FARPROC>(raise ? fault : normal)));
+    const auto status = EspExercise::CallOne(api, session, name, nullptr, &caught);
+    CHECK(static_cast<EspResult>(status) == kStatusAccessViolation);
+    CHECK(caught == raise);
+    const auto results = exercise.RunInProcess();
+    const auto found = std::ranges::find(results, name, &ExportOutcome::name);
+    REQUIRE(found != results.end());
+    CHECK(found->invoked);
+    CHECK(found->result == kStatusAccessViolation);
+    CHECK(found->stage == (raise ? "exception" : "api"));
+  }
+}
+
+TEST_CASE("Call-one publishes GUIDs only from successful output arguments") {
+  using namespace esptool::esp;
+  EspApi api;
+  REQUIRE(api.BindExport("EspConnectClient",
+      reinterpret_cast<FARPROC>(+[](Guid*, void** out) -> EspResult {
+        *out = reinterpret_cast<void*>(std::uintptr_t{0x1000u});
+        return kOk;
+      })));
+  REQUIRE(api.BindExport("EspDisconnectClient",
+      reinterpret_cast<FARPROC>(+[](void**) -> EspResult { return kOk; })));
+  EspSession session(api);
+  Guid client{};
+  client.data1 = 123;
+  REQUIRE(session.ConnectExisting(client));
+  REQUIRE(session.ClientId() == client);
+  for (const auto* name : {"EspGetCollectionId", "EspGetEventQueueId", "EspGetRuleId"}) {
+    Guid result = client;
+    REQUIRE(api.BindExport(name, reinterpret_cast<FARPROC>(
+        +[](void**, Guid*) -> EspResult { return kOk; })));
+    CHECK(EspExercise::CallOne(api, session, name, &result) == kOk);
+    CHECK(IsNull(result));
+    REQUIRE(api.BindExport(name, reinterpret_cast<FARPROC>(
+        +[](void**, Guid* id) -> EspResult { id->data1 = 456; return kOk; })));
+    CHECK(EspExercise::CallOne(api, session, name, &result) == kOk);
+    CHECK(result.data1 == 456);
+    REQUIRE(api.BindExport(name, reinterpret_cast<FARPROC>(
+        +[](void**, Guid* id) -> EspResult { id->data1 = 789; return kAccessDenied; })));
+    const auto raw = EspExercise::CallOne(api, session, name, &result);
+    CHECK(static_cast<EspResult>(raw) == kAccessDenied);
+    CHECK(IsNull(result));
+  }
 }

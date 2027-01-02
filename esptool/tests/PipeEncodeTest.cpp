@@ -128,6 +128,7 @@ TEST_CASE("Encode and Decode round-trip structured IpcRequestOptions across all 
     req.options.max_workers_set = true;
     req.options.queue_buffers = 8u;
     req.options.queue_buffers_set = true;
+    req.options.require_all_properties = true;
 
     const std::vector<std::byte> wire = Encode(req);
     Request out;
@@ -165,6 +166,7 @@ TEST_CASE("Encode and Decode round-trip structured IpcRequestOptions across all 
     CHECK(out.options.max_workers_set);
     CHECK(out.options.queue_buffers == 8u);
     CHECK(out.options.queue_buffers_set);
+    CHECK(out.options.require_all_properties);
   }
 }
 
@@ -392,8 +394,8 @@ TEST_CASE("PipeServer drains CancelIoEx + GetOverlappedResult on AcceptConnectio
   server_thread.join();
 }
 
-TEST_CASE("CA-M03 & CA-M04: Unread response never wedges PipeServer and >4 MiB frames fail before write") {
-  // CA-M04: PipeClient::Exchange rejects >4 MiB payload before writing.
+TEST_CASE("An unread response does not stall the pipe server and oversized frames fail before writing") {
+  // PipeClient::Exchange rejects >4 MiB payload before writing.
   {
     const std::wstring pipe_name = UniquePipeName(L"oversize");
     PipeServer server;
@@ -412,7 +414,7 @@ TEST_CASE("CA-M03 & CA-M04: Unread response never wedges PipeServer and >4 MiB f
     server.Stop();
   }
 
-  // CA-M03: Client sends valid request and NEVER reads response -> PipeServer
+  // Client sends valid request and NEVER reads response -> PipeServer
   // finishes ServeOne and stops promptly without hanging in FlushFileBuffers.
   {
     const std::wstring pipe_name = UniquePipeName(L"no-flush-hang");

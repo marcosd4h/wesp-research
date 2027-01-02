@@ -267,7 +267,7 @@ TEST_CASE("DecodeEventParameters walks FileObject target union, RegistryKeyObjec
   }
 }
 
-TEST_CASE("G-09: DecodeEventParameters decodes all extended parameter fields safely") {
+TEST_CASE("Event decoding covers extended notification parameters") {
   using namespace esptool::esp;
 
   auto find_param = [](const DecodedNotificationRaw& n,
@@ -389,7 +389,7 @@ TEST_CASE("G-09: DecodeEventParameters decodes all extended parameter fields saf
     CHECK(FormatRemoteIpAddressParam(unk23).starts_with("family=23 hex="));
   }
 
-  // CA-L07: WalkProcessInfo seeds root_ptr so direct self-loop emits zero parent[1] duplicates.
+  // WalkProcessInfo seeds root_ptr so direct self-loop emits zero parent[1] duplicates.
   {
     EspProcessTerminateParametersRaw p{};
     p.process.object_info.object = reinterpret_cast<void*>(0x1234);

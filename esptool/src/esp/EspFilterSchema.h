@@ -29,9 +29,8 @@ constexpr std::int32_t kFilterCtorMailslot = 15;
 constexpr std::int32_t kFilterCtorKtm = 16;
 constexpr std::int32_t kFilterCtorMax = 16;
 
-// Public espclient.dll Esp::FilterType enum passed by EspCreate*Filter into
-// Esp::Details::CreateFilterInternal (note: 13 is an unexported gap for
-// NetworkConnection between RegistryKeyObject=12 and Desktop=14).
+// Filter type codes for the typed EspCreate*Filter functions. No typed
+// export occupies slot 13 between RegistryKeyObject (12) and Desktop (14).
 constexpr std::uint32_t kEspFilterTypeUntyped = 1;
 constexpr std::uint32_t kEspFilterTypeClient = 2;
 constexpr std::uint32_t kEspFilterTypeEvent = 3;
@@ -50,9 +49,9 @@ constexpr std::uint32_t kEspFilterTypePipe = 16;
 constexpr std::uint32_t kEspFilterTypeMailslot = 17;
 constexpr std::uint32_t kEspFilterTypeToken = 18;
 
-// Internal espclient.dll Rust FFI filter kinds passed to EspRsCreateFilter
-// after Esp::Details::CreateFilterInternal applies the permutation
-// {1->3, 3->1, 6->7, 7->8, 8->6} (all other IDs map identically).
+// The client converts the filter type codes above to the codes below before
+// submission. It swaps 1 and 3 and maps 6 to 7, 7 to 8, and 8 to 6.
+// All other codes retain their values.
 constexpr std::uint32_t kFfiFilterEvent = 1;
 constexpr std::uint32_t kFfiFilterClient = 2;
 constexpr std::uint32_t kFfiFilterUntyped = 3;
@@ -259,7 +258,7 @@ struct PropertySchemaEntry {
 
 using PropertySchema = PropertySchemaEntry;
 
-// Complete 143-property official MSDN & build-29712 verified catalog:
+// The catalog contains 143 properties across 16 families.
 // Client(1) + Desktop(1) + Disk(13) + Event(3) + File(18) + FileObject(28) +
 // FileStream(4) + RegistryKey(4) + RegistryKeyObject(2) + Process(23) +
 // Thread(11) + Token(12) + Volume(16) + Pipe(2) + Mailslot(2) + Ktm(3) = 143.

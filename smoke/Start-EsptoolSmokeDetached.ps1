@@ -1,4 +1,4 @@
-# Guest-side detached smoke launcher synced with guest and in-repo binary/rule layouts.
+# Detached smoke launcher for packaged and repository layouts.
 param(
     [string]$OutName = 'results',
     [switch]$DenyOnly,

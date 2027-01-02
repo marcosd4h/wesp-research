@@ -13,6 +13,7 @@
 #include <cstring>
 #include <format>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -172,6 +173,136 @@ namespace {
   return false;
 }
 
+// A resolved configuration slot identifies one role in the notification.
+// Match complete paths emitted by EspNotifyDecode, including nested images.
+std::string StreamRole(std::string stream, std::string_view kind) {
+  if (kind == "filestream") return stream;
+  stream += ".file";
+  if (kind == "file") return stream;
+  stream += ".volume";
+  if (kind == "volume") return stream;
+  if (kind == "disk") return stream + ".disk";
+  return {};
+}
+
+std::string ProcessRole(std::string process, std::string_view kind) {
+  if (kind == "process") return process;
+  if (kind == "token") return process + ".token";
+  return StreamRole(process + ".image_file", kind);
+}
+
+std::string SlotRole(std::uint32_t event, const ObjectSlotSpec& slot) {
+  const auto scope = slot.scope;
+  const auto kind = slot.kind;
+  if (scope == "actor" || scope == "requestor") {
+    const std::string stem = scope == "actor" ? "current" : "requestor";
+    if (kind == "thread") return stem + "_thread";
+    if (kind == "thread-token") return stem + "_thread.token";
+    return ProcessRole(stem + "_process", kind);
+  }
+  if (scope == "creator") {
+    if (kind == "thread") return "creating_thread";
+    if (kind == "token") return "creating_thread.token";
+    return "creating_thread.owning_process";
+  }
+  if (scope == "actor-thread-process" || scope == "actor-thread-image")
+    return ProcessRole("current_thread.owning_process", kind);
+  if (scope == "requestor-thread-process" || scope == "requestor-thread-image")
+    return ProcessRole("requestor_thread.owning_process", kind);
+  if (scope == "creator-process" || scope == "creator-image")
+    return ProcessRole("creating_thread.owning_process", kind);
+  if (scope == "owning-process" || scope == "target-thread-process" ||
+      scope == "target-thread-image")
+    return ProcessRole("target_thread.owning_process", kind);
+  if (scope == "target-thread") return "target_thread.token";
+  if (scope == "actor-image") return ProcessRole("current_process", kind);
+  if (scope == "process-image") return ProcessRole("target_process", kind);
+  if (scope == "requestor-image") return ProcessRole("requestor_process", kind);
+  if (scope == "lock-owner" || scope == "lock-owner-image")
+    return ProcessRole("lock_owner_process", kind);
+  if (scope == "source" || scope == "source-image")
+    return ProcessRole("source_process", kind);
+  if (scope == "target-process" || scope == "target-process-image")
+    return ProcessRole("target_process_dest", kind);
+  if (scope == "subject") return "access_state.token";
+  if (scope == "file-ktm") return "hive_file.transaction";
+  if (scope == "result" || kind == "registry" || kind == "registry-key-object") {
+    if (scope != "result" && (event == kEventRegCreateKey ||
+                              event == kEventRegOpenKey))
+      return "target_registry_key";
+    std::string key = scope == "result" ? "result_registry_key_object"
+                                         : "target_registry_key_object";
+    if (kind == "registry") return key + ".registry_key";
+    if (kind == "ktm") return key + ".transaction";
+    return key;
+  }
+  if (kind == "ktm") {
+    if (event == kEventKtmTransactionCommit || event == kEventKtmTransactionRollback)
+      return "target_transaction";
+    const auto* schema = FindEventSchema(event);
+    if (schema && std::ranges::any_of(schema->object_slots, [](const auto& entry) {
+          return entry.ctor == kFilterCtorRegistryKeyObject;
+        })) return "target_registry_key_object.transaction";
+  }
+  if (kind == "thread") return "target_thread";
+  if (kind == "desktop") return "target_desktop";
+  if (event == kEventThreadCreate || event == kEventThreadStart ||
+      event == kEventThreadTerminate) {
+    if (kind == "token") return "target_thread.token";
+    return ProcessRole("target_thread.owning_process", kind);
+  }
+  if (event == kEventRegLoadKey && kind == "token") return "file_access_token";
+  if (kind == "process" || kind == "token" || event == kEventProcessTerminate ||
+      event == kEventObCreateHandle || event == kEventObDuplicateHandle)
+    return ProcessRole("target_process", kind);
+  if (scope == "target" && (event == kEventVolumeMount ||
+                            event == kEventVolumeDismount ||
+                            event == kEventVolumeFsctl)) {
+    if (kind == "volume") return "target_volume";
+    if (kind == "disk") return "target_volume.disk";
+  }
+  if (event == kEventPipeCreate && kind == "pipe") return "target_pipe";
+  if (event == kEventMailslotCreate && kind == "mailslot") return "target_mailslot";
+  std::string file = "target_file_object";
+  if (scope == "parent") file = "parent_of_target";
+  if (event == kEventRegRestoreKey || event == kEventRegSaveKey) file = "hive_file";
+  if (event == kEventProcessCreate) file = "image_file_object";
+  if (event == kEventProcessLoadImage) file = "image_file";
+  if (kind == "fileobject") return file;
+  if (kind == "ktm") return file + ".transaction";
+  if (kind == "pipe") return file + ".pipe";
+  if (kind == "mailslot") return file + ".mailslot";
+  if (scope == "fileobject-volume")
+    return file + (kind == "volume" ? ".volume" : ".volume.disk");
+  return StreamRole(file + ".file_stream", kind);
+}
+
+std::string QueryRole(std::uint32_t event, const model::QueryRecipe& recipe) {
+  if (const auto* slot = ResolveEventObjectSlotByKind(
+          event, recipe.kind, recipe.scope, true)) {
+    return SlotRole(event, *slot);
+  }
+  const auto parent = ResolveParentChainObjectTarget(
+      event, recipe.kind, recipe.scope, true);
+  const auto* schema = FindEventSchema(event);
+  if (!parent || !schema) return {};
+  const std::span<const ObjectSlotSpec> slots =
+      parent->target == SlotTarget::Descriptor
+          ? std::span<const ObjectSlotSpec>(kRuleDescriptorFallbackSlots)
+          : schema->object_slots;
+  for (const auto& slot : slots) {
+    if (slot.ctor == kFilterCtorProcess &&
+        slot.mode_flags_offset == parent->process_config_base) {
+      const auto root = SlotRole(event, slot);
+      if (root.empty()) return {};
+      return ProcessRole(std::format("{}.parent[{}]", root,
+                                     recipe.parentDepth.value_or(1u)),
+                         NormalizeSlotKindName(recipe.kind));
+    }
+  }
+  return {};
+}
+
 void DecodeObjectContextKeyArray(const void* raw_keys, int count,
                                  std::vector<DecodedContextKey>* out_keys) {
   if (out_keys == nullptr) {
@@ -207,6 +338,23 @@ void DecodeObjectContextKeyArray(const void* raw_keys, int count,
 }
 
 }  // namespace
+
+bool ValidateCollectionEntry(std::uint32_t type, std::string_view value) {
+  if (type == kCollectionTypeInteger) {
+    std::int64_t parsed = 0;
+    return ParseSignedInt64(value, parsed);
+  }
+  if (type == kCollectionTypeBinary) {
+    std::vector<std::uint8_t> bytes;
+    return ParseBinaryCollectionEntry(value, bytes);
+  }
+  if (type != kCollectionTypeString) {
+    return false;
+  }
+  const auto expanded = ExpandFilterValue(value);
+  return !expanded.empty() &&
+         expanded.size() <= kMaxUtf16Bytes / sizeof(wchar_t);
+}
 
 void EspSession::FreeEspBuffer(void* buffer) {
   if (buffer == nullptr) {
@@ -268,10 +416,8 @@ bool EspSession::CreatePathReference(std::string_view export_name,
     if (export_name == "EspCreateDiskReference" &&
         LooksLikePhysicalDrivePath(path)) {
       const std::string hint =
-          "EspCreateDiskReference hint (wesp.sys ID=2118): build 29712 routes "
-          "DiskPath through EspFltGetVolumeFromName + FltGetDiskDeviceObject; "
-          "pass a mounted volume path (e.g. C: or \\Device\\HarddiskVolume4) "
-          "instead of PhysicalDrive / Harddisk*\\DR*";
+          "EspCreateDiskReference requires a mounted volume path such as "
+          "C: or \\Device\\HarddiskVolume4. A physical disk path may fail.";
       Warn(hint);
       std::fprintf(stderr, "%s\n", hint.c_str());
     }
@@ -557,7 +703,7 @@ bool EspSession::IsPropertySupported(std::string_view kind,
       fn(AsSharedWrapper(client_handle_), property_id, &supported);
   Record(export_name, result);
   supported_probes_.push_back(SupportedProbeResult{
-      std::string(kind), property_id, supported, Succeeded(result)});
+      std::string(kind), property_id, supported, Succeeded(result), result});
   if (!quiet_output_) {
     std::printf("property-supported %s %u %u\n", std::string(kind).c_str(),
                 property_id, supported);
@@ -598,11 +744,21 @@ bool EspSession::QueryKind(std::string_view kind, EventObject view,
     std::printf("query %s 0x%08x buffer=%p\n", export_name,
                 static_cast<unsigned>(result), buffer.get());
   }
-  if (Succeeded(result) && buffer != nullptr) {
+  if (Failed(result)) {
+    return false;
+  }
+  EspResult first_error = kOk;
+  if (buffer != nullptr) {
     const std::string_view family = QueryKindDisplayFamily(kind);
     std::vector<DecodedEspProperty> decoded = DecodeEspPropertyArray(
         static_cast<const EspPropertyRaw*>(buffer.get()), count, family);
+    if (decoded.size() != count) {
+      first_error = kFail;
+    }
     for (DecodedEspProperty& prop : decoded) {
+      if (!prop.ok && Succeeded(first_error)) {
+        first_error = Failed(prop.status) ? prop.status : kFail;
+      }
       if (!quiet_output_) {
         std::printf("  prop[%s:%u] (%s, type=%s): %s\n", prop.family.c_str(),
                     prop.property_id, prop.property_name.c_str(),
@@ -611,7 +767,11 @@ bool EspSession::QueryKind(std::string_view kind, EventObject view,
       queried_properties_.push_back(std::move(prop));
     }
   }
-  return Succeeded(result);
+  if (require_all_properties_ && (!buffer || Failed(first_error))) {
+    Record("query:properties", buffer ? first_error : kFail);
+    return false;
+  }
+  return true;
 }
 
 bool EspSession::CreateCollectionRaw(const EspCollectionDescriptorRaw& desc,
@@ -670,7 +830,8 @@ bool EspSession::EnumerateCollectionEntries(
     }
   }
   if (eff_type < kCollectionTypeInteger || eff_type > kCollectionTypeBinary) {
-    eff_type = kCollectionTypeString;
+    Warn("cannot decode collection entries without a valid collection type");
+    return false;
   }
   int count = 0;
   void* raw_entries = nullptr;
@@ -692,6 +853,11 @@ bool EspSession::EnumerateCollectionEntries(
                     decoded_collection_entries_[idx].formatted_value.c_str());
       }
     }
+  }
+  if (Succeeded(enum_res) && (count < 0 ||
+      decoded_collection_entries_.size() != static_cast<std::size_t>(count))) {
+    Record("collection:incomplete", kFail);
+    return false;
   }
   return Succeeded(enum_res);
 }
@@ -745,7 +911,7 @@ bool EspSession::ClearCollectionEntries(Collection collection) {
   if (Failed(type_res)) {
     return false;
   }
-  // espclient.dll id=1077 & id=235 require EntriesCount >= 1 and 8-byte aligned
+  // The client requires at least one entry and 8-byte aligned
   // Entries even when Flags == 0x1 (REMOVE_ALL_EXISTING). Submit a single 24B
   // ESP_COLLECTION_UPDATE_TYPE_REMOVE (operation = 2, no-op if absent) entry
   // matching the collection's element type.
@@ -785,6 +951,11 @@ bool EspSession::ClearCollectionEntries(Collection collection) {
 
 bool EspSession::EnumerateCollectionIds(int lifetime, int& count,
                                         std::vector<Guid>* ids) {
+  enumerated_collection_ids_.clear();
+  count = 0;
+  if (ids) {
+    ids->clear();
+  }
   const auto fn =
       RequireTyped<EnumerateCollectionIdsFn>("EspEnumerateCollectionIds");
   if (fn == nullptr || !client_handle_) {
@@ -795,7 +966,6 @@ bool EspSession::EnumerateCollectionIds(int lifetime, int& count,
     Warn("EspEnumerateCollectionIds lifetime must be 1, 2, or 3");
     return false;
   }
-  count = 0;
   void* raw_buffer = nullptr;
   const EspResult result =
       fn(AsSharedWrapper(client_handle_), lifetime, &count, &raw_buffer);
@@ -804,16 +974,15 @@ bool EspSession::EnumerateCollectionIds(int lifetime, int& count,
   if (!quiet_output_) {
     std::printf("collection-ids lifetime=%d count=%d\n", lifetime, count);
   }
-  if (Succeeded(result) && buffer != nullptr && count > 0) {
-    const auto* guid_ptr = static_cast<const Guid*>(buffer.get());
-    enumerated_collection_ids_.insert(enumerated_collection_ids_.end(),
-                                      guid_ptr, guid_ptr + count);
+  if (Succeeded(result) && (count < 0 || (count > 0 && !buffer))) {
+    Record("collection:incomplete", kFail);
+    return false;
   }
-  if (ids != nullptr) {
-    ids->clear();
-    if (Succeeded(result) && buffer != nullptr && count > 0) {
-      const auto* guid_ptr = static_cast<const Guid*>(buffer.get());
-      ids->assign(guid_ptr, guid_ptr + count);
+  if (Succeeded(result) && count > 0) {
+    const auto* first = static_cast<const Guid*>(buffer.get());
+    enumerated_collection_ids_.assign(first, first + count);
+    if (ids) {
+      *ids = enumerated_collection_ids_;
       if (!quiet_output_) {
         for (const Guid& id : *ids) {
           const auto bytes = std::bit_cast<std::array<std::uint8_t, 16>>(id);
@@ -828,6 +997,8 @@ bool EspSession::EnumerateCollectionIds(int lifetime, int& count,
 bool EspSession::EnumerateAllCollectionsForClient(int& total_count,
                                                   std::vector<Guid>* ids) {
   total_count = 0;
+  enumerated_collection_ids_.clear();
+  std::vector<Guid> snapshot;
   if (ids != nullptr) {
     ids->clear();
   }
@@ -844,9 +1015,11 @@ bool EspSession::EnumerateAllCollectionsForClient(int& total_count,
       continue;
     }
     total_count += count;
-    if (ids != nullptr) {
-      ids->insert(ids->end(), batch.begin(), batch.end());
-    }
+    snapshot.insert(snapshot.end(), batch.begin(), batch.end());
+  }
+  enumerated_collection_ids_ = std::move(snapshot);
+  if (ids) {
+    *ids = enumerated_collection_ids_;
   }
   return all_ok;
 }
@@ -909,17 +1082,20 @@ bool EspSession::InstallDocumentCollections(
         all_ok = false;
         continue;
       }
-      if (const auto type_fn =
-              RequireTyped<GetCollectionTypeFn>("EspGetCollectionType")) {
-        int queried_type = 0;
-        const EspResult type_res =
-            type_fn(AsSharedWrapper(collection), &queried_type);
-        if (Succeeded(type_res) &&
-            queried_type >= static_cast<int>(kCollectionTypeInteger) &&
-            queried_type <= static_cast<int>(kCollectionTypeBinary)) {
-          effective_type = static_cast<std::uint32_t>(queried_type);
-        }
+      const auto type_fn =
+          RequireTyped<GetCollectionTypeFn>("EspGetCollectionType");
+      int queried_type = 0;
+      const EspResult type_res =
+          type_fn ? type_fn(AsSharedWrapper(collection), &queried_type)
+                  : kModNotFound;
+      Record("EspGetCollectionType", type_res);
+      if (Failed(type_res) ||
+          queried_type < static_cast<int>(kCollectionTypeInteger) ||
+          queried_type > static_cast<int>(kCollectionTypeBinary)) {
+        all_ok = false;
+        continue;
       }
+      effective_type = static_cast<std::uint32_t>(queried_type);
     } else {
       std::uint32_t eff_string_flags = spec.stringFlags;
       if (!spec.hasStringFlags) {
@@ -942,7 +1118,7 @@ bool EspSession::InstallDocumentCollections(
       collections_.push_back(collection);
     }
 
-    // Build unified entry updates from entryUpdates (G-11) or legacy entries[].
+    // Build unified updates from entryUpdates or entries[].
     std::vector<model::CollectionEntrySpec> updates;
     if (!spec.entryUpdates.empty()) {
       updates = spec.entryUpdates;
@@ -1091,6 +1267,35 @@ bool EspSession::InstallDocumentCollections(
   return all_ok;
 }
 
+bool EspSession::ClearAndVerifyCollection(Collection collection) {
+  if (!ClearCollectionEntries(collection)) {
+    return false;
+  }
+  const auto enumerate = RequireTyped<EnumerateCollectionEntriesFn>(
+      "EspEnumerateCollectionEntries");
+  if (!enumerate) {
+    return false;
+  }
+  // Preserve the requested pre-clear snapshot. An empty verification read
+  // cannot establish that the earlier enumeration succeeded.
+  int remaining = 0;
+  void* raw = nullptr;
+  const auto result = enumerate(AsSharedWrapper(collection), &remaining, &raw);
+  UniqueEspBuffer entries = AdoptEspBuffer(raw);
+  Record("EspEnumerateCollectionEntries:after-clear", result);
+  if (Failed(result)) {
+    return false;
+  }
+  if (!quiet_output_) {
+    std::printf("collection-entries-after-clear %d\n", remaining);
+  }
+  if (remaining != 0) {
+    Record("collection:not-empty", kFail);
+    return false;
+  }
+  return true;
+}
+
 bool EspSession::ExerciseCollectionsExtended(int lifetime, bool enum_ids,
                                              bool do_open, const Guid* open_id,
                                              std::uint32_t create_type) {
@@ -1101,6 +1306,19 @@ bool EspSession::ExerciseCollectionsExtended(int lifetime, bool enum_ids,
        lifetime <= static_cast<int>(kCollectionLifetimeMax))
           ? static_cast<std::uint32_t>(lifetime)
           : kCollectionLifetimeClientSession;
+  const auto list_ids = [&] {
+    int count = 0;
+    std::vector<Guid> ids;
+    return !enum_ids ||
+           EnumerateCollectionIds(static_cast<int>(eff_lifetime), count, &ids);
+  };
+  if (do_open && open_id) {
+    // An explicit target is a read operation. Never create a scratch
+    // collection or clear entries on this path.
+    Collection selected{};
+    return list_ids() && OpenNamedCollection(*open_id, selected) &&
+           EnumerateCollectionEntries(selected);
+  }
   Collection created{};
   if (create_type == kCollectionTypeInteger) {
     const EspCollectionDescriptorRaw desc =
@@ -1166,351 +1384,237 @@ bool EspSession::ExerciseCollectionsExtended(int lifetime, bool enum_ids,
     }
   }
   Guid created_id{};
-  if (const auto fn = RequireTyped<GetCollectionIdFn>("EspGetCollectionId")) {
-    const EspResult result = fn(AsSharedWrapper(created), &created_id);
-    Record("EspGetCollectionId", result);
-    if (Succeeded(result) && !quiet_output_) {
-      const auto bytes = std::bit_cast<std::array<std::uint8_t, 16>>(created_id);
-      std::printf("collection-id %s\n", text::FormatGuid(bytes).c_str());
-    }
-  }
-  if (const auto fn =
-          RequireTyped<GetCollectionTypeFn>("EspGetCollectionType")) {
-    int type = 0;
-    Record("EspGetCollectionType", fn(AsSharedWrapper(created), &type));
-    if (!quiet_output_) {
-      std::printf("collection-type %d\n", type);
-    }
-  }
-  if (const auto fn = RequireTyped<EnumerateCollectionEntriesFn>(
-          "EspEnumerateCollectionEntries")) {
-    int count = 0;
-    void* raw_entries = nullptr;
-    const EspResult enum_res =
-        fn(AsSharedWrapper(created), &count, &raw_entries);
-    UniqueEspBuffer entries = AdoptEspBuffer(raw_entries);
-    Record("EspEnumerateCollectionEntries", enum_res);
-    if (!quiet_output_) {
-      std::printf("collection-entries %d\n", count);
-    }
-    if (Succeeded(enum_res) && entries != nullptr && count > 0) {
-      const std::uint32_t eff_type =
-          (create_type == kCollectionTypeInteger ||
-           create_type == kCollectionTypeBinary)
-              ? create_type
-              : kCollectionTypeString;
-      decoded_collection_entries_ = DecodeCollectionEntries(
-          entries.get(), static_cast<std::uint32_t>(count), eff_type,
-          IsCommittedReadable);
-      if (!quiet_output_) {
-        for (std::size_t idx = 0; idx < decoded_collection_entries_.size();
-             ++idx) {
-          std::printf("collection-entry[%zu] %s\n", idx,
-                      decoded_collection_entries_[idx].formatted_value.c_str());
-        }
-      }
-    }
-  }
-  bool ok = true;
-  if (enum_ids) {
-    int count = 0;
-    std::vector<Guid> ids;
-    if (!EnumerateCollectionIds(static_cast<int>(eff_lifetime), count, &ids)) {
-      ok = false;
-    }
-  }
-  if (do_open) {
-    const Guid target = open_id != nullptr ? *open_id : created_id;
-    Collection opened{};
-    if (!OpenNamedCollection(target, opened)) {
-      ok = false;
-    }
-  }
-  if (!ClearCollectionEntries(created)) {
-    ok = false;
-  }
-  if (const auto fn = RequireTyped<EnumerateCollectionEntriesFn>(
-          "EspEnumerateCollectionEntries")) {
-    int count_after = 0;
-    void* raw_entries = nullptr;
-    const EspResult enum_res =
-        fn(AsSharedWrapper(created), &count_after, &raw_entries);
-    UniqueEspBuffer entries = AdoptEspBuffer(raw_entries);
-    Record("EspEnumerateCollectionEntries", enum_res);
-    if (!quiet_output_) {
-      std::printf("collection-entries-after-clear %d\n", count_after);
-    }
-    if (Failed(enum_res) || count_after != 0) {
-      ok = false;
-    }
-  }
-  return ok;
-}
-
-bool EspSession::QueryFromNotification() {
-  return QueryFromNotification(notification_);
+  const bool identified = GetCollectionId(created, created_id);
+  const bool listed = list_ids();
+  Collection selected = created;
+  const bool opened = !do_open ||
+                      (identified && OpenNamedCollection(created_id, selected));
+  const bool read = opened && EnumerateCollectionEntries(selected);
+  const bool cleared = ClearAndVerifyCollection(created);
+  return identified && listed && read && cleared;
 }
 
 bool EspSession::QueryFromNotification(Notification target) {
   if (!target || !client_handle_) {
     return false;
   }
-  const auto* bytes = static_cast<const std::byte*>(target.get());
   NotificationKeys keys;
-  if (!DecodeNotificationKeys(bytes, keys)) {
+  if (!DecodeNotificationKeys(static_cast<const std::byte*>(target.get()), keys)) {
     Warn("QueryFromNotification could not decode notification");
+    Record("query:notification", kInvalidArg);
     return false;
   }
 
-  bool executed_any_recipe = false;
-  bool all_ok = true;
-  bool needs_object_view = notify_queries_.empty();
+  return QueryDelivery(keys, MatchDelivery(keys));
+}
 
-  // Dispatch notification-level recipes ("client" and "event") once up front,
-  // since neither corresponds to a per-slot ESP_EVENT_OBJECT view (1..14).
-  for (const auto& [event_type, recipe] : notify_queries_) {
-    if (event_type != 0 && keys.event_type != 0 &&
-        event_type != keys.event_type) {
-      continue;
+bool EspSession::QueryDelivery(const NotificationKeys& keys,
+                               const DeliveryMatch& match) {
+  if (!client_handle_ || (IsNotificationRequest() && !match.root)) return false;
+  // An event-type wildcard is meaningful only inside the matched request.
+  // A matching rule may have no XML recipes and still allow a command query.
+  struct ObjectQuery {
+    const model::QueryRecipe* recipe;
+    std::string_view kind;
+    std::string role;
+    bool command;
+    bool matched = false;
+  };
+  std::vector<ObjectQuery> objects;
+  bool any = false;
+  bool ok = true;
+  auto probe = [&](std::string_view kind, const std::vector<unsigned>& ids) {
+    for (const auto id : ids) {
+      // Dynamic context keys are valid query IDs, outside the static catalog
+      // accepted by EspIs*PropertySupported.
+      if (!IsContextKeyPropertyId(id)) {
+        std::uint32_t supported = 0;
+        if (!IsPropertySupported(kind, id, supported)) {
+          ok = false;
+        }
+      }
     }
-    const std::string_view canon_recipe_kind = CanonicalQueryKind(recipe.kind);
-    if (canon_recipe_kind == "client") {
-      executed_any_recipe = true;
-      const std::vector<unsigned> cprops =
-          recipe.properties.empty() ? std::vector<unsigned>{1}
-                                    : recipe.properties;
-      if (!QueryKind("client", EventObject{}, cprops.data(),
-                     static_cast<unsigned>(cprops.size()))) {
-        all_ok = false;
+  };
+  auto select = [&](const model::QueryRecipe& recipe, bool command) {
+    const auto kind = CanonicalQueryKind(NormalizeSlotKindName(recipe.kind));
+    if (kind == "client" || kind == "event") {
+      any = true;
+      const auto ids = recipe.properties.empty() ? std::vector<unsigned>{1}
+                                                  : recipe.properties;
+      if (kind == "client" &&
+          !QueryKind(kind, {}, ids.data(), static_cast<unsigned>(ids.size()))) {
+        ok = false;
       }
-      for (unsigned prop : recipe.properties) {
-        if (prop == 0) {
-          continue;
-        }
-        std::uint32_t supported = 0;
-        if (!IsPropertySupported("client", prop, supported)) {
-          all_ok = false;
-        }
-      }
-    } else if (recipe.kind == "event" || canon_recipe_kind == "event") {
-      executed_any_recipe = true;
-      const std::vector<unsigned> ev_props =
-          recipe.properties.empty() ? std::vector<unsigned>{1}
-                                    : recipe.properties;
-      for (unsigned prop : ev_props) {
-        if (prop == 0) {
-          continue;
-        }
-        std::uint32_t supported = 0;
-        if (!IsPropertySupported("event", prop, supported)) {
-          all_ok = false;
-        }
-      }
-    } else {
-      needs_object_view = true;
+      probe(kind, ids);
+      return;
+    }
+    std::string role = QueryRole(keys.event_type, recipe);
+    if ((!recipe.kind.empty() && kind.empty()) ||
+        (role.empty() && (!command || !recipe.scope.empty()))) {
+      Record("query:scope", kInvalidArg);
+      ok = false;
+      return;
+    }
+    objects.push_back({&recipe, kind, std::move(role), command});
+  };
+  if (match.queries) {
+    for (const auto& recipe : *match.queries) {
+      select(recipe, false);
+    }
+  }
+  for (const auto& [event_type, recipe] : notify_queries_) {
+    if (!event_type || event_type == keys.event_type) {
+      select(recipe, true);
     }
   }
 
-  auto dispatch_view_recipes = [&](EventObject query_view,
-                                   EspEventObjectType obj_type) -> bool {
-    const std::string_view view_kind = ObjectTypeCliKind(obj_type);
-    if (view_kind.empty()) {
+  const bool defaults = objects.empty() && !any && ok &&
+                        notify_queries_.empty() && notify_query_mode_;
+  if (objects.empty() && !defaults) {
+    return ok && any;
+  }
+  auto matches = [](const ObjectQuery& query, std::string_view kind,
+                    std::string_view role) {
+    return (query.kind.empty() || query.kind == kind) &&
+           (query.role.empty() || query.role == role);
+  };
+  // Never fan out a command-line mutation over ambiguous included objects.
+  if (notify_context_update_) {
+    std::vector<const void*> destinations;
+    for (const auto& slot : keys.object_slots) {
+      if (!slot.object_view) continue;
+      for (const auto& query : objects) {
+        if (query.command && matches(query, ObjectTypeCliKind(slot.object_type),
+                                     slot.role)) {
+          destinations.push_back(slot.object_view);
+          break;
+        }
+      }
+    }
+    if (destinations.size() != 1) {
+      Warn("notification context update requires one included object");
+      Record("query:context-target", kInvalidArg);
       return false;
     }
-    bool view_ok = true;
-    bool matched_any_recipe = false;
-    for (const auto& [event_type, recipe] : notify_queries_) {
-      if (event_type != 0 && keys.event_type != 0 &&
-          event_type != keys.event_type) {
-        continue;
-      }
-      const std::string_view canon_recipe_kind =
-          CanonicalQueryKind(recipe.kind);
-      if (canon_recipe_kind == "client" || canon_recipe_kind == "event" ||
-          recipe.kind == "event") {
-        continue;
-      }
-      if (!recipe.kind.empty() && canon_recipe_kind != view_kind) {
-        continue;
-      }
-      matched_any_recipe = true;
+  }
 
-      const std::vector<unsigned> props =
-          recipe.properties.empty()
-              ? DefaultPropertiesForObjectType(obj_type)
-              : recipe.properties;
-      if (!props.empty()) {
-        if (!QueryKind(view_kind, query_view, props.data(),
-                       static_cast<unsigned>(props.size()))) {
-          view_ok = false;
-        }
-      }
-      for (unsigned property : recipe.properties) {
-        if (property == 0) {
-          continue;
-        }
-        std::uint32_t supported = 0;
-        if (!IsPropertySupported(view_kind, property, supported)) {
-          view_ok = false;
-        }
-      }
-      if (recipe.context_set && !SetEventObjectContextKey(query_view)) {
-        view_ok = false;
-      }
-      if (recipe.context_enum && !EnumerateEventObjectContextKeys(query_view)) {
-        view_ok = false;
-      }
+  auto dispatch = [&](ObjectReference ref, EspEventObjectType expected,
+                      std::string_view role) {
+    EventObject view;
+    int type = 0;
+    if (!UnwrapReference(ref, view) || !GetEventObjectType(view, type)) {
+      ok = false;
+      return;
+    }
+    const auto actual = static_cast<EspEventObjectType>(type);
+    const auto kind = ObjectTypeCliKind(actual);
+    if (kind.empty() || (expected != EspEventObjectType::None &&
+                         expected != actual)) {
+      Record("query:object-type", kInvalidArg);
+      ok = false;
+      return;
+    }
+    // Keep both owning references alive while any borrowed view is in use.
+    std::uint64_t object_id = 0;
+    ObjectReference by_id;
+    EventObject copy;
+    if (GetEventObjectId(view, object_id) && object_id != 0 &&
+        CreateEventObjectById(object_id, by_id) &&
+        UnwrapReference(by_id, copy)) {
+      view = copy;
     }
 
-    // If no explicit <query> recipe existed in the rule document (e.g. refs
-    // --from-notify), query the default properties for this promoted object!
-    if (!matched_any_recipe && notify_queries_.empty()) {
-      const std::vector<unsigned> defaults =
-          DefaultPropertiesForObjectType(obj_type);
-      if (!defaults.empty() &&
-          !QueryKind(view_kind, query_view, defaults.data(),
-                     static_cast<unsigned>(defaults.size()))) {
-        view_ok = false;
+    auto query_properties = [&](const std::vector<unsigned>& ids) {
+      any = true;
+      if (!QueryKind(kind, view, ids.data(), static_cast<unsigned>(ids.size()))) {
+        ok = false;
+      }
+    };
+    if (defaults) {
+      query_properties(DefaultPropertiesForObjectType(actual));
+    }
+    for (auto& query : objects) {
+      if (!matches(query, kind, role)) continue;
+      query.matched = true;
+      const auto& recipe = *query.recipe;
+      query_properties(recipe.properties.empty()
+                           ? DefaultPropertiesForObjectType(actual)
+                           : recipe.properties);
+      probe(kind, recipe.properties);
+      if (query.command && notify_context_update_) {
+        if (!SetEventObjectContextKey(view, *notify_context_update_)) {
+          ok = false;
+        }
+      } else if (recipe.context_set && !SetEventObjectContextKey(view)) {
+        ok = false;
+      }
+      if (recipe.context_enum && !EnumerateEventObjectContextKeys(view)) {
+        ok = false;
       }
     }
-    return view_ok;
+    CloseReference(by_id);
   };
 
-  // Promote every distinct non-null ESP_EVENT_OBJECT view delivered in the
-  // notification via EspCreateEventObjectReference ->
-  // EspGetEventObjectFromReference -> EspGetEventObjectType (1..14).
-  std::vector<const void*> seen_views;
-  bool promoted_any = false;
-
-  auto dispatch_and_track = [&](EventObject qv, EspEventObjectType ot) -> bool {
-    const std::string_view vk = ObjectTypeCliKind(ot);
-    for (const auto& [et, rec] : notify_queries_) {
-      if (et != 0 && keys.event_type != 0 && et != keys.event_type) {
-        continue;
-      }
-      const std::string_view crk = CanonicalQueryKind(rec.kind);
-      if (crk == "client" || crk == "event" || rec.kind == "event") {
-        continue;
-      }
-      if (rec.kind.empty() || crk == vk) {
-        executed_any_recipe = true;
-      }
-    }
-    if (notify_queries_.empty()) {
-      executed_any_recipe = true;
-    }
-    return dispatch_view_recipes(qv, ot);
-  };
-
-  for (const NotificationObjectSlot& slot : keys.object_slots) {
-    if (slot.object_view == nullptr) {
+  bool has_views = false;
+  std::vector<const void*> visited;
+  for (const auto& slot : keys.object_slots) {
+    if (!slot.object_view) continue;
+    has_views = true;
+    if (!defaults && !std::ranges::any_of(objects, [&](const auto& query) {
+          return matches(query, ObjectTypeCliKind(slot.object_type), slot.role);
+        })) {
       continue;
     }
-    if (std::ranges::find(seen_views, slot.object_view) != seen_views.end()) {
+    // Scoped recipes can legitimately refer to two roles sharing a view.
+    if (defaults && std::ranges::find(visited, slot.object_view) != visited.end()) {
       continue;
     }
-    seen_views.push_back(slot.object_view);
-
-    ObjectReference promoted_ref;
-    if (!CreateEventObjectReference(EventObject{slot.object_view},
-                                    promoted_ref)) {
-      all_ok = false;
+    visited.push_back(slot.object_view);
+    ObjectReference ref;
+    if (!CreateEventObjectReference(EventObject{slot.object_view}, ref)) {
+      ok = false;
       continue;
     }
-    promoted_any = true;
-
-    EventObject unwrapped_view;
-    if (!UnwrapReference(promoted_ref, unwrapped_view) || !unwrapped_view) {
-      CloseReference(promoted_ref);
-      all_ok = false;
-      continue;
-    }
-
-    int type_code = 0;
-    if (!GetEventObjectType(unwrapped_view, type_code) || type_code < 1 ||
-        type_code > 14) {
-      CloseReference(promoted_ref);
-      all_ok = false;
-      continue;
-    }
-    const auto resolved_type = static_cast<EspEventObjectType>(type_code);
-
-    std::uint64_t event_object_id = 0;
-    (void)GetEventObjectId(unwrapped_view, event_object_id);
-
-    ObjectReference by_id_ref;
-    EventObject by_id_view;
-    EventObject active_view = unwrapped_view;
-    if (event_object_id != 0 &&
-        CreateEventObjectById(event_object_id, by_id_ref) &&
-        UnwrapReference(by_id_ref, by_id_view) && by_id_view) {
-      active_view = by_id_view;
-    }
-
-    if (!dispatch_and_track(active_view, resolved_type)) {
-      all_ok = false;
-    }
-
-    CloseReference(by_id_ref);
-    CloseReference(promoted_ref);
+    dispatch(ref, slot.object_type, slot.role);
+    CloseReference(ref);
   }
 
-  if (promoted_any || !needs_object_view) {
-    return all_ok && executed_any_recipe;
-  }
-
-  // Fallback only when the notification contained zero included object views.
-  ObjectReference natural;
-  bool created = false;
-  if (IsFoIoEvent(keys.event_type) &&
-      (!keys.name.empty() || !notify_fallback_path_.empty())) {
-    const std::wstring path =
-        !keys.name.empty() ? text::ToUtf16(keys.name) : notify_fallback_path_;
-    const char* ref_export = "EspCreateFileReferenceByPath";
-    if (StartsWithWideAsciiIgnoreCase(path, L"\\Device\\NamedPipe\\") ||
-        StartsWithWideAsciiIgnoreCase(path, L"\\\\.\\pipe\\")) {
-      ref_export = "EspCreatePipeReference";
-    } else if (StartsWithWideAsciiIgnoreCase(path, L"\\Device\\Mailslot\\") ||
-               StartsWithWideAsciiIgnoreCase(path, L"\\\\.\\mailslot\\")) {
-      ref_export = "EspCreateMailslotReference";
+  // A natural identifier cannot prove the role of a scoped query or update.
+  // Retain the read-only fallback only for an unqualified default request.
+  if (!has_views && defaults) {
+    ObjectReference natural;
+    bool created = false;
+    if (IsFoIoEvent(keys.event_type) &&
+        (!keys.name.empty() || !notify_fallback_path_.empty())) {
+      const auto path =
+          keys.name.empty() ? notify_fallback_path_ : text::ToUtf16(keys.name);
+      const char* name = "EspCreateFileReferenceByPath";
+      if (StartsWithWideAsciiIgnoreCase(path, L"\\Device\\NamedPipe\\") ||
+          StartsWithWideAsciiIgnoreCase(path, L"\\\\.\\pipe\\")) {
+        name = "EspCreatePipeReference";
+      } else if (StartsWithWideAsciiIgnoreCase(path, L"\\Device\\Mailslot\\") ||
+                 StartsWithWideAsciiIgnoreCase(path, L"\\\\.\\mailslot\\")) {
+        name = "EspCreateMailslotReference";
+      }
+      created = CreatePathReference(name, path, natural);
+    } else {
+      const int pid = keys.pid ? static_cast<int>(keys.pid) : notify_fallback_pid_;
+      if (pid > 0) {
+        created = CreatePidReference("EspCreateProcessReference", pid, natural);
+      }
     }
-    created = CreatePathReference(ref_export, path, natural);
-  } else {
-    const int pid = keys.pid != 0 ? static_cast<int>(keys.pid)
-                                  : notify_fallback_pid_;
-    if (pid > 0) {
-      created = CreatePidReference("EspCreateProcessReference", pid, natural);
+    if (created) {
+      dispatch(natural, EspEventObjectType::None, {});
+      CloseReference(natural);
     }
   }
-  if (!created) {
-    Warn("QueryFromNotification found no included object views in notification");
+  if (!any || std::ranges::any_of(objects, [](const auto& query) {
+        return !query.matched;
+      })) {
+    Warn("notification did not contain every requested object role");
+    if (ok) Record("query:role", kNotFound);
     return false;
   }
-
-  EventObject view;
-  if (!UnwrapReference(natural, view) || !view) {
-    CloseReference(natural);
-    return false;
-  }
-  int type_code = 0;
-  if (!GetEventObjectType(view, type_code) || type_code < 1 || type_code > 14) {
-    CloseReference(natural);
-    return false;
-  }
-  std::uint64_t event_object_id = 0;
-  (void)GetEventObjectId(view, event_object_id);
-  ObjectReference by_id_ref;
-  EventObject by_id_view;
-  EventObject active_view = view;
-  if (event_object_id != 0 &&
-      CreateEventObjectById(event_object_id, by_id_ref) &&
-      UnwrapReference(by_id_ref, by_id_view) && by_id_view) {
-    active_view = by_id_view;
-  }
-  const bool ok =
-      dispatch_view_recipes(active_view, static_cast<EspEventObjectType>(type_code));
-  CloseReference(by_id_ref);
-  CloseReference(natural);
   return ok;
 }
 

@@ -605,10 +605,10 @@ TEST_CASE("PropagateNestedDomainInclusions on 3002, 3008, and 3009 sets +1432/+1
   g_sstate = nullptr;
 }
 
-TEST_CASE("G-03 IoBase value slots, G-04 AccessState slots, and G-08 nested domain slots") {
+TEST_CASE("I/O, access state and nested domain slots match their event layouts") {
   using namespace esptool::esp;
 
-  // G-03 / CA-M16 / CA-L04: All 19 minifilter I/O events expose all 5
+  // All 19 minifilter I/O events expose all 5
   // ESP_IO_OPERATION_CONFIG base value slots AND all 4 requestor-thread-image
   // slots (+272/+336/+400/+464).
   constexpr std::array<std::uint32_t, 19> kIoEvents = {
@@ -640,7 +640,7 @@ TEST_CASE("G-03 IoBase value slots, G-04 AccessState slots, and G-08 nested doma
     CHECK(rti_d->mode_flags_offset == 464u);
   }
 
-  // G-04: All 6 AccessState fields on FoCreate(2000), FoOpen(2001), PipeCreate(5000), MailslotCreate(6000).
+  // All 6 AccessState fields on FoCreate(2000), FoOpen(2001), PipeCreate(5000), MailslotCreate(6000).
   struct AccessStateExpect {
     std::uint32_t ev;
     std::size_t base;
@@ -669,7 +669,7 @@ TEST_CASE("G-03 IoBase value slots, G-04 AccessState slots, and G-08 nested doma
     CHECK(subj->mode_flags_offset == ex.base + 88);
   }
 
-  // G-08: Nested domain slots across Thread, ProcessCreate, I/O, Volume/Pipe/Mailslot, Reg, Ob.
+  // Nested domain slots across Thread, ProcessCreate, I/O, Volume/Pipe/Mailslot, Reg, Ob.
   CHECK(ResolveEventFilterSlot(1, kFilterCtorToken, "owning-process")->mode_flags_offset == 192);
   CHECK(ResolveEventFilterSlot(1000, kFilterCtorFileStream, "process-image")->mode_flags_offset == 128);
   CHECK(ResolveEventFilterSlot(1000, kFilterCtorProcess, "creator")->mode_flags_offset == 936);
@@ -687,7 +687,7 @@ TEST_CASE("G-03 IoBase value slots, G-04 AccessState slots, and G-08 nested doma
   CHECK(ResolveEventFilterSlot(7000, kFilterCtorProcess, "actor-thread-process")->mode_flags_offset == 288);
 }
 
-TEST_CASE("G-01 parent-chain fixes, G-06 objectFlags, G-07 ECP descriptors, G-12/G-13 rule install") {
+TEST_CASE("Rule installation validates parent chains, object flags, ECP descriptors, binding keys and subrules") {
   using namespace esptool::esp;
   SchemaMockState state;
   g_sstate = &state;
@@ -697,7 +697,7 @@ TEST_CASE("G-01 parent-chain fixes, G-06 objectFlags, G-07 ECP descriptors, G-12
   REQUIRE(session.Connect(esptool::model::ClientSpec{}));
   REQUIRE(session.CreateQueue());
 
-  // 1. G-01: scope="ancestors" defaults to walk flag 0x08 at depth 1 (not dead no-op),
+  // 1. scope="ancestors" defaults to walk flag 0x08 at depth 1 (not dead no-op),
   //    and parentDepth="3" attaches filter at depth 3 (not depth 1).
   {
     const auto doc = ParseRuleText(
@@ -732,7 +732,7 @@ TEST_CASE("G-01 parent-chain fixes, G-06 objectFlags, G-07 ECP descriptors, G-12
     CHECK(n3->base.mode_flags == 0x09u);
   }
 
-  // 2. G-01: RuleDescriptor actor CurrentProcessConfig (+680, parent ptr +1064) on RegCreateKey (7000)
+  // 2. RuleDescriptor actor CurrentProcessConfig (+680, parent ptr +1064) on RegCreateKey (7000)
   //    AND parent <query>/<bind-property>/<context-write> + inclusion propagation.
   {
     const auto doc = ParseRuleText(
@@ -764,7 +764,7 @@ TEST_CASE("G-01 parent-chain fixes, G-06 objectFlags, G-07 ECP descriptors, G-12
     CHECK(p2->base.object_config.context_config.updates_count == 1u);
   }
 
-  // 3. G-01: ObCreateHandle (8000) parent-chain sets union tag +0 = 2, and
+  // 3. ObCreateHandle (8000) parent-chain sets union tag +0 = 2, and
   //    ObDuplicateHandle (8001) supports scope="source-parent" (+528+384).
   {
     const auto ob8000 = ParseRuleText(
@@ -784,7 +784,7 @@ TEST_CASE("G-01 parent-chain fixes, G-06 objectFlags, G-07 ECP descriptors, G-12
     REQUIRE(session.InstallRules(ob8001.document) == InstallStatus::Complete);
     CHECK(PtrAt(state.last_blob_copy.bytes, 528 + 384) != nullptr);
 
-    // Union-tag conflict atomicity (#20 Finding 2): TargetObjectType=1 (Thread)
+    // Union-tag conflict atomicity: TargetObjectType=1 (Thread)
     // must NOT have Thread.Flags at +8 mutated when a conflicting Process
     // scope="parent" filter with objectFlags="0x01" fails closed.
     RuleDescriptor conflict_desc{};
@@ -818,7 +818,7 @@ TEST_CASE("G-01 parent-chain fixes, G-06 objectFlags, G-07 ECP descriptors, G-12
     CHECK(PtrAt(conflict_blob->bytes, 8 + 384) == nullptr);
   }
 
-  // 4. G-06: skipIfAbsent="true" accepted on Thread/Process/Token/FileStream/FileObject/Disk/Ktm,
+  // 4. skipIfAbsent="true" accepted on Thread/Process/Token/FileStream/FileObject/Disk/Ktm,
   //    rejected fail-closed on Pipe/Volume/Desktop/Mailslot/RegistryKey/RegistryKeyObject.
   {
     const auto ok_skip = ParseRuleText(
@@ -853,7 +853,7 @@ TEST_CASE("G-01 parent-chain fixes, G-06 objectFlags, G-07 ECP descriptors, G-12
     CHECK(session.InstallRules(bad_reg.document) == InstallStatus::Failed);
   }
 
-  // 5. G-07 ECP descriptors, G-12 RemoteClient/RegValueQuery standalone Include, G-13 ByteRange lengthKey.
+  // 5. ECP descriptors, standalone RemoteClient and RegValueQuery includes, and ByteRange lengthKey.
   {
     const auto ecp_rc = ParseRuleText(
         R"(<esptool><rule name="ecp-rc" event="FoCreate" action="notify">)"
@@ -897,7 +897,7 @@ TEST_CASE("G-01 parent-chain fixes, G-06 objectFlags, G-07 ECP descriptors, G-12
     CHECK(len_k == 77u);
   }
 
-  // 6. CA-M19: modifyKind override is validated against the event's supported
+  // 6. modifyKind override is validated against the event's supported
   //    ESP_EVENT_MODIFY kind.
   {
     const auto bad_mk = ParseRuleText(
@@ -920,7 +920,7 @@ TEST_CASE("G-01 parent-chain fixes, G-06 objectFlags, G-07 ECP descriptors, G-12
     CHECK(session.InstallRules(ok_mk.document) == InstallStatus::Complete);
   }
 
-  // 7. CA-M21: Sibling <filter scope="parent"> roots AND-fold cleanly,
+  // 7. Sibling <filter scope="parent"> roots AND-fold cleanly,
   //    and objectFlags on parent nested Token applies to sub_bytes (+64).
   {
     const auto sib_parent = ParseRuleText(
@@ -940,13 +940,13 @@ TEST_CASE("G-01 parent-chain fixes, G-06 objectFlags, G-07 ECP descriptors, G-12
     CHECK(p1->token_config.object_config.filter != nullptr);
   }
 
-  // 8. CA-H17: Transitive multi-level subrules (A -> B -> C) stay live and
+  // 8. Transitive multi-level subrules (A -> B -> C) stay live and
   //    escalate DocumentRequiredQueueLifetime to Persisted (3).
   {
     const auto nested_sub = ParseRuleText(
         R"(<esptool>)"
-        R"(<rule name="leaf_c" event="ProcessCreate" subrule="true" action="notify"/>)"
-        R"(<rule name="mid_b" event="ProcessCreate" subrule="true" action="match-subrules"><subrule ref="leaf_c"/></rule>)"
+        R"(<rule name="leaf_c" event="ProcessCreate" lifetime="persisted" subrule="true" action="notify"/>)"
+        R"(<rule name="mid_b" event="ProcessCreate" lifetime="persisted" subrule="true" action="match-subrules"><subrule ref="leaf_c"/></rule>)"
         R"(<rule name="top_a" event="ProcessCreate" lifetime="persisted" action="match-subrules"><subrule ref="mid_b"/></rule>)"
         R"(</esptool>)");
     REQUIRE(nested_sub.ok);
@@ -959,7 +959,7 @@ TEST_CASE("G-01 parent-chain fixes, G-06 objectFlags, G-07 ECP descriptors, G-12
     CHECK(session.InstalledRules().size() - rules_before == 3u);
   }
 
-  // 9. CA-H17: Failed/mismatched EspGetRuleId closes handle and does NOT commit.
+  // 9. Failed/mismatched EspGetRuleId closes handle and does NOT commit.
   {
     REQUIRE(api.BindExport(
         "EspGetRuleId",
@@ -979,7 +979,7 @@ TEST_CASE("G-01 parent-chain fixes, G-06 objectFlags, G-07 ECP descriptors, G-12
   g_sstate = nullptr;
 }
 
-TEST_CASE("P5-WRE-08: IsValidDomainObjectFlags matches espclient.dll across all 14 domain object configs") {
+TEST_CASE("Domain object flags match all 14 espclient.dll configurations") {
   using namespace esptool::esp;
 
   // 1. 6 single-flag SKIP_IF_OBJECT_ABSENT configs accept strictly Flags < 2 (0 or 1).

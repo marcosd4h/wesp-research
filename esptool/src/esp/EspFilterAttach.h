@@ -67,10 +67,17 @@ struct HomogeneousFilterTarget {
 // Validates that every leaf inside a filter AST targets a single homogeneous
 // constructor (and identical field/comparison_type when ctor == 0 FFI 3, and
 // compatible scope). Returns std::nullopt on empty combinators or cross-family
-// combinator children (which espclient.dll Filter::new_composite id=308 rejects).
+// combinator children, which the client rejects.
 [[nodiscard]] inline std::optional<HomogeneousFilterTarget>
 ValidateHomogeneousFilterCtor(const model::FilterNode& node,
-                              std::string_view inherited_scope = {}) noexcept {
+                              std::string_view inherited_scope = {},
+                              std::string_view inherited_field = {}) noexcept {
+  if (!inherited_field.empty() && !node.field.empty() &&
+      !EqualsIdentifierNormalized(inherited_field, node.field)) {
+    return std::nullopt;
+  }
+  const auto effective_field = node.field.empty()
+      ? inherited_field : std::string_view(node.field);
   const std::string_view effective_scope =
       !node.scope.empty() ? std::string_view(node.scope) : inherited_scope;
   if (node.kind == model::FilterKind::Leaf) {
@@ -79,19 +86,20 @@ ValidateHomogeneousFilterCtor(const model::FilterNode& node,
     }
     if (node.type == kFilterCtorUntyped) {
       const auto cmp = static_cast<EspComparisonType>(node.comparandType);
-      if (node.field.empty() && cmp == EspComparisonType::None &&
+      if (effective_field.empty() && cmp == EspComparisonType::None &&
           !node.hasComparand) {
         return std::nullopt;
       }
       const EspComparisonType resolved_cmp =
-          cmp != EspComparisonType::None
+          cmp != EspComparisonType::None || !effective_field.empty()
               ? cmp
               : (node.comparand >= 1 && node.comparand <= 18
                      ? static_cast<EspComparisonType>(node.comparand)
                      : EspComparisonType::None);
-      return HomogeneousFilterTarget{kFilterCtorUntyped, node.field,
+      return HomogeneousFilterTarget{kFilterCtorUntyped, effective_field,
                                      effective_scope, resolved_cmp};
     }
+    if (!inherited_field.empty()) return std::nullopt;
     return HomogeneousFilterTarget{node.type, {}, effective_scope,
                                    EspComparisonType::None};
   }
@@ -99,13 +107,13 @@ ValidateHomogeneousFilterCtor(const model::FilterNode& node,
     if (node.children.size() != 1) {
       return std::nullopt;
     }
-    return ValidateHomogeneousFilterCtor(node.children[0], effective_scope);
+    return ValidateHomogeneousFilterCtor(node.children[0], effective_scope, effective_field);
   }
   if (node.children.size() < 2) {
     return std::nullopt;
   }
   const auto first =
-      ValidateHomogeneousFilterCtor(node.children[0], effective_scope);
+      ValidateHomogeneousFilterCtor(node.children[0], effective_scope, effective_field);
   if (!first) {
     return std::nullopt;
   }
@@ -114,7 +122,7 @@ ValidateHomogeneousFilterCtor(const model::FilterNode& node,
   EspComparisonType resolved_cmp = first->untyped_cmp;
   for (std::size_t i = 1; i < node.children.size(); ++i) {
     const auto next =
-        ValidateHomogeneousFilterCtor(node.children[i], effective_scope);
+        ValidateHomogeneousFilterCtor(node.children[i], effective_scope, effective_field);
     if (!next || next->ctor != first->ctor) {
       return std::nullopt;
     }
@@ -168,7 +176,7 @@ struct ResolvedFilterSlot {
   std::size_t parent_include_offset = kNoSlotOffset;
   EspComparisonType expected_value_cmp = EspComparisonType::None;
   bool completion_only = false;
-  // Parent-chain process predicate (VG-19 / G-01): attaches to a nested
+  // A parent-chain process predicate attaches to a nested
   // ESP_PROCESS_CONFIG (or its nested Token/ImageFile sub-object at
   // `parent_subobject_rel_offset`) reached through the child process config's
   // +384 parent_process_config pointer. Supports BOTH EventBlob and
@@ -193,7 +201,7 @@ struct ParentChainScopeSpec {
          EqualsIdentifierNormalized(scope, "acting");
 }
 
-// Parses parent-chain ancestry scopes (VG-19 / G-01), both unqualified
+// Parses parent-chain ancestry scopes, both unqualified
 // ("parent", "parent-chain", "ancestors") and qualified ("actor-parent",
 // "actor-ancestors", "actor-thread-parent", "requestor-parent",
 // "source-parent", "target-process-parent", "lock-owner-parent",
@@ -353,7 +361,7 @@ ResolveParentChainSlotForCtor(const EventSchemaEntry& schema, std::int32_t ctor,
 
   // Unqualified parent/ancestors on events with no event-blob process slot
   // (e.g. Registry 7000..7014, KTM 3010..3011, VolumeDismount 4001,
-  // BootLoadDriver 9000) routes to RuleDescriptor::CurrentProcessConfig (+680).
+  // BootLoadDriver 9000) uses the current process configuration at descriptor offset +680.
   if (pspec.base_process_scope.empty()) {
     return make_resolved(kRuleDescriptorFallbackSlots[4]);
   }
@@ -406,10 +414,9 @@ ResolveParentChainSlotForCtor(const EventSchemaEntry& schema, std::int32_t ctor,
     return std::nullopt;
   }
 
-  // Parent-chain ancestry routing (VG-19 / G-01) for Process leaves: attaches
-  // to the nested parent_process_config chain hanging off either the matched
-  // EventBlob ESP_PROCESS_CONFIG or RuleDescriptor CurrentProcessConfig (+680)
-  // / CurrentThread.OwningProcessConfig (+288).
+  // Process leaves can target a nested parent chain in the matched
+  // ESP_PROCESS_CONFIG or in the rule descriptor's current process (+680)
+  // or current thread's owning process (+288).
   const auto parent_spec = ParseParentChainScope(scope);
   if (ctor == kFilterCtorProcess && parent_spec.has_value()) {
     return ResolveParentChainSlotForCtor(*schema, ctor, *parent_spec,
@@ -708,9 +715,8 @@ ResolveParentChainObjectTarget(std::uint32_t event_type,
 
 // Extracts effective parent-chain attributes (parentFlags, parentDepth),
 // objectFlags, and optional processFlags from a filter tree, descending into
-// combinator children when the combinator root itself does not carry them
-// (G-01 / #7 Defect 4). Returns false if any two nodes in the tree specify
-// conflicting values.
+// combinator children when the root omits the attributes. Returns false
+// if any two nodes in the tree specify conflicting values.
 [[nodiscard]] inline bool CollectTreeConfigAttrs(
     const model::FilterNode& node, std::optional<std::uint32_t>& out_obj_flags,
     std::optional<std::uint32_t>& out_parent_flags,

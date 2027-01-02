@@ -167,7 +167,9 @@ FARPROC EspApi::Resolve(std::string_view name) const noexcept {
 
 std::int64_t EspApi::Invoke(
     const ExportDescriptor& descriptor,
-    const std::array<std::uintptr_t, kMaxArity>& arguments) const noexcept {
+    const std::array<std::uintptr_t, kMaxArity>& arguments,
+    bool* caught) const noexcept {
+  if (caught) *caught = false;
   if (descriptor.address == nullptr) {
     return 0;
   }
@@ -183,6 +185,7 @@ std::int64_t EspApi::Invoke(
                                       arguments[3], arguments[4]);
     return is_void_export ? 0 : raw;
   } __except (EXCEPTION_EXECUTE_HANDLER) {
+    if (caught) *caught = true;
     return static_cast<std::int64_t>(
         static_cast<std::int32_t>(GetExceptionCode()));
   }

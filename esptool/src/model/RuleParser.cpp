@@ -689,6 +689,15 @@ class DocumentParser {
               !attributes.VerifyAllKnown(name, outcome.error, line)) {
             return outcome;
           }
+          if (leaf.field.empty() && !stack.empty()) {
+            leaf.field = stack.back().field;
+          }
+          if (leaf.type == 0 && leaf.field.empty() && !leaf.comparandType &&
+              !leaf.hasComparand) {
+            outcome.error = MakeError(
+                "filter requires an object type, field or comparison type", line);
+            return outcome;
+          }
           Append(stack, roots, std::move(leaf));
           if (!is_empty_element) {
             active_leaf_tag = name;
@@ -708,6 +717,9 @@ class DocumentParser {
           node.kind = *kind;
           node.scope = attributes.Get("scope");
           node.field = attributes.Get("field");
+          if (node.field.empty() && !stack.empty()) {
+            node.field = stack.back().field;
+          }
           if (!ParseObjectAndParentFlagAttrs(attributes, node.objectFlags,
                                              &node.processFlags,
                                              node.parentFlags, node.parentDepth,
@@ -788,11 +800,18 @@ class DocumentParser {
           root_closed = true;
         }
       } else if (node_type == XmlNodeType_Text ||
-                 node_type == XmlNodeType_Whitespace) {
-        if (in_entry) {
-          const wchar_t* value = nullptr;
-          if (reader->GetValue(&value, nullptr) == S_OK && value != nullptr) {
-            entry_inner_text.append(text::ToUtf8(value));
+                 node_type == XmlNodeType_Whitespace ||
+                 node_type == XmlNodeType_CDATA) {
+        const wchar_t* value = nullptr;
+        if (reader->GetValue(&value, nullptr) == S_OK && value != nullptr) {
+          const auto content = text::ToUtf8(value);
+          if (in_entry) {
+            entry_inner_text.append(content);
+          } else if (!text::Trim(content).empty()) {
+            std::uint32_t line = 0;
+            reader->GetLineNumber(&line);
+            outcome.error = MakeError("unexpected text outside <entry>", line);
+            return outcome;
           }
         }
       }
@@ -845,14 +864,17 @@ class DocumentParser {
                           std::string& error, std::uint32_t line) {
     client.name = attributes.Get("name", client.name);
     client.altitude = attributes.Get("altitude", client.altitude);
-    const std::string guid = attributes.Get("guid");
-    if (!guid.empty()) {
+    if (const auto* guid = attributes.Find("guid")) {
       std::array<std::uint8_t, text::kGuidOctets> bytes{};
-      if (!text::ParseGuid(guid, bytes)) {
+      if (!text::ParseGuid(*guid, bytes)) {
         error = MakeError("client guid is not a valid GUID", line);
         return false;
       }
       client.guid = std::bit_cast<esp::Guid>(bytes);
+      if (esp::IsNull(client.guid)) {
+        error = MakeError("client guid must be nonzero", line);
+        return false;
+      }
       client.hasGuid = true;
     }
     return true;
@@ -956,7 +978,12 @@ class DocumentParser {
     if (const std::string* value = attributes.Find("action");
         value != nullptr) {
       rule.action = 0;
-      if (!ParseUnsigned64(*value, rule.action)) {
+      if (ParseUnsigned64(*value, rule.action)) {
+        if (rule.action > esp::kActionMax) {
+          error = MakeError("rule action must be 0 through 9", line);
+          return false;
+        }
+      } else {
         if (esp::ParseActionName(*value).has_value()) {
           rule.actionName = text::ToLowerAscii(text::Trim(*value));
         } else {
@@ -1320,7 +1347,7 @@ class DocumentParser {
 
     if (const std::string* value = attributes.Find("operand");
         value != nullptr) {
-      if (!ParseUnsigned64(*value, leaf.operand)) {
+      if (!ParseUnsigned32(*value, leaf.operand)) {
         error = MakeError("filter operand is not a number", line);
         return false;
       }
@@ -1602,7 +1629,7 @@ class DocumentParser {
       }
     }
 
-    // Optional composite sub-predicate overrides (G-10).
+    // Optional composite sub-predicate overrides.
     if (!ParseSubPredicateAttrs(attributes, "eaname", leaf.eaNameOpts, error,
                                 line) ||
         !ParseSubPredicateAttrs(attributes, "eavalue", leaf.eaValueOpts, error,

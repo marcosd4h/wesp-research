@@ -36,7 +36,7 @@ struct NumericTransformSpec {
   std::uint64_t value = 0;
 };
 
-// Optional per-sub-predicate overrides for composite comparands (G-10):
+// Optional per-sub-predicate overrides for composite comparands:
 // EaList, EcpList, TokenGroups, TokenPrivileges, MemoryAddressBasic,
 // SecurityDescriptor. Empty/default values preserve historical EQUALS/raw
 // behavior for all existing XML documents.
@@ -70,7 +70,7 @@ struct FilterNode {
   // Explicit ESP_COMPARISON_TYPE override (1..18) when specified via named
   // comparand="..." or comparisonType="..." attribute.
   std::uint32_t comparandType = 0;
-  std::uint64_t operand = 0;
+  std::uint32_t operand = 0;
   std::uint32_t propertyId = 0;
   bool hasProperty = false;
   std::string propertyName;
@@ -90,12 +90,10 @@ struct FilterNode {
   std::uint32_t rhsOffset = 0;
   std::uint32_t rhsLength = 0;
 
-  // Parent-chain process predicate attributes (VG-19 / G-01) and domain object
-  // config Flags (G-06). scope="parent" | "ancestors" (or qualified
+  // A process predicate with scope="parent" or scope="ancestors" uses
+  // the nested process configuration chain. Qualified scopes such as
   // "requestor-parent", "actor-parent", "source-parent", "target-process-parent",
-  // "lock-owner-parent", "creator-parent", etc.) routes a process-kind leaf to
-  // the nested ESP_PROCESS_CONFIG.parent_process_config chain instead of the
-  // process object's own Filter slot.
+  // "lock-owner-parent" and "creator-parent" select the starting process.
   // - objectFlags: Flags written at +0 of the target domain object config
   //   (0x00..0x01 on the 6 single-flag SKIP_IF_OBJECT_ABSENT configs: Thread,
   //   Token, FileObject, FileStream, Disk, KtmTransaction; 0x00..0x1F with
@@ -151,7 +149,7 @@ struct FilterNode {
   // [3]=PartitionId (+168), [4]=RegionSize, [5]=State, [6]=Protect, [7]=Type.
   std::array<std::string, 8> mbiFields{};
 
-  // Optional composite sub-predicate overrides (G-10).
+  // Optional composite sub-predicate overrides.
   SubPredicateOpts eaNameOpts;
   SubPredicateOpts eaValueOpts;
   SubPredicateOpts ecpGuidOpts;
@@ -228,7 +226,7 @@ struct ValueIncludeSpec {
   bool includeEcpContext = false;
 };
 
-// One <entry op="add|remove"> child inside <collection> (G-11).
+// One <entry op="add|remove"> child inside <collection>.
 struct CollectionEntrySpec {
   std::string value;
   // 1 = ESP_COLLECTION_UPDATE_TYPE_ADD, 2 = ESP_COLLECTION_UPDATE_TYPE_REMOVE
@@ -241,8 +239,8 @@ struct CollectionSpec {
   std::uint32_t lifetime = 1;
   std::uint32_t stringFlags = 0x2;  // SUPPORT_PATTERN_MATCH default
   bool hasStringFlags = false;
-  bool supportPatternMatch = true;  // G-11: toggleable pattern match (0x2)
-  bool removeAllExisting = false;   // G-11: ESP_COLLECTION_UPDATE_FLAGS_REMOVE_ALL_EXISTING (0x1)
+  bool supportPatternMatch = true;  // Enable pattern matching (0x2)
+  bool removeAllExisting = false;   // ESP_COLLECTION_UPDATE_FLAGS_REMOVE_ALL_EXISTING (0x1)
   bool open = false;
   esp::Guid guid{};
   bool hasGuid = false;

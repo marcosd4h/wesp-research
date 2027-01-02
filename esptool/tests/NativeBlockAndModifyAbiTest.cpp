@@ -358,7 +358,7 @@ TEST_CASE("Standalone Action=7 subrule queue requirements, empty client name gua
   {
     const auto sub_doc = ParseRuleText(
         R"(<esptool>)"
-        R"(<rule name="s1" event="RegSetValueKey" subrule="true" action="notify"/>)"
+        R"(<rule name="s1" event="RegSetValueKey" lifetime="persisted" subrule="true" action="notify"/>)"
         R"(<rule name="p7" event="RegSetValueKey" lifetime="persisted" action="match-subrules">)"
         R"(<subrule ref="s1"/>)"
         R"(</rule></esptool>)");
@@ -392,7 +392,7 @@ TEST_CASE("Standalone Action=7 subrule queue requirements, empty client name gua
   }
 
   // 3. <context-write valueType="binary" value="0x01020304"/> decodes 4 raw bytes (not 10 ASCII chars),
-  //    empty string encodes {0, nullptr} (FID 393), and >0x7FFF-wchar string fails closed.
+  //    empty string encodes {0, nullptr}, and >0x7FFF-wchar string fails closed.
   {
     EspSession ctx_sess(api);
     REQUIRE(ctx_sess.Connect(esptool::model::ClientSpec{}));
@@ -433,7 +433,7 @@ TEST_CASE("Standalone Action=7 subrule queue requirements, empty client name gua
   g_rmock = nullptr;
 }
 
-TEST_CASE("P5-WRE-05 & P5-RR-01: Action=4 (IGNORE) supports <modify> and notifyOnCompletion=true without a queue; Action=5 (BLOCK) rejects <modify> and accepts BootLoadDriver reason 5") {
+TEST_CASE("Ignore supports modification and queue-free completion while block enforces the boot driver reason") {
   RuleAbiMock mock;
   g_rmock = &mock;
   EspApi api;
@@ -484,7 +484,7 @@ TEST_CASE("P5-WRE-05 & P5-RR-01: Action=4 (IGNORE) supports <modify> and notifyO
   CHECK(session.InstallRules(blk_mod.document) == InstallStatus::Failed);
   CHECK(mock.created_rules.size() == created_before_bad_block);
 
-  // 3. P5-RR-01: ESP_BLOCK_REASON_BAD_IMAGE_BOOT_CRITICAL (5) accepted on 9000, rejected on 2000.
+  // 3. ESP_BLOCK_REASON_BAD_IMAGE_BOOT_CRITICAL (5) accepted on 9000, rejected on 2000.
   const auto boot_crit = ParseRuleText(
       R"(<esptool><rule name="blk-9000-crit" event="BootLoadDriver" lifetime="persisted-early-boot" action="block" disposition="bad_image_boot_critical"/></esptool>)");
   REQUIRE(boot_crit.ok);
@@ -499,6 +499,76 @@ TEST_CASE("P5-WRE-05 & P5-RR-01: Action=4 (IGNORE) supports <modify> and notifyO
   REQUIRE(bad_crit_runtime.ok);
   CHECK(session.InstallRules(bad_crit_runtime.document) == InstallStatus::Failed);
 
+  session.Disconnect();
+  g_rmock = nullptr;
+}
+
+TEST_CASE("XML preflight and committed summaries survive repeated and refused updates") {
+  RuleAbiMock mock;
+  g_rmock = &mock;
+  EspApi api;
+  BindRuleAbiMock(api);
+  EspSession session(api);
+  REQUIRE(session.Connect(esptool::model::ClientSpec{}));
+  REQUIRE(session.CreateQueue(kEventQueueLifetimePersisted));
+  for (const auto* part : {R"(action="4294967297"/>)", R"(action="notify"><filter/></rule>)"}) {
+    const auto doc = ParseRuleText(
+        std::string(R"(<esptool><rule event="ProcessCreate" )") + part + "</esptool>");
+    const bool accepted = doc.ok && session.InstallRules(doc.document) == InstallStatus::Complete;
+    CHECK_FALSE(accepted);
+    CHECK(mock.created_rules.empty());
+  }
+  auto fixed = ParseRuleText(
+      R"(<esptool><rule id="{EC001200-1469-4C33-8689-AC1024567123}" name="repeat" )"
+      R"(event="ProcessCreate" action="notify" lifetime="persisted">)"
+      R"(<query kind="process" properties="6"/><query kind="process" properties="6,20"/>)"
+      R"(</rule></esptool>)");
+  REQUIRE(fixed.ok);
+  for (int i = 0; i < 2; ++i) {
+    REQUIRE(session.InstallRules(fixed.document, kRuleUpdateTypeAddOrReplace) ==
+            InstallStatus::Complete);
+  }
+  REQUIRE(session.InstalledRuleSummaries().size() == 1);
+  CHECK(session.InstalledRuleSummaries().front().name == "repeat");
+  REQUIRE(session.RuleResults().size() == 1);
+  CHECK(session.RuleResults().front().committed);
+  const auto* cfg = PtrAt(&mock.created_rules.back(), kRuleEventConfigPtrOffset);
+  REQUIRE(cfg != nullptr);
+  const auto* slot = ResolveEventObjectSlotByKind(kEventProcessCreate, "process", "", false);
+  REQUIRE(slot != nullptr);
+  CHECK(U32At(cfg, slot->query_count_offset) == 2);
+  const auto* props = static_cast<const std::int32_t*>(PtrAt(cfg, slot->query_ptr_offset));
+  REQUIRE(props != nullptr);
+  CHECK(props[0] == 6);
+  CHECK(props[1] == 20);
+
+  mock.created_rules.emplace_back();
+  (void)api.BindExport("EspEnumerateRuleIds", reinterpret_cast<FARPROC>(
+      +[](void**, int lifetime, int* count, void** ids) -> EspResult {
+        if (lifetime != 3) return kInvalidArg;
+        *count = 1;
+        *ids = &g_rmock->created_rules.back().id;
+        return kOk;
+      }));
+  (void)api.BindExport("EspFreeMemory", reinterpret_cast<FARPROC>(+[](void*) {}));
+  CHECK_FALSE(session.VerifyPersistedRules());
+  CHECK_FALSE(session.RuleResults().front().verified);
+  mock.created_rules.back().id = fixed.document.rules[0].id;
+  CHECK(session.VerifyPersistedRules());
+  CHECK(session.RuleResults().front().verified);
+  (void)api.BindExport("EspUpdateRules", reinterpret_cast<FARPROC>(
+      +[](void**, unsigned, unsigned, const RuleUpdateEntry*) -> EspResult {
+        return kAccessDenied;
+      }));
+  fixed.document.rules[0].name = "failed";
+  CHECK(session.InstallRules(fixed.document, kRuleUpdateTypeAddOrReplace,
+                             kRuleUpdateFlagRemoveAllExisting) == InstallStatus::Failed);
+  REQUIRE(session.InstalledRuleSummaries().size() == 1);
+  CHECK(session.InstalledRuleSummaries().front().name == "repeat");
+  REQUIRE(session.RuleResults().size() == 1);
+  CHECK(session.RuleResults().front().submitted);
+  CHECK_FALSE(session.RuleResults().front().committed);
+  CHECK(session.RuleResults().front().status == kAccessDenied);
   session.Disconnect();
   g_rmock = nullptr;
 }

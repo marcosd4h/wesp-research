@@ -49,8 +49,7 @@ constexpr std::uint32_t kBindingKeyDataTypeInteger = 1;
 constexpr std::uint32_t kBindingKeyDataTypeString = 2;
 constexpr std::uint32_t kBindingKeyDataTypeBinary = 3;
 
-// Domain-object config Flags bitmasks verified against MSDN esptypes.h, all 14
-// espclient.dll eventobject::*::new constructors, and live wesp.sys 29712.1013:
+// Allowed flag values for the 14 domain object configurations.
 // - Thread, Token, FileStream, FileObject, Disk, KtmTransaction accept 0..1.
 // - Process accepts 0..0x1F with (Flags & 0x18) != 0x18:
 //   * 0x08 = ESP_PROCESS_CONFIG_FLAGS_FILTER_MATCH_ANY_PARENT (matches ANY ancestor)
@@ -90,8 +89,7 @@ constexpr std::uint32_t kProcessFlagsMatchModeMask = 0x00000018u;
 }
 
 // ============================================================================
-// All 19 Official MSDN ESP_*_CONFIG Rule Value and Composite Structures
-// (wesp-rule-value-configuration.md, espclient.dll ID=61..71, 156, 158, 160, 168, 292)
+// The 19 ESP_*_CONFIG rule value and composite structures.
 // ============================================================================
 
 // 1. ESP_INTEGER_CONFIG (16B)
@@ -407,9 +405,8 @@ static_assert(sizeof(EspProcessConfigRaw) == 392);
 static_assert(offsetof(EspProcessConfigRaw, token_config) == 64);
 static_assert(offsetof(EspProcessConfigRaw, image_file_config) == 128);
 static_assert(offsetof(EspProcessConfigRaw, parent_process_config) == 384);
-// Offset of the recursive parent_process_config pointer within every
-// ESP_PROCESS_CONFIG (drives client-side ProcessConfig::try_as_ffi
-// recursion and the kernel-side parent-chain walk).
+// Each ESP_PROCESS_CONFIG links to its parent at this offset. The client
+// and driver both follow this chain.
 constexpr std::size_t kProcessParentConfigPtrRelOffset = 384;
 
 struct alignas(8) EspThreadConfigRaw {
@@ -536,7 +533,7 @@ constexpr void NormalizePathConfigFormat(
   return kEventModifyTypeNone;
 }
 
-// Static wesp.sys .rdata capability bitmask across all 46 active event types.
+// Static capability masks for all 46 active event types.
 [[nodiscard]] constexpr std::uint32_t EventCapabilitiesMask(
     std::uint32_t event_type) noexcept {
   if (event_type == kEventProcessCreate || event_type == kEventFoOpen) {
@@ -574,7 +571,7 @@ constexpr void NormalizePathConfigFormat(
   return 0x00u;
 }
 
-// Unpatched espclient.dll (build 29712) natively accepts Action = 5 (BLOCK)
+// The client accepts Action = 5 (BLOCK)
 // with EventModify.Type == 0 across all 33 events carrying capability bit 0x02
 // (32 runtime events 1000..7014 with BlockReason 1..3 + 9000 BootLoadDriver
 // with BlockReason 4..5 and Lifetime == 4).

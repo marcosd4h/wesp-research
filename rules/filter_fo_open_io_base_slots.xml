@@ -1,9 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  Exercises IoOperationConfig base value slots (RequestorModeIsKernelMode,
-  IrpFlags, OperationFlags, IoPriorityHint) on FoOpen (2001) along with
-  integer comparison operators lt and le.
--->
+<!-- Check the common I/O fields RequestorModeIsKernelMode, IrpFlags,
+     OperationFlags and IoPriorityHint on FoOpen (2001). Test both lt and le. -->
 <esptool>
   <client name="esptool-foopen-iobase" altitude="413130"/>
   <rules>

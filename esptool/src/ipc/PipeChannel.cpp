@@ -185,6 +185,7 @@ void AppendStringVector(std::vector<std::byte>& out,
   set_bit(2, o.case_sensitive);
   set_bit(3, o.max_workers_set);
   set_bit(4, o.queue_buffers_set);
+  set_bit(5, o.require_all_properties);
   return f;
 }
 
@@ -195,6 +196,7 @@ void UnpackOptionFlags2(std::uint32_t f, IpcRequestOptions& o) noexcept {
   o.case_sensitive = bit(2);
   o.max_workers_set = bit(3);
   o.queue_buffers_set = bit(4);
+  o.require_all_properties = bit(5);
 }
 
 void EncodeStructuredBody(const Request& req, std::vector<std::byte>& body) {
@@ -234,7 +236,7 @@ void EncodeStructuredBody(const Request& req, std::vector<std::byte>& body) {
   AppendString(body, o.context_key);
   AppendString(body, o.context_value);
   AppendString(body, o.context_lifetime);
-  // Wire v2 extensions (G-16/G-17/G-18):
+  // Wire version 2 appends these fields after the original options.
   AppendUint32(body, PackOptionFlags2(o));
   AppendUint32(body, o.collection_string_flags);
   AppendUint32(body, o.max_workers);

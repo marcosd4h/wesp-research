@@ -307,8 +307,8 @@ std::string IfeoWespState::CompatibilityNote() const {
   }
   if (os_version.build == 29712u) {
     return std::format(
-        "build 29712.{} predates .9818 IFEO WespPermissions kernel consumer "
-        "(PspReadWespPermissionsFromIFEO){}; use SYSTEM + SeTcbPrivilege token "
+        "build 29712.{} predates .9818 IFEO WespPermissions support{}. "
+        "Use SYSTEM + SeTcbPrivilege token "
         "stamping or --no-provision under TESTSIGNING",
         os_version.ubr, hvci_enabled ? " and HVCI (0x400) is active" : "");
   }

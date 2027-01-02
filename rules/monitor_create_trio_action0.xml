@@ -1,8 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  Empty-filter rules for process, file-object, and registry create.
-  No filter elements: InstallRules skips CreateFilterTree.
--->
+<!-- These rules match process, file object and registry key creation.
+     With no filter elements, esptool submits each rule without a filter tree. -->
 <esptool>
   <client name="esptool-mon-create" altitude="385000"/>
 

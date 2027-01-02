@@ -45,6 +45,17 @@ namespace {
   }
   ++index;
   value = text::ToUtf8(argv[index]);
+  // Never consume a scope selector as another option's missing argument.
+  // A literal selector can still be supplied with --option=--literal.
+  constexpr std::string_view selectors[] = {
+      "--rule-id", "--remove-rule", "--enable-rule", "--disable-rule",
+      "--guid", "--rules", "--queue-guid", "--lifetime",
+      "--collection-lifetime", "--all", "--all-client", "--clear-queue",
+      "--add-or-replace", "--replace-all", "--fresh", "--mvi-guid"};
+  if (std::ranges::any_of(selectors, [&](auto name) { return IsFlag(value, name); })) {
+    error = std::format("missing value for {}", flag);
+    return false;
+  }
   return true;
 }
 
@@ -132,6 +143,7 @@ constexpr std::array kBoolFlags = std::to_array<BoolFlag>({
     {"--context-set", &Options::context_set},
     {"--context-enum", &Options::context_enum},
     {"--context-remove", &Options::context_remove},
+    {"--require-all-properties", &Options::require_all_properties},
     {"--expect-zero", &Options::expect_zero},
     {"--allow-zero", &Options::allow_zero},
     {"--enum-ids", &Options::enum_ids},
@@ -223,6 +235,30 @@ template <typename Flag, std::size_t N>
 
 }  // namespace
 
+// Recover output mode after a syntax error using the parser's argument arity.
+bool WantsJson(int argc, wchar_t** argv) {
+  bool enabled = false;
+  for (int i = 1; i < argc; ++i) {
+    const std::string token = text::ToUtf8(argv[i]);
+    if (token == "--") break;
+    if (IsFlag(token, "--json")) {
+      if (token == "--json") {
+        enabled = true;
+      } else {
+        bool value = false;
+        if (ParseBoolFlagValue(std::string_view(token).substr(7), value)) {
+          enabled = value;
+        }
+      }
+    } else if (token.find('=') == std::string::npos &&
+               (FindFlag(kStringFlags, token) || FindFlag(kCountFlags, token) ||
+                token == "--collection-add" || token == "--collection-remove")) {
+      ++i;
+    }
+  }
+  return enabled;
+}
+
 bool ParseOptions(int argc, wchar_t** argv, Options& out, std::string& error) {
   out = Options{};
   error.clear();
@@ -301,6 +337,18 @@ bool ParseOptions(int argc, wchar_t** argv, Options& out, std::string& error) {
     if (const StringFlag* entry = FindFlag(kStringFlags, token)) {
       if (!TakeValue(argc, argv, index, token, entry->flag, value, error)) {
         return false;
+      }
+      // Never collapse an explicit, empty selection into a bulk operation.
+      if (entry->field == &Options::rule_id || entry->field == &Options::remove_rule ||
+          entry->field == &Options::enable_rule || entry->field == &Options::disable_rule ||
+          entry->field == &Options::guid || entry->field == &Options::queue_guid ||
+          entry->field == &Options::collection_id || entry->field == &Options::context_key ||
+          entry->field == &Options::properties || entry->field == &Options::supported ||
+          entry->field == &Options::kind || entry->field == &Options::rules_path) {
+        if (text::Trim(value).empty() || !(out.*(entry->field)).empty()) {
+          error = std::format("{} requires one nonempty value", entry->flag);
+          return false;
+        }
       }
       out.*(entry->field) = value;
       if (std::string_view(entry->flag) == "--log") {
@@ -581,8 +629,10 @@ std::string Usage() {
       "  exports                    list PE exports and resolution state\n"
       "  status                     show library, protection, claims, and IFEO state\n"
       "  connect                    connect a client, create a queue, arm notification\n"
-      "  rules                      parse --rules and install rule batch\n"
-      "  persist-rules              install --rules with persisted lifetime (3)\n"
+      "  validate                   check an esptool XML file offline (--rules)\n"
+      "  plan                       preview rules, queue and cleanup offline (--rules)\n"
+      "  rules                      install --rules one rule at a time or update selected IDs\n"
+      "  persist-rules              use lifetime 3 and preserve lifetime 4\n"
       "  enum-rules                 enumerate rule IDs (--guid to reattach)\n"
       "  remove-rules               remove rules (--guid, --lifetime 1..4, --rule-id)\n"
       "  enable-rule                enable rule(s) via UpdateType=4 (--guid --rule-id)\n"
@@ -618,7 +668,8 @@ std::string Usage() {
       "\n"
       "options:\n"
       "  --dll <path>               espclient.dll path (default: search order)\n"
-      "  --rules <path>             XML rule document for rules/monitor/persist-rules\n"
+      "  --rules <path>             XML for validate, plan, rules, monitor, persist-rules,\n"
+      "                             notification queries and client reattachment\n"
       "  --log <path>               append diagnostics to a UTF-8 log file\n"
       "  --pipe <name>              named pipe for ipc and service (default esptool)\n"
       "  --service <name>           Windows SCM service name (default esptool)\n"
@@ -630,7 +681,7 @@ std::string Usage() {
       "  --permission <p>           full|restricted|monitoring|1|2|none\n"
       "  --mvi-guid [=<guid>]       use MVI ClientGuid (Data1 == 0x4D564900)\n"
       "  --ifeo-tag <exe>:<1|2|clear> inspect/set/clear IFEO WespPermissions\n"
-      "  --no-provision             do not stamp WESP://Permission\n"
+      "  --no-provision             skip stamping and automatic attribute removal\n"
       "  --no-auto-provision        disable automatic test-signing detection\n"
       "  --force-provision          force stamping WESP://Permission\n"
       "  --no-elevate               run in current process without elevation/worker hop\n"
@@ -646,7 +697,7 @@ std::string Usage() {
       "  --remove-rule <guid>       remove rule ID via UpdateType=3 (REMOVE)\n"
       "  --enable-rule <guid>       enable rule ID via UpdateType=4 (ENABLE)\n"
       "  --disable-rule <guid>      disable rule ID via UpdateType=5 (DISABLE)\n"
-      "  --state-callback <m[:r]>   queue state-change memory/recovery %% thresholds\n"
+      "  --state-callback <m[:r]>   queue state-change memory/recovery % thresholds\n"
       "  --queue-guid <guid>        explicit event queue GUID for creation/open\n"
       "  --max-workers <n>          MaxWorkerThreadCount for queue callback/IOCP\n"
       "  --queue-buffers <n>        concurrent armed notification buffers (1..1024)\n"
@@ -680,7 +731,8 @@ std::string Usage() {
       "  --context-op <op>          create|create-or-replace|create-if-not-found|remove|modify\n"
       "  --context-transform <tf>   add|sub|mul|div|mod|bitand|bitor|bitxor|bitnot\n"
       "  --context-lifetime <1|2>   context key lifetime (client-session|boot-session)\n"
-      "  --expect-zero              require 0 notifications in monitor\n"
+      "  --require-all-properties   fail on individual property errors (query or refs)\n"
+      "  --expect-zero              require an armed monitor to time out with zero deliveries\n"
       "  --allow-zero               succeed on 0 or more notifications in monitor\n"
       "  --type <1|2|3>             collection value type (1=int, 2=string, 3=binary)\n"
       "  --collection-lifetime <1..3> collection lifetime (1=client, 2=boot, 3=persisted)\n"
@@ -689,14 +741,14 @@ std::string Usage() {
       "  --case-sensitive           set CASE_SENSITIVE (0x1) on string collection\n"
       "  --collection-add <val>     add entry to collection (repeatable; signed INT64/str/hex)\n"
       "  --collection-remove <val>  remove entry from collection (repeatable)\n"
-      "  --lifetime <1..4>          rule/queue/collection lifetime selector\n"
+      "  --lifetime <1..4>          rules 1..4, queues and collections 1..3\n"
       "  --enum-ids                 enumerate collection IDs\n"
       "  --open                     open collection in session\n"
       "  --connected                enumerate connected clients only\n"
       "  --descriptor               query EspQueryClientDescriptor details\n"
       "  --all                      unregister every disconnected client\n"
       "  --all-client               target all lifetimes for client\n"
-      "  --fresh                    clean up leftover disconnected clients first\n"
+      "  --fresh                    try to unregister all clients first, including persisted registrations\n"
       "  --raw-exit                 exit with raw HRESULT on call-one (no stdout)\n"
       "  --verbose, -v              enable debug diagnostics\n"
       "  --help, -h                 show this usage text\n",
@@ -799,7 +851,8 @@ bool EvaluateTrustPlan(const Options& options, const ProvisioningContext& ctx,
   // 2. Evaluate token state and whether stamping or cleanup is needed
   if (plan.effective_no_provision) {
     plan.stamp_needed = false;
-    if (ctx.attribute_present && ctx.test_signing && !ctx.is_ppl &&
+    if (!options.no_provision && !explicit_none && ctx.attribute_present &&
+        ctx.test_signing && !ctx.is_ppl &&
         !options.no_elevate) {
       plan.clean_needed = true;
     }
@@ -872,7 +925,7 @@ bool ValidateRetailMviGate(const Options& options,
 
   if (effective_guid_is_mvi && effective_perm != ppl::kWespPermissionFull) {
     error =
-        "retail (!testsigning) WESP gate (wesp.sys ID=3012) requires "
+        "With test signing off, WESP requires "
         "Permissions == 2 (full) when MVI ClientGuid (Data1 == 0x4D564900) "
         "is used; pairing MVI ClientGuid with restricted/monitoring or "
         "unattributed permission is rejected";
@@ -880,7 +933,7 @@ bool ValidateRetailMviGate(const Options& options,
   }
   if (!effective_guid_is_mvi && effective_perm == ppl::kWespPermissionFull) {
     error =
-        "retail (!testsigning) WESP gate (wesp.sys ID=3012) requires "
+        "With test signing off, WESP requires "
         "--mvi-guid or <client guid=\"{4D564900-...}\"/> (ClientId.Data1 == "
         "0x4D564900) whenever effective Permissions == 2 (full / AM-PPL)";
     return false;

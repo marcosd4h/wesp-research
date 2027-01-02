@@ -14,7 +14,7 @@ namespace esptool::esp {
 
 // One resolved (or unresolved) catalog entry of espclient.dll.
 // is_pe_export is true for all 120 PE exports and false only for the
-// non-exported PE entry point (_DllMainCRTStartup).
+// non-exported PE entry point.
 struct ExportDescriptor {
   std::string name;
   std::uint8_t arity = 0;
@@ -86,7 +86,8 @@ class EspApi {
   // Invokes a resolved export through the 5-argument Win64 raw signature.
   [[nodiscard]] std::int64_t Invoke(
       const ExportDescriptor& descriptor,
-      const std::array<std::uintptr_t, kMaxArity>& arguments) const noexcept;
+      const std::array<std::uintptr_t, kMaxArity>& arguments,
+      bool* caught = nullptr) const noexcept;
 
  private:
   esptool::UniqueModule module_;

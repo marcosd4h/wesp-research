@@ -295,6 +295,21 @@ TEST_CASE("ParseOptions rejects a missing value for every count flag") {
   }
 }
 
+TEST_CASE("A missing argument never consumes a scope selector") {
+  for (const auto* value : {L"--rule-id=bad", L"--remove-rule", L"--enable-rule",
+                            L"--disable-rule", L"--guid", L"--rules", L"--queue-guid",
+                            L"--lifetime", L"--collection-lifetime=2", L"--all",
+                            L"--all-client", L"--clear-queue", L"--add-or-replace",
+                            L"--replace-all", L"--fresh", L"--mvi-guid"}) {
+    MustReject({L"--client-name", value}, "missing value for --client-name");
+  }
+  MustReject({L"--collection-add", L"--guid=bad"}, "missing value for --collection-add");
+  const auto literal = MustParse({L"match-pattern", L"--input=--rule-id=123", L"--pattern", L"-1"});
+  CHECK(literal.pattern_input == "--rule-id=123");
+  CHECK(literal.rule_id.empty());
+  CHECK(literal.pattern == "-1");
+}
+
 TEST_CASE("ParseOptions rejects an invalid count") {
   MustReject({L"--duration", L"abc"}, "invalid value for --duration: abc");
   MustReject({L"--max", L"-1"}, "invalid value for --max: -1");
@@ -589,7 +604,7 @@ TEST_CASE("EvaluateTrustPlan decision table covers all matrix branches") {
   }
 }
 
-TEST_CASE("ParseOptions and CommandNeedsWorker cover Phase-3 RC-07 CLI flags and subcommands") {
+TEST_CASE("Command options and worker requirements match each subcommand") {
   using esptool::cli::CommandNeedsWorker;
 
   const Options mp = MustParse({
@@ -742,8 +757,8 @@ TEST_CASE("ParseOptions and CommandNeedsWorker cover Phase-3 RC-07 CLI flags and
              "cannot specify both --context-set and --context-remove");
 }
 
-TEST_CASE("G-16/G-17/G-18/G-20: ParseOptions and Usage cover context, collection, queue, and IPC subcommand flags") {
-  // G-16: context value types (string, binary, int), ops, and transforms
+TEST_CASE("Option parsing and help cover context, collection, queue and IPC flags") {
+  // context value types (string, binary, int), ops, and transforms
   {
     const Options str_ctx = MustParse({
         L"context",
@@ -796,7 +811,7 @@ TEST_CASE("G-16/G-17/G-18/G-20: ParseOptions and Usage cover context, collection
                "invalid value for --context-value: abc");
   }
 
-  // G-17: collection flags (string flags, no-pattern-match, case-sensitive, repeatable add/remove)
+  // collection flags (string flags, no-pattern-match, case-sensitive, repeatable add/remove)
   {
     const Options col = MustParse({
         L"collections",
@@ -832,7 +847,7 @@ TEST_CASE("G-16/G-17/G-18/G-20: ParseOptions and Usage cover context, collection
                "invalid value for --collection-string-flags: 4");
   }
 
-  // G-18: queue tuning flags (--queue-guid, --max-workers, --queue-buffers)
+  // queue tuning flags (--queue-guid, --max-workers, --queue-buffers)
   {
     const Options q = MustParse({
         L"monitor",
@@ -855,7 +870,7 @@ TEST_CASE("G-16/G-17/G-18/G-20: ParseOptions and Usage cover context, collection
                "invalid value for --queue-buffers: 0");
   }
 
-  // G-20: Usage() lists all 25 ipc subcommands including enable-rule, disable-rule, delete-rule
+  // Usage() lists all 25 ipc subcommands including enable-rule, disable-rule, delete-rule
   {
     const std::string usage = esptool::cli::Usage();
     const std::size_t ipc_pos = usage.find("ipc <subcmd>");
@@ -864,18 +879,18 @@ TEST_CASE("G-16/G-17/G-18/G-20: ParseOptions and Usage cover context, collection
     CHECK(ipc_block.find("enable-rule") != std::string::npos);
     CHECK(ipc_block.find("disable-rule") != std::string::npos);
     CHECK(ipc_block.find("delete-rule") != std::string::npos);
-    // CA-L12: Usage() documents --raw-exit.
+    // Usage() documents --raw-exit.
     CHECK(usage.find("--raw-exit") != std::string::npos);
   }
 }
 
-TEST_CASE("CA-H06, CA-H19(4), CA-M13: Bool flag value parsing, --clear-attribute trust plan, and retail MVI gate") {
+TEST_CASE("Boolean values, attribute removal and retail MVI permission checks affect the trust plan") {
   using esptool::cli::EvaluateTrustPlan;
   using esptool::cli::ProvisioningContext;
   using esptool::cli::TrustPlan;
   using esptool::cli::ValidateRetailMviGate;
 
-  // CA-H06: explicit =false/=0 disables bool flags; =true/=1 enables; invalid rejected.
+  // explicit =false/=0 disables bool flags; =true/=1 enables; invalid rejected.
   {
     const Options f1 =
         MustParse({L"status", L"--json=false", L"--iocp=0", L"--worker=false"});
@@ -896,11 +911,11 @@ TEST_CASE("CA-H06, CA-H19(4), CA-M13: Bool flag value parsing, --clear-attribute
     MustReject({L"status", L"--worker=2"}, "invalid value for --worker: 2");
   }
 
-  // CA-M13(a): --force-provision --permission none is contradictory and rejected.
+  // --force-provision --permission none is contradictory and rejected.
   MustReject({L"connect", L"--force-provision", L"--permission", L"none"},
              "cannot specify both --force-provision and --permission none");
 
-  // CA-H19(4): --clear-attribute forces child_required and re-stamps when paired with --permission.
+  // --clear-attribute forces child_required and re-stamps when paired with --permission.
   {
     Options clear_only = MustParse({L"connect", L"--clear-attribute"});
     ProvisioningContext ctx;
@@ -924,7 +939,7 @@ TEST_CASE("CA-H06, CA-H19(4), CA-M13: Bool flag value parsing, --clear-attribute
     CHECK(plan.child_required);
   }
 
-  // CA-M13(b): Retail MVI gate sees inherited attribute_permission==2 under --permission none.
+  // Retail MVI gate sees inherited attribute_permission==2 under --permission none.
   {
     ProvisioningContext retail_has_full;
     retail_has_full.test_signing = false;
@@ -944,4 +959,20 @@ TEST_CASE("CA-H06, CA-H19(4), CA-M13: Bool flag value parsing, --clear-attribute
     REQUIRE(EvaluateTrustPlan(none_with_mvi, retail_has_full, plan, err));
     CHECK(ValidateRetailMviGate(none_with_mvi, retail_has_full, plan, err));
   }
+}
+
+TEST_CASE("Error output mode respects value positions and explicit no-provision preserves state") {
+  WideArgv literal({L"match-pattern", L"--input", L"--json", L"--unknown"});
+  CHECK_FALSE(esptool::cli::WantsJson(literal.argc(), literal.argv()));
+  WideArgv actual({L"match-pattern", L"--input", L"--", L"--unknown", L"--json"});
+  CHECK(esptool::cli::WantsJson(actual.argc(), actual.argv()));
+  auto opt = MustParse({L"monitor", L"--no-provision"});
+  esptool::cli::ProvisioningContext ctx;
+  ctx.test_signing = true;
+  ctx.attribute_present = true;
+  esptool::cli::TrustPlan plan;
+  std::string error;
+  REQUIRE(esptool::cli::EvaluateTrustPlan(opt, ctx, plan, error));
+  CHECK_FALSE(plan.clean_needed);
+  CHECK_FALSE(plan.stamp_needed);
 }

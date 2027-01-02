@@ -614,10 +614,10 @@ TEST_CASE("DecodeCollectionEntries and DecodeClientDescriptorRaw decode all vari
   }
 }
 
-TEST_CASE("G-05/G-14/G-15/G-22: signed INT64 collections, MemoryAddressBasic 8 fields, full TokenPrivileges/Groups with truncation metadata, and StorageBusType/DeviceType names") {
+TEST_CASE("Properties decode signed integers, memory fields, token entries, truncation metadata and device types") {
   using namespace esptool::esp;
 
-  // G-05 / BUG-06: INTEGER collection entries store signed two's-complement in
+  // INTEGER collection entries store signed two's-complement in
   // signed_integer_value while serializing unsigned UINT64 in formatted_value
   // and json_value (matching wesp.sys unsigned u64 and context --json).
   {
@@ -643,7 +643,7 @@ TEST_CASE("G-05/G-14/G-15/G-22: signed INT64 collections, MemoryAddressBasic 8 f
     CHECK(decoded[3].json_value == "9223372036854775808");
   }
 
-  // CA-H18: oversized binary byte_length in context keys and collection entries
+  // oversized binary byte_length in context keys and collection entries
   // caps preview allocation to 256 bytes and records total_byte_length.
   {
     std::array<std::uint8_t, 300> backing{};
@@ -666,7 +666,7 @@ TEST_CASE("G-05/G-14/G-15/G-22: signed INT64 collections, MemoryAddressBasic 8 f
     CHECK(dce[0].binary_value.size() == 256u);
   }
 
-  // CA-M24 / CA-L08: corrupt SID/ACL fail safely, and StringList/EaList emit
+  // corrupt SID/ACL fail safely, and StringList/EaList emit
   // truncation metadata when exceeding display caps.
   {
     std::array<std::uint8_t, 8> bad_sid = {0xFF, 0x00, 0, 0, 0, 0, 0, 0};
@@ -685,7 +685,7 @@ TEST_CASE("G-05/G-14/G-15/G-22: signed INT64 collections, MemoryAddressBasic 8 f
     CHECK(d_sl.json_value.find("\"total_count\":4100") != std::string::npos);
   }
 
-  // G-14: MemoryAddressBasic includes AllocationProtect and PartitionId in text & JSON
+  // MemoryAddressBasic includes AllocationProtect and PartitionId in text & JSON
   {
     EspMemoryAddressBasicRaw mem{};
     mem.base_address = 0x7FF600000000ULL;
@@ -708,7 +708,7 @@ TEST_CASE("G-05/G-14/G-15/G-22: signed INT64 collections, MemoryAddressBasic 8 f
     CHECK(dec.json_value.find("\"partition_id\":3") != std::string::npos);
   }
 
-  // G-15: TokenPrivileges & TokenGroups decode >16 entries without silent truncation,
+  // TokenPrivileges & TokenGroups decode >16 entries without silent truncation,
   // and emit explicit truncated/total_count metadata when >256 entries.
   {
     constexpr std::size_t kCount32 = 32;
@@ -780,7 +780,7 @@ TEST_CASE("G-05/G-14/G-15/G-22: signed INT64 collections, MemoryAddressBasic 8 f
     LocalFree(sid);
   }
 
-  // G-22: StorageBusType and DeviceType include human-readable enum names + numeric values
+  // StorageBusType and DeviceType include human-readable enum names + numeric values
   {
     EspPropertyRaw p_nvme{
         7, static_cast<std::uint32_t>(EspVariantType::StorageBusType), 17u};

@@ -9,6 +9,10 @@
 #include "esp/EspApi.h"
 #include "esp/EspSession.h"
 
+namespace esptool::process {
+struct LaunchOutcome;
+}
+
 namespace esptool::esp {
 
 // Outcome of exercising one export.
@@ -19,6 +23,7 @@ struct ExportOutcome {
   bool invoked = false;
   std::int64_t result = 0;
   std::string detail;
+  std::string stage = "not_invoked";
 };
 
 // CLI options forwarded to child `call-one` workers in `RunIsolated`.
@@ -53,11 +58,14 @@ class EspExercise {
 
   [[nodiscard]] std::vector<ExportOutcome> RunInProcess();
   [[nodiscard]] std::vector<ExportOutcome> RunIsolated();
+  static void ClassifyIsolated(ExportOutcome& outcome,
+                               const process::LaunchOutcome& worker);
 
   // Calls one named export with an ABI-typed argument vector. Used by the
   // `call-one` command; returns the HRESULT and optionally writes out_guid.
   static std::int64_t CallOne(const EspApi& api, EspSession& session,
-                              std::string_view name, Guid* out_guid = nullptr);
+                              std::string_view name, Guid* out_guid = nullptr,
+                              bool* caught = nullptr);
 
   // The CRT entry point is not a callable API.
   [[nodiscard]] static bool IsExcluded(std::string_view name);

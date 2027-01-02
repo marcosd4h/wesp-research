@@ -1,9 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  Exercises object skipIfAbsent="true" (Flags=0x01) on KtmTransaction (ctor 16)
-  for a non-transacted FoOpen (2001): the impossible KTM state predicate is
-  skipped when no KTM transaction object is attached to the file open.
--->
+<!-- For FoOpen (2001), skipIfAbsent="true" skips the state predicate
+     when the file open has no associated KTM transaction (type 16). -->
 <esptool>
   <client name="esptool-skip-absent-ktm" altitude="413110"/>
   <rules>

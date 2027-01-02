@@ -1455,7 +1455,7 @@ static_assert(FindEventSchema(9000)->blob_size == 224);
         return &slot;
       }
     }
-    // G-03: All 19 minifilter I/O events embed ESP_IO_OPERATION_CONFIG at +0,
+    // All 19 minifilter I/O events embed ESP_IO_OPERATION_CONFIG at +0,
     // exposing IoFlags (+0), IrpFlags (+1320), OperationFlags (+1336),
     // RequestorModeIsKernelMode (+1352), and IoPriorityHint (+1368).
     if (NeedsTypedIoConfig(event_type)) {
@@ -1477,6 +1477,17 @@ static_assert(FindEventSchema(9000)->blob_size == 224);
     if (slot.comparison_type == fallback_cmp) {
       if (match != nullptr && match->filter_offset != slot.filter_offset) {
         return nullptr;  // Ambiguous without explicit field="..."
+      }
+      match = &slot;
+    }
+  }
+  if (NeedsTypedIoConfig(event_type)) {
+    for (const auto& slot : kIoBaseValueSlots) {
+      if (slot.comparison_type != fallback_cmp) {
+        continue;
+      }
+      if (match != nullptr && match->filter_offset != slot.filter_offset) {
+        return nullptr;
       }
       match = &slot;
     }

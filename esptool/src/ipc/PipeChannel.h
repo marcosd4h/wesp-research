@@ -120,6 +120,7 @@ struct IpcRequestOptions {
   bool ignore_case = false;
   bool from_notify = false;
   bool duplicate = false;
+  bool require_all_properties = false;
   bool context_set = false;
   bool context_enum = false;
   bool context_remove = false;

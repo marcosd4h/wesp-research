@@ -18,12 +18,12 @@
 
 namespace esptool::esp {
 
-// ESP_VALUE_SOURCE_TYPE (wesp-filter-comparison-types.md).
+// ESP_VALUE_SOURCE_TYPE.
 inline constexpr std::uint32_t kEspValueSourceNone = 0;
 inline constexpr std::uint32_t kEspValueSourceRaw = 1;
 inline constexpr std::uint32_t kEspValueSourceBindingKey = 2;
 
-// ESP_NUMERICAL_TRANSFORM_TYPE (wesp-filter-comparison-types.md).
+// ESP_NUMERICAL_TRANSFORM_TYPE.
 inline constexpr std::uint32_t kEspTransformNone = 0;
 inline constexpr std::uint32_t kEspTransformAdd = 1;
 inline constexpr std::uint32_t kEspTransformSubtract = 2;

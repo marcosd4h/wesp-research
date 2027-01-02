@@ -102,7 +102,7 @@ Invoke-MonitorTrigger -Title 'proc_not' -RulesPath (Join-Path $RulesDir 'filter_
 
 Invoke-MonitorTrigger -Title 'proc_ntpath_neg' -RulesPath (Join-Path $RulesDir 'filter_process_create_process_ntpath_neg.xml') -TriggerLines @(
     $script:TrigCmd
-) -Want '1' -DurationMs 2200
+) -ExpectZero -DurationMs 2200
 
 if (-not $script:SkipHeavy) {
     Invoke-MonitorTrigger -Title 'vol_mount' -RulesPath (Join-Path $RulesDir 'monitor_vol_mount.xml') -TriggerLines @(
@@ -133,10 +133,11 @@ try {
         Add-Case 'monitor_boot_9000' '0' 1 'monitor' $script:LastRulesError
     } else {
         $code9000 = Invoke-SystemEsp 'boot_9000_install' "--worker rules --no-provision --dll `"$Dll`" --rules `"$boot9000`"" 30 -ExpectText 'ok\s+EspUpdateRules\s+0x00000000'
-        Add-Case 'monitor_boot_9000' '0' $code9000 'monitor' '9000 persisted-early-boot installed and cleaned'
+        Add-Case 'monitor_boot_9000' '0' $code9000 'monitor' '9000 persisted-early-boot installed'
     }
 } finally {
-    [void](Invoke-SystemEsp 'boot_9000_cleanup' "--worker unregister --all --no-provision --dll `"$Dll`"" 40)
+    $cleanupCode = (Invoke-SystemEsp 'boot_9000_cleanup' "--worker unregister --all --no-provision --dll `"$Dll`"" 40)
+    Add-Case 'boot_9000_cleanup' '0' $cleanupCode 'cleanup' 'unregister result'
 }
 
 Write-Output '===== gap live done ====='

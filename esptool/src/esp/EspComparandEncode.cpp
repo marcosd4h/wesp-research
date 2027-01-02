@@ -32,8 +32,7 @@ namespace {
 
 [[nodiscard]] std::uint32_t LeafPropertyId(
     const model::FilterNode& node) noexcept {
-  return node.propertyId != 0 ? node.propertyId
-                              : static_cast<std::uint32_t>(node.operand);
+  return node.propertyId != 0 ? node.propertyId : node.operand;
 }
 
 [[nodiscard]] bool ParseBoolText(std::string_view raw,
@@ -381,9 +380,8 @@ namespace {
     out.u.value.raw_or_binding_key = node.bindingKey;
     return true;
   }
-  // wesp.sys evaluate_numeric_op (fid=2705) evaluates all ordered comparisons
-  // (lt=3, le=4, gt=5, ge=6) as unsigned u64; reject negative literals on
-  // ordered ops so `-1` does not silently wrap to UINT64_MAX.
+  // WESP compares ordered operands as unsigned 64-bit values (lt=3, le=4,
+  // gt=5, ge=6). Reject negative literals to prevent unsigned wraparound.
   const std::string_view trimmed_val = text::Trim(node.value);
   if (op >= 3u && op <= 6u && !trimmed_val.empty() &&
       trimmed_val.front() == '-') {
@@ -448,8 +446,8 @@ namespace {
     expanded = std::move(wrapped);
   }
   EspUnicodeStringRaw stored{};
-  // espclient.dll StringComparison::try_from_raw (FID 126) requires a non-null
-  // 2-byte-aligned wchar_t* even when Length == 0 ({0, L""}).
+  // The client requires a non-null, two-byte-aligned string pointer
+  // even when the length is zero.
   if (!arena.TryStoreUnicodeString(std::move(expanded), /*non_null_empty=*/true,
                                    stored)) {
     return false;
@@ -704,7 +702,7 @@ namespace {
 
 // Infers (Integer=1, String=2, Binary=3) when contextOp / regDataType is
 // omitted, inspecting named collections and type-specific modifiers before
-// falling back to value/string inference (G-19).
+// falling back to value/string inference.
 [[nodiscard]] std::uint32_t InferPolymorphicDataKind(
     const model::FilterNode& node,
     const CollectionResolverFn& resolve_collection) {

@@ -376,6 +376,7 @@ std::vector<std::wstring> BuildWorkerArguments(
       continue;
     }
     if (tok == kWorkerFlag || tok == kNoElevateFlag || tok == kForceHopFlag ||
+        tok.starts_with(L"--force-hop=") || tok.starts_with(L"--no-elevate=") ||
         std::wstring_view(tok).starts_with(kWorkerStageEqPrefix)) {
       continue;
     }
@@ -496,15 +497,32 @@ LaunchOutcome RunSameImage(std::span<const std::wstring> arguments,
   DWORD creation_flags = options.hidden ? CREATE_NO_WINDOW : 0;
   BOOL inherit_handles = FALSE;
 
-  const HANDLE std_input = GetStdHandle(STD_INPUT_HANDLE);
-  const HANDLE std_output = GetStdHandle(STD_OUTPUT_HANDLE);
-  const HANDLE std_error = GetStdHandle(STD_ERROR_HANDLE);
-
-  if (options.inherit_stdio) {
+  // The isolated exercise has one private output pipe. A child that exits
+  // during setup never writes an API result. Never inherit unrelated handles.
+  UniqueHandle result_read;
+  UniqueHandle result_write;
+  if (options.capture_result) {
+    HANDLE reader{}, writer{};
+    if (!CreatePipe(&reader, &writer, nullptr, 0)) {
+      outcome.error = text::Win32Message("CreatePipe failed", GetLastError());
+      return outcome;
+    }
+    result_read.reset(reader);
+    result_write.reset(writer);
+  }
+  const HANDLE std_input = options.capture_result ? nullptr : GetStdHandle(STD_INPUT_HANDLE);
+  const HANDLE std_output = options.capture_result ? result_write.get() : GetStdHandle(STD_OUTPUT_HANDLE);
+  const HANDLE std_error = options.capture_result ? nullptr : GetStdHandle(STD_ERROR_HANDLE);
+  std::vector<HANDLE> inherited_handles;
+  if (options.inherit_stdio || options.capture_result) {
     const std::array<HANDLE, 3> candidates{std_input, std_output, std_error};
-    std::vector<HANDLE> inherited_handles;
     if (!CollectUniqueStdHandles(candidates, true, inherited_handles,
                                  outcome.error)) {
+      return outcome;
+    }
+    if ((options.require_stdout || options.capture_result) &&
+        std::ranges::find(inherited_handles, std_output) == inherited_handles.end()) {
+      outcome.error = "required worker output channel unavailable";
       return outcome;
     }
     if (!inherited_handles.empty()) {
@@ -540,6 +558,8 @@ LaunchOutcome RunSameImage(std::span<const std::wstring> arguments,
     return outcome;
   }
 
+  outcome.spawned = true;
+  result_write.reset();
   UniqueHandle process(information.hProcess);
   UniqueHandle thread(information.hThread);
   information.hProcess = nullptr;
@@ -572,6 +592,17 @@ LaunchOutcome RunSameImage(std::span<const std::wstring> arguments,
     outcome.exit_code = exit_code;
   }
 
+  if (options.capture_result && !outcome.timed_out) {
+    ExerciseResult packet{};
+    DWORD bytes = 0;
+    DWORD available = 0;
+    outcome.result_confirmed =
+        PeekNamedPipe(result_read.get(), nullptr, 0, nullptr, &available, nullptr) &&
+        available == sizeof(packet) &&
+        ReadFile(result_read.get(), &packet, sizeof(packet), &bytes, nullptr) &&
+        bytes == sizeof(packet) && packet.result == outcome.exit_code && packet.caught <= 1;
+    outcome.caught = outcome.result_confirmed && packet.caught == 1;
+  }
   outcome.created = true;
   return outcome;
 }
@@ -586,9 +617,12 @@ LaunchOutcome LaunchWorker(const cli::Options& options) {
       BuildWorkerArguments(options, L"worker");
   LaunchOptions launch;
   launch.inherit_stdio = true;
+  const DWORD stdout_type = GetFileType(GetStdHandle(STD_OUTPUT_HANDLE));
+  launch.require_stdout = options.json || stdout_type == FILE_TYPE_PIPE ||
+                          stdout_type == FILE_TYPE_DISK;
   launch.wait_ms = INFINITE;
   outcome = RunSameImage(arguments, launch);
-  if (!outcome.created) {
+  if (!outcome.spawned && !launch.require_stdout) {
     // Session 0 SYSTEM parents can have restricted desktop/console state.
     // Retry with inherit-none; never inherit-all.
     launch.inherit_stdio = false;

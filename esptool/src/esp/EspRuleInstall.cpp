@@ -19,6 +19,7 @@
 #include "esp/EspMemoryView.h"
 #include "esp/EspNtPath.h"
 #include "esp/EspSession.h"
+#include "esp/EspRulePlan.h"
 #include "esp/EspStatus.h"
 #include "util/Log.h"
 #include "util/StrHelpers.h"
@@ -401,7 +402,7 @@ void PopulateDefaultNotificationQueries(std::uint32_t event_type,
     std::vector<std::pair<std::size_t, EspEcpDescriptorConfigRaw>>&
         pending_ecps) noexcept {
   const std::uint32_t inc = vi.include ? 1u : 0u;
-  // G-12: Direct composite container inclusion for RemoteClient (2000/2001)
+  // Direct composite container inclusion for RemoteClient (2000/2001)
   // and RegValueQuery (OldData on 7003).
   if (EqualsIdentifierNormalized(vi.field, "RemoteClient")) {
     if (event_type == kEventFoCreate) {
@@ -448,7 +449,7 @@ void PopulateDefaultNotificationQueries(std::uint32_t event_type,
                  vi.includeEaBuffers ? 1u : 0u);
       break;
     case ValueConfigKind::EcpList: {
-      // G-07: Populate ESP_ECP_DESCRIPTOR_CONFIG entries for ESP_ECP_LIST_CONFIG.
+      // Populate ESP_ECP_DESCRIPTOR_CONFIG entries for ESP_ECP_LIST_CONFIG.
       std::array<std::uint8_t, text::kGuidOctets> guid_bytes{};
       if (vi.ecpGuid.empty() || !text::ParseGuid(vi.ecpGuid, guid_bytes)) {
         return false;
@@ -469,7 +470,7 @@ void PopulateDefaultNotificationQueries(std::uint32_t event_type,
     case ValueConfigKind::Integer:
     case ValueConfigKind::NetworkIpAddress:
     case ValueConfigKind::NetworkPort:
-      // G-12: Standalone IncludeInNotification on RemoteClient / RegValueQuery
+      // Standalone IncludeInNotification on RemoteClient / RegValueQuery
       // sub-fields that carry a composite parent_include_offset.
       if (vslot->parent_include_offset == kNoSlotOffset) {
         return false;
@@ -494,7 +495,7 @@ void PopulateDefaultNotificationQueries(std::uint32_t event_type,
     return false;
   }
   if (vslot->config_kind == ValueConfigKind::ByteRange) {
-    // G-13: Allow OffsetBindingKey alone, LengthBindingKey alone, or both.
+    // Allow OffsetBindingKey alone, LengthBindingKey alone, or both.
     if (bind.bindingKey == 0 && bind.lengthBindingKey == 0) {
       return false;
     }
@@ -728,7 +729,7 @@ EspResult EspSession::AttachParentChainProcessFilter(
     return kInvalidArg;
   }
 
-  // Official MSDN & live wesp.sys 29712.1013 semantics:
+  // Parent filter modes for process configurations.
   // - 0x00 evaluates only the single node at exact depth N (no walk).
   // - 0x08 = FILTER_MATCH_ANY_PARENT (matches this process or any ancestor).
   // - 0x10 = FILTER_MATCH_ALL_PARENTS (matches this process and every ancestor).
@@ -970,6 +971,35 @@ EspResult EspSession::AttachFilterToDescriptor(RuleDescriptor& descriptor,
 
   // Route explicit <query> elements fail-closed across EventConfig,
   // RuleDescriptor, and nested parent-chain ProcessConfig slots.
+  // Group by the actual descriptor location, including nested process nodes.
+  // An explicit list replaces the defaults once. Later lists extend that slot.
+  struct QueryGroup {
+    void* base;
+    std::size_t count;
+    std::size_t pointer;
+    std::vector<std::int32_t> ids;
+  };
+  std::vector<QueryGroup> queries;
+  auto collect = [&](void* base, std::size_t count, std::size_t pointer,
+                     std::int32_t ctor, const model::QueryRecipe& recipe) {
+    if (recipe.properties.empty()) return true;
+    auto it = std::ranges::find_if(queries, [&](const QueryGroup& group) {
+      return group.base == base && group.count == count;
+    });
+    if (it == queries.end()) {
+      queries.push_back({base, count, pointer, {}});
+      it = std::prev(queries.end());
+    }
+    for (const auto prop : recipe.properties) {
+      if (!IsContextKeyPropertyId(prop)) {
+        const auto* property = FindPropertySchema(ctor, prop);
+        if (!property || !property->query_supported) return false;
+      }
+      const auto id = static_cast<std::int32_t>(prop);
+      if (std::ranges::find(it->ids, id) == it->ids.end()) it->ids.push_back(id);
+    }
+    return true;
+  };
   for (const model::QueryRecipe& recipe : spec.queries) {
     const ObjectSlotSpec* qslot = ResolveEventObjectSlotByKind(
         spec.eventType, recipe.kind, recipe.scope, allow_completion);
@@ -999,25 +1029,9 @@ EspResult EspSession::AttachFilterToDescriptor(RuleDescriptor& descriptor,
         return kInvalidArg;
       }
       WriteU32At(sub_bytes, kObjCfgIncludeRelOffset, kCfgIncludeEnabled);
-      if (!recipe.properties.empty()) {
-        std::vector<std::int32_t> ids;
-        ids.reserve(recipe.properties.size());
-        for (const unsigned prop : recipe.properties) {
-          const auto prop_u32 = static_cast<std::uint32_t>(prop);
-          if (!IsContextKeyPropertyId(prop_u32)) {
-            const PropertySchema* pschema =
-                FindPropertySchema(ptarget->ctor, prop_u32);
-            if (pschema == nullptr || !pschema->query_supported) {
-              return kInvalidArg;
-            }
-          }
-          ids.push_back(static_cast<std::int32_t>(prop_u32));
-        }
-        dynamic_queries_.push_back(std::move(ids));
-        WriteU32At(sub_bytes, kObjCfgQueryCountRelOffset,
-                   static_cast<std::uint32_t>(dynamic_queries_.back().size()));
-        WritePtrAt(sub_bytes, kObjCfgQueryPtrRelOffset,
-                   dynamic_queries_.back().data());
+      if (!collect(sub_bytes, kObjCfgQueryCountRelOffset,
+                   kObjCfgQueryPtrRelOffset, ptarget->ctor, recipe)) {
+        return kInvalidArg;
       }
       continue;
     }
@@ -1044,30 +1058,20 @@ EspResult EspSession::AttachFilterToDescriptor(RuleDescriptor& descriptor,
       WriteU32At(q_target_base, qslot->include_offset, kCfgIncludeEnabled);
     }
 
-    if (!recipe.properties.empty()) {
-      std::vector<std::int32_t> ids;
-      ids.reserve(recipe.properties.size());
-      for (const unsigned prop : recipe.properties) {
-        const auto prop_u32 = static_cast<std::uint32_t>(prop);
-        if (!IsContextKeyPropertyId(prop_u32)) {
-          const PropertySchema* pschema =
-              FindPropertySchema(qslot->ctor, prop_u32);
-          if (pschema == nullptr || !pschema->query_supported) {
-            return kInvalidArg;
-          }
-        }
-        ids.push_back(static_cast<std::int32_t>(prop_u32));
-      }
-      dynamic_queries_.push_back(std::move(ids));
-      WriteU32At(q_target_base, qslot->query_count_offset,
-                 static_cast<std::uint32_t>(dynamic_queries_.back().size()));
-      WritePtrAt(q_target_base, qslot->query_ptr_offset,
-                 dynamic_queries_.back().data());
+    if (!collect(q_target_base, qslot->query_count_offset,
+                 qslot->query_ptr_offset, qslot->ctor, recipe)) {
+      return kInvalidArg;
     }
   }
+  for (auto& group : queries) {
+    dynamic_queries_.push_back(std::move(group.ids));
+    WriteU32At(group.base, group.count,
+               static_cast<std::uint32_t>(dynamic_queries_.back().size()));
+    WritePtrAt(group.base, group.pointer, dynamic_queries_.back().data());
+  }
 
-  // Route <include-value> elements fail-closed (including G-07 ECP descriptors
-  // and G-12 RemoteClient/RegValueQuery standalone IncludeInNotification).
+  // Validate all <include-value> elements, including ECP descriptors and
+  // standalone notifications for RemoteClient and RegValueQuery.
   std::vector<std::pair<std::size_t, EspEcpDescriptorConfigRaw>> pending_ecps;
   for (const model::ValueIncludeSpec& vi : spec.valueIncludes) {
     if (blob == nullptr ||
@@ -1107,9 +1111,6 @@ EspResult EspSession::AttachFilterToDescriptor(RuleDescriptor& descriptor,
       void* target_base = nullptr;
       std::size_t count_offset = kNoSlotOffset;
       std::size_t ptr_offset = kNoSlotOffset;
-      std::size_t union_tag_offset = kNoSlotOffset;
-      std::uint32_t union_tag_value = 0;
-      bool is_event_blob = false;
       std::vector<EspPropertyBindingRaw> items;
     };
     std::vector<SlotBindGroup> groups;
@@ -1187,24 +1188,21 @@ EspResult EspSession::AttachFilterToDescriptor(RuleDescriptor& descriptor,
           FindPropertySchema(bctor, bind.propertyId) == nullptr) {
         return kInvalidArg;
       }
+      // Union variants share storage, so check the tag before grouping.
+      if (is_blob && !ApplyUnionTag(*blob, utag_off, utag_val)) {
+        return kInvalidArg;
+      }
       auto it = std::ranges::find_if(groups, [&](const SlotBindGroup& g) {
         return g.target_base == target_base && g.count_offset == count_off;
       });
       if (it == groups.end()) {
-        groups.push_back(SlotBindGroup{target_base, count_off, ptr_off,
-                                       utag_off, utag_val, is_blob, {}});
+        groups.push_back(SlotBindGroup{target_base, count_off, ptr_off, {}});
         it = std::prev(groups.end());
       }
       it->items.push_back(EspPropertyBindingRaw{bind.propertyId, 0u,
                                                 bind.bindingKey});
     }
     for (SlotBindGroup& g : groups) {
-      if (g.is_event_blob) {
-        if (blob == nullptr ||
-            !ApplyUnionTag(*blob, g.union_tag_offset, g.union_tag_value)) {
-          return kInvalidArg;
-        }
-      }
       property_bindings_.push_back(std::move(g.items));
       WriteU32At(g.target_base, g.count_offset,
                  static_cast<std::uint32_t>(property_bindings_.back().size()));
@@ -1220,9 +1218,6 @@ EspResult EspSession::AttachFilterToDescriptor(RuleDescriptor& descriptor,
       void* target_base = nullptr;
       std::size_t count_offset = kNoSlotOffset;
       std::size_t ptr_offset = kNoSlotOffset;
-      std::size_t union_tag_offset = kNoSlotOffset;
-      std::uint32_t union_tag_value = 0;
-      bool is_event_blob = false;
       std::vector<EspContextKeyUpdateRaw> items;
     };
     std::vector<SlotCtxGroup> groups;
@@ -1287,23 +1282,20 @@ EspResult EspSession::AttachFilterToDescriptor(RuleDescriptor& descriptor,
           return kInvalidArg;
         }
       }
+      // Union variants share storage, so check the tag before grouping.
+      if (is_blob && !ApplyUnionTag(*blob, utag_off, utag_val)) {
+        return kInvalidArg;
+      }
       auto it = std::ranges::find_if(groups, [&](const SlotCtxGroup& g) {
         return g.target_base == target_base && g.count_offset == count_off;
       });
       if (it == groups.end()) {
-        groups.push_back(SlotCtxGroup{target_base, count_off, ptr_off,
-                                      utag_off, utag_val, is_blob, {}});
+        groups.push_back(SlotCtxGroup{target_base, count_off, ptr_off, {}});
         it = std::prev(groups.end());
       }
       it->items.push_back(raw_upd);
     }
     for (SlotCtxGroup& g : groups) {
-      if (g.is_event_blob) {
-        if (blob == nullptr ||
-            !ApplyUnionTag(*blob, g.union_tag_offset, g.union_tag_value)) {
-          return kInvalidArg;
-        }
-      }
       context_updates_.push_back(std::move(g.items));
       WriteU32At(g.target_base, g.count_offset,
                  static_cast<std::uint32_t>(context_updates_.back().size()));
@@ -1329,8 +1321,8 @@ EspResult EspSession::AttachFilterToDescriptor(RuleDescriptor& descriptor,
       return kInvalidArg;
     }
     if (resolved->parent_chain_scope) {
-      // VG-19 / G-01 ancestry predicate: route to the nested parent config
-      // chain instead of the process config's own Filter slot.
+      // Attach the ancestry predicate to the nested parent configuration
+      // chain instead of the process configuration's own Filter slot.
       const EspResult chain_res = AttachParentChainProcessFilter(
           descriptor, blob, *resolved, filter, single_node);
       if (Failed(chain_res)) {
@@ -1508,7 +1500,7 @@ EspResult EspSession::BuildAndAttachRuleConfig(RuleDescriptor& descriptor,
   std::vector<ScopedFilterGuard> built_slot_guards;
   built_slot_guards.reserve(buckets.size() + parent_chain_buckets.size());
 
-  // VG-19 parent-chain buckets: left-fold siblings targeting the same
+  // For parent chains, combine siblings targeting the same
   // (process_config_base, sub-object, depth) via EspCreateAndFilter before
   // attaching to the nested parent config chain.
   for (const ParentChainBucket& bucket : parent_chain_buckets) {
@@ -1730,7 +1722,13 @@ bool EspSession::ApplyRuleIdUpdates(std::uint32_t update_type,
       return false;
     }
   }
-  return SubmitRuleBatch(entries, kRuleUpdateFlagsNone);
+  if (!SubmitRuleBatch(entries, kRuleUpdateFlagsNone)) return false;
+  if (update_type == kRuleUpdateTypeRemove) {
+    std::erase_if(installed_rule_summaries_, [&](const InstalledRuleSummary& row) {
+      return std::ranges::find(rule_ids, row.id) != rule_ids.end();
+    });
+  }
+  return true;
 }
 
 bool EspSession::DeleteRulesByIds(const std::vector<Guid>& rule_ids) {
@@ -1745,414 +1743,239 @@ bool EspSession::DisableRulesByIds(const std::vector<Guid>& rule_ids) {
   return ApplyRuleIdUpdates(kRuleUpdateTypeDisable, rule_ids);
 }
 
+void EspSession::WriteRuleResults(JsonWriter& jw) const {
+  jw.Key("rule_results").BeginArray();
+  for (const auto& row : rule_results_) {
+    jw.BeginObject();
+    jw.Key("id").String(text::FormatGuid(
+        std::bit_cast<std::array<std::uint8_t, text::kGuidOctets>>(row.id)));
+    jw.Key("name").String(row.name);
+    jw.Key("event_type").Uint64(row.event_type);
+    jw.Key("lifetime").Uint64(row.lifetime);
+    jw.Key("submitted").Bool(row.submitted);
+    jw.Key("committed").Bool(row.committed);
+    jw.Key("verified").Bool(row.verified);
+    jw.Key("hresult").String(JsonWriter::FormatHresult(row.status));
+    jw.EndObject();
+  }
+  jw.EndArray();
+}
+
+bool EspSession::VerifyPersistedRules() {
+  bool found = false;
+  bool ok = true;
+  for (auto& row : rule_results_) {
+    row.verified = false;
+    if (!row.committed) continue;
+    found = true;
+    if (row.lifetime < kRuleLifetimePersisted || IsNull(row.id)) {
+      row.status = kInvalidArg;
+      Record("verify:identity", row.status);
+      ok = false;
+    }
+  }
+  for (const auto lifetime : {kRuleLifetimePersisted, kRuleLifetimePersistedEarlyBoot}) {
+    const auto pending = [&](const RuleResult& row) {
+      return row.committed && row.lifetime == lifetime && !IsNull(row.id);
+    };
+    if (!std::ranges::any_of(rule_results_, pending)) continue;
+    int count = 0;
+    std::vector<Guid> ids;
+    const auto start = steps_.size();
+    const bool read = EnumerateRuleIds(static_cast<int>(lifetime), count, &ids);
+    const auto failure = read ? kNotFound : LastFailedStepSince(start);
+    for (auto& row : rule_results_) {
+      if (!pending(row)) continue;
+      row.verified = read && std::ranges::find(ids, row.id) != ids.end();
+      row.status = row.verified ? kOk : failure;
+      if (!row.verified) {
+        Record("verify:" + row.name, failure);
+        ok = false;
+      }
+    }
+  }
+  return found && ok;
+}
+
 InstallStatus EspSession::InstallRules(const model::RuleDocument& document,
-                                       std::uint32_t update_type,
-                                       std::uint32_t update_flags) {
+                                      std::uint32_t update_type,
+                                      std::uint32_t update_flags) {
+  rule_results_.clear();
   if (!client_handle_ || document.rules.empty()) {
     Warn("InstallRules requires a connected client and at least one rule");
     return InstallStatus::Failed;
   }
-  if (update_type != kRuleUpdateTypeAdd &&
-      update_type != kRuleUpdateTypeAddOrReplace) {
-    Warn("InstallRules update_type must be ADD (1) or ADD_OR_REPLACE (2)");
+  if ((update_type != kRuleUpdateTypeAdd && update_type != kRuleUpdateTypeAddOrReplace) ||
+      update_flags > kRuleUpdateFlagRemoveAllExisting) {
+    Warn("InstallRules requires a connected client and a valid update operation");
     return InstallStatus::Failed;
   }
-
-  if (DocumentNeedsQueue(document) && !queue_handle_) {
+  const auto plan = BuildRulePlan(document);
+  if (!plan.ok) {
+    Warn(plan.error);
+    Record("rule preflight", kInvalidArg);
+    return InstallStatus::Failed;
+  }
+  if (plan.queue_lifetime && !queue_handle_) {
     Warn("InstallRules requires a created queue for queue-backed rules");
     return InstallStatus::Failed;
   }
-
-  const auto create_rule_fn = RequireTyped<CreateRuleFn>("EspCreateRule");
-  if (create_rule_fn == nullptr ||
-      RequireTyped<UpdateRulesFn>("EspUpdateRules") == nullptr) {
+  const auto create = RequireTyped<CreateRuleFn>("EspCreateRule");
+  const auto close = RequireTyped<CloseOutFn>("EspCloseRule");
+  if (!create || !close || !RequireTyped<UpdateRulesFn>("EspUpdateRules")) {
     return InstallStatus::Failed;
   }
+  const auto* get_id = api_.Find("EspGetRuleId");
+  const bool can_read_id = get_id && get_id->address;
 
-  notify_queries_.clear();
+  struct Built {
+    Rule handle{};
+    Guid id{};
+    std::size_t result_index{};
+    bool used{};
+  };
+  std::vector<Built> built(plan.rules.size());
+  for (std::size_t idx = 0; idx < plan.rules.size(); ++idx) {
+    const auto& row = plan.rules[idx];
+    built[idx].id = row.id;
+    if (row.subrule) continue;
+    built[idx].result_index = rule_results_.size();
+    rule_results_.push_back({row.id, row.name, row.event_type, row.lifetime});
+  }
+
   named_collections_.clear();
   named_collection_types_.clear();
+  const auto collections_start = steps_.size();
   if (!InstallDocumentCollections(document)) {
+    for (auto& result : rule_results_) result.status = LastFailedStepSince(collections_start);
     Warn("InstallDocumentCollections failed");
     return InstallStatus::Failed;
   }
-  for (const model::RuleSpec& spec : document.rules) {
-    for (const model::QueryRecipe& recipe : spec.queries) {
-      notify_queries_.emplace_back(spec.eventType, recipe);
-    }
-  }
 
-  const std::size_t n_rules = document.rules.size();
-  std::vector<bool> is_subrule(n_rules, false);
-  auto find_rule_index = [&](std::string_view ref) -> std::optional<std::size_t> {
-    std::array<std::uint8_t, text::kGuidOctets> gbytes{};
-    const bool is_guid = text::ParseGuid(ref, gbytes);
-    const Guid ref_guid = is_guid ? std::bit_cast<Guid>(gbytes) : Guid{};
-    for (std::size_t i = 0; i < n_rules; ++i) {
-      if (!document.rules[i].name.empty() && document.rules[i].name == ref) {
-        return i;
-      }
-      if (is_guid && document.rules[i].hasId &&
-          std::memcmp(&document.rules[i].id, &ref_guid, sizeof(Guid)) == 0) {
-        return i;
-      }
-    }
-    return std::nullopt;
-  };
-
-  for (std::size_t i = 0; i < n_rules; ++i) {
-    const model::RuleSpec& spec = document.rules[i];
-    if (spec.subrule) {
-      is_subrule[i] = true;
-    }
-    if (ResolveSpecSelector(spec) == kActionMatchSubrules) {
-      if (!spec.subruleRefs.empty()) {
-        for (const std::string& ref : spec.subruleRefs) {
-          if (const auto idx = find_rule_index(ref)) {
-            is_subrule[*idx] = true;
-          }
-        }
-      } else if (i > 0) {
-        is_subrule[i - 1] = true;
-      }
-    }
-  }
-
-  struct BuiltDocRule {
-    Rule handle{};
-    Guid assigned_id{};
-    std::string label;
-    std::uint32_t event_type = 0;
-    std::vector<std::size_t> child_doc_indices;
-  };
-  std::vector<BuiltDocRule> built(n_rules);
-  const auto close_rule_fn = RequireTyped<CloseOutFn>("EspCloseRule");
-
-  bool all_ok = true;
-  for (std::size_t idx = 0; idx < n_rules; ++idx) {
-    const model::RuleSpec& spec = document.rules[idx];
-    const std::string label = spec.name.empty() ? spec.eventName : spec.name;
-    if (spec.eventType == 0 || FindEventSchema(spec.eventType) == nullptr) {
-      Warn("rule has invalid or missing event type: " + label);
-      all_ok = false;
-      continue;
-    }
-
-    const std::uint32_t named = ActionSelectorForName(
-        spec.actionName,
-        spec.action != 0 ? static_cast<std::uint32_t>(spec.action)
-                         : kActionNotify);
-    if (!spec.actionName.empty() && spec.selector_override.has_value() &&
-        *spec.selector_override != named) {
-      Warn("rule '" + label + "': selector " +
-           std::to_string(*spec.selector_override) +
-           " conflicts with action \"" + spec.actionName + "\"");
-      all_ok = false;
-      continue;
-    }
-    const std::uint32_t selector = spec.selector_override.value_or(named);
-    if (selector < kActionNotify || selector > kActionMax) {
-      Warn("rule '" + label + "': invalid action selector " +
-           std::to_string(selector));
-      all_ok = false;
-      continue;
-    }
-    if (selector == kActionContinueMatchingNextSubrule && !is_subrule[idx]) {
-      Warn("rule '" + label +
-           "': CONTINUE_MATCHING_NEXT_SUBRULE (9) is valid only on subrules");
-      all_ok = false;
-      continue;
-    }
-    if (spec.actionName.empty() && selector == kActionIgnore) {
-      Warn("rule '" + label +
-           "': selector 4 ignores evaluation without blocking; use "
-           "action=\"block\" for enforcement");
-    }
-
-    const std::uint32_t eff_lifetime =
-        spec.modifier_override.value_or(LifetimeToFfi(spec));
-    if (eff_lifetime < kRuleLifetimeClientSession ||
-        eff_lifetime > kRuleLifetimePersistedEarlyBoot) {
-      Warn("rule '" + label + "': invalid lifetime " +
-           std::to_string(eff_lifetime));
-      all_ok = false;
-      continue;
-    }
-    const EventSchemaEntry* ev_schema = FindEventSchema(spec.eventType);
-    if (eff_lifetime == kRuleLifetimePersistedEarlyBoot &&
-        ev_schema->boot_support == 0) {
-      Warn("rule '" + label +
-           "': lifetime 4 (persisted-early-boot) is supported only on "
-           "7000..7014 and 9000");
-      all_ok = false;
-      continue;
-    }
-    if (spec.eventType == kEventBootLoadDriver && !is_subrule[idx] &&
-        eff_lifetime != kRuleLifetimePersistedEarlyBoot) {
-      Warn("rule '" + label +
-           "': event 9000 (BootLoadDriver) requires lifetime 4 "
-           "(persisted-early-boot)");
-      all_ok = false;
-      continue;
-    }
-
+  // Build every local handle before the first submission. A rejected local
+  // descriptor cannot turn a replacement into a smaller valid-looking set.
+  auto build = [&](std::size_t idx) -> EspResult {
+    const auto& spec = document.rules[idx];
+    const auto& row = plan.rules[idx];
     RuleDescriptor descriptor{};
-    if (spec.hasId) {
-      descriptor.id = spec.id;
-    }
-    descriptor.opaque16 = spec.hasOrderGroup ? spec.orderGroup : kRuleOrderKey;
-    descriptor.lifetime = eff_lifetime;
+    descriptor.id = row.id;
+    descriptor.opaque16 = row.order;
+    descriptor.lifetime = row.lifetime;
     descriptor.flags = spec.flags;
-    descriptor.event_type = spec.eventType;
-    descriptor.action_selector = selector;
-
-    if (selector == kActionBlock) {
-      if (!SupportsEnforcePayload(spec.eventType)) {
-        Warn("rule '" + label +
-             "': BLOCK (5) is unavailable for event type " +
-             std::to_string(spec.eventType));
-        all_ok = false;
-        continue;
-      }
-      const bool is_boot_driver = (spec.eventType == kEventBootLoadDriver);
-      const std::uint32_t default_reason =
-          is_boot_driver ? kBlockReasonBadImage : kBlockReasonNotFound;
-      const std::uint32_t reason =
-          spec.block_reason_override.value_or(default_reason);
-      const bool reason_valid =
-          is_boot_driver ? (reason >= kBlockReasonBadImage &&
-                            reason <= kBlockReasonBadImageBootCritical)
-                         : (reason >= kBlockReasonVirusInfected &&
-                            reason <= kBlockReasonNotFound);
-      if (!reason_valid) {
-        Warn("rule '" + label + "': block reason " + std::to_string(reason) +
-             (is_boot_driver ? " must be 4..5 for BootLoadDriver (9000)"
-                             : " must be 1..3 for runtime events"));
-        all_ok = false;
-        continue;
-      }
-      if (spec.notify && !queue_handle_) {
-        Warn("rule '" + label +
-             "': queue handle required when notify=\"true\"");
-        all_ok = false;
-        continue;
-      }
+    descriptor.event_type = row.event_type;
+    descriptor.action_selector = row.action;
+    if (row.action == kActionBlock) {
+      const auto reason = spec.block_reason_override.value_or(
+          row.event_type == kEventBootLoadDriver ? kBlockReasonBadImage : kBlockReasonNotFound);
       WriteU32At(&descriptor, kRuleBlockReasonOffset, reason);
       WritePtrAt(&descriptor, kRuleBlockQueueOffset,
-                 spec.notify ? queue_handle_.abi() : nullptr);
-    } else if (selector == kActionAllow) {
-      if (spec.notify && !queue_handle_) {
-        Warn("rule '" + label +
-             "': queue handle required when notify=\"true\"");
-        all_ok = false;
-        continue;
+                 row.needs_queue ? queue_handle_.abi() : nullptr);
+    } else if (row.action == kActionMatchSubrules) {
+      auto& children = subrule_arrays_.emplace_back();
+      for (const auto index : row.children) {
+        if (!built[index].handle) return kInvalidArg;
+        children.push_back(built[index].handle.abi());
       }
-      descriptor.event_queue = spec.notify ? queue_handle_.abi() : nullptr;
-    } else if (selector == kActionNotify ||
-               selector == kActionNotifyOnCompletion) {
-      if (!queue_handle_) {
-        Warn("rule '" + label + "': queue handle required");
-        all_ok = false;
-        continue;
-      }
-      descriptor.event_queue = queue_handle_.abi();
-    } else if (selector == kActionMatchSubrules) {
-      std::vector<void*> child_ptrs;
-      std::vector<std::size_t> child_indices;
-      bool sub_ok = true;
-      if (!spec.subruleRefs.empty()) {
-        for (const std::string& ref : spec.subruleRefs) {
-          const auto child_idx = find_rule_index(ref);
-          if (!child_idx.has_value() || *child_idx >= idx ||
-              !built[*child_idx].handle ||
-              built[*child_idx].event_type != spec.eventType) {
-            Warn("rule '" + label + "': invalid or unbuilt subrule ref '" +
-                 ref + "'");
-            sub_ok = false;
-            break;
-          }
-          child_ptrs.push_back(built[*child_idx].handle.abi());
-          child_indices.push_back(*child_idx);
-        }
-      } else if (idx > 0 && built[idx - 1].handle &&
-                 built[idx - 1].event_type == spec.eventType) {
-        child_ptrs.push_back(built[idx - 1].handle.abi());
-        child_indices.push_back(idx - 1);
-      } else {
-        Warn("rule '" + label +
-             "': MATCH_SUBRULES (7) requires at least one valid subrule");
-        sub_ok = false;
-      }
-      if (!sub_ok || child_ptrs.empty()) {
-        all_ok = false;
-        continue;
-      }
-      subrule_arrays_.push_back(std::move(child_ptrs));
-      built[idx].child_doc_indices = std::move(child_indices);
       WriteU32At(&descriptor, kRuleSubruleCountOffset,
-                 static_cast<std::uint32_t>(subrule_arrays_.back().size()));
-      WritePtrAt(&descriptor, kRuleSubruleArrayOffset,
-                 subrule_arrays_.back().data());
-    } else {
-      descriptor.event_queue = nullptr;
+                 static_cast<std::uint32_t>(children.size()));
+      WritePtrAt(&descriptor, kRuleSubruleArrayOffset, children.data());
+    } else if (row.needs_queue) {
+      descriptor.event_queue = queue_handle_.abi();
     }
-
-    const EspResult mod_res = EncodeRuleEventModify(descriptor, spec);
-    if (Failed(mod_res)) {
-      Warn("rule '" + label + "': invalid event modification specification");
-      Record(std::format("modify:{}", label), mod_res);
-      all_ok = false;
-      continue;
+    if (spec.actionName.empty() && row.action == kActionIgnore) {
+      Warn("rule '" + row.name + "': selector 4 ignores evaluation without blocking");
     }
-
-    const EspResult cfg_res = BuildAndAttachRuleConfig(descriptor, spec);
-    if (Failed(cfg_res)) {
-      Warn("rule '" + label + "': failed to attach filter/query config");
-      all_ok = false;
-      continue;
-    }
-
+    const auto mod = EncodeRuleEventModify(descriptor, spec);
+    if (Failed(mod)) return mod;
+    const auto config = BuildAndAttachRuleConfig(descriptor, spec);
+    if (Failed(config)) return config;
     void* raw = nullptr;
-    const EspResult rule_result = create_rule_fn(&descriptor, &raw);
-    Record(std::format("EspCreateRule:{}", label), rule_result);
-    if (Failed(rule_result) || raw == nullptr) {
-      all_ok = false;
-      continue;
-    }
+    const auto result = create(&descriptor, &raw);
+    Record("EspCreateRule:" + row.name, result);
+    if (Failed(result) || !raw) return Failed(result) ? result : kFail;
     built[idx].handle = Rule{raw};
-    built[idx].label = label;
-    built[idx].event_type = spec.eventType;
-    if (spec.hasId) {
-      built[idx].assigned_id = spec.id;
-    }
-    rules_.push_back(built[idx].handle);
-    if (const ExportDescriptor* id_desc = api_.Find("EspGetRuleId");
-        id_desc != nullptr && id_desc->address != nullptr) {
-      Guid assigned_id{};
-      bool id_valid = true;
-      if (!GetRuleId(built[idx].handle, assigned_id) || IsNull(assigned_id)) {
-        Warn(std::format("EspGetRuleId returned null/failed for rule '{}'",
-                         label));
-        id_valid = false;
-      } else {
-        built[idx].assigned_id = assigned_id;
-        if (spec.hasId && !IsNull(spec.id) && assigned_id != spec.id) {
-          Warn(std::format("EspGetRuleId mismatch for rule '{}'", label));
-          id_valid = false;
-        }
+    if (can_read_id) {
+      Guid assigned{};
+      const auto start = steps_.size();
+      if (!GetRuleId(built[idx].handle, assigned)) return LastFailedStepSince(start);
+      if (IsNull(assigned) || (!IsNull(row.id) && assigned != row.id)) {
+        Warn("rule '" + row.name + "': invalid assigned GUID");
+        return kFail;
       }
-      if (!id_valid) {
-        all_ok = false;
-        if (close_rule_fn != nullptr) {
-          close_rule_fn(AsSharedWrapper(built[idx].handle));
-        }
-        if (!rules_.empty() && rules_.back().get() == built[idx].handle.get()) {
-          rules_.pop_back();
-        }
-        built[idx].handle.reset();
-      }
+      built[idx].id = assigned;
     }
-  }
-
-  // Collect top-level entries only (excluding subrules, which EspUpdateRules
-  // automatically registers via EnsureSubrule from their parent's Subrules[]).
-  struct TopLevelCandidate {
-    std::size_t doc_idx = 0;
-    RuleUpdateEntry entry{};
+    return kOk;
   };
-  std::vector<TopLevelCandidate> top_entries;
-  for (std::size_t idx = 0; idx < n_rules; ++idx) {
-    if (is_subrule[idx] || !built[idx].handle) {
-      continue;
-    }
-    const RuleUpdateEntry entry =
-        update_type == kRuleUpdateTypeAddOrReplace
-            ? RuleUpdateEntry::MakeAddOrReplace(built[idx].handle.abi())
-            : RuleUpdateEntry::MakeAdd(built[idx].handle.abi());
-    top_entries.push_back(TopLevelCandidate{idx, entry});
-  }
-
-  auto close_uncommitted_rule = [&](Rule target) {
-    if (!target) {
-      return;
-    }
-    for (Rule& r : rules_) {
-      if (r.get() == target.get()) {
-        if (close_rule_fn != nullptr) {
-          close_rule_fn(AsSharedWrapper(r));
-        }
-        r.reset();
-      }
+  auto finish = [&] {
+    for (auto& entry : built) {
+      if (!entry.handle) continue;
+      if (entry.used) rules_.push_back(entry.handle);
+      else close(AsSharedWrapper(entry.handle));
     }
   };
-
-  if (top_entries.empty()) {
-    for (std::size_t i = 0; i < n_rules; ++i) {
-      close_uncommitted_rule(built[i].handle);
-      built[i].handle.reset();
+  for (std::size_t idx = 0; idx < built.size(); ++idx) {
+    const auto status = build(idx);
+    const auto& row = plan.rules[idx];
+    if (!row.subrule) rule_results_[built[idx].result_index].id = built[idx].id;
+    if (Failed(status)) {
+      for (auto& result : rule_results_) result.status = status;
+      Record("build:" + row.name, status);
+      finish();
+      return InstallStatus::Failed;
     }
-    std::erase_if(rules_, [](const Rule& r) { return !static_cast<bool>(r); });
-    return InstallStatus::Failed;
   }
 
-  // Submit each top-level entry individually (applying REMOVE_ALL_EXISTING only
-  // on the first committed entry when requested) so one driver-refused rule
-  // cannot drop valid sibling rules.
+  bool clear_pending = (update_flags & kRuleUpdateFlagRemoveAllExisting) != 0;
   std::size_t committed = 0;
-  std::size_t refused_at_submit = 0;
-  bool clear_pending = (update_flags & kRuleUpdateFlagRemoveAllExisting) != 0u;
-  std::vector<bool> subrule_used_by_committed(n_rules, false);
-
-  if ((update_flags & kRuleUpdateFlagRemoveAllExisting) != 0u) {
-    installed_rule_summaries_.clear();
-  }
-  for (const TopLevelCandidate& cand : top_entries) {
-    const std::uint32_t call_flags = clear_pending
-                                         ? kRuleUpdateFlagRemoveAllExisting
-                                         : kRuleUpdateFlagsNone;
-    if (SubmitRuleBatch({cand.entry}, call_flags)) {
+  for (std::size_t idx = 0; idx < built.size(); ++idx) {
+    const auto& row = plan.rules[idx];
+    if (row.subrule) continue;
+    auto& result = rule_results_[built[idx].result_index];
+    const auto update = update_type == kRuleUpdateTypeAddOrReplace
+        ? RuleUpdateEntry::MakeAddOrReplace(built[idx].handle.abi())
+        : RuleUpdateEntry::MakeAdd(built[idx].handle.abi());
+    const auto start = steps_.size();
+    result.submitted = true;
+    result.committed = SubmitRuleBatch({update},
+        clear_pending ? kRuleUpdateFlagRemoveAllExisting : kRuleUpdateFlagsNone);
+    result.status = result.committed ? steps_.back().result : LastFailedStepSince(start);
+    if (!result.committed) continue;
+    ++committed;
+    if (clear_pending) {
       clear_pending = false;
-      ++committed;
-      installed_rule_summaries_.push_back(InstalledRuleSummary{
-          built[cand.doc_idx].assigned_id, built[cand.doc_idx].label,
-          built[cand.doc_idx].event_type, 0u});
-      std::vector<std::size_t> sub_work(
-          built[cand.doc_idx].child_doc_indices.begin(),
-          built[cand.doc_idx].child_doc_indices.end());
-      while (!sub_work.empty()) {
-        const std::size_t child_idx = sub_work.back();
-        sub_work.pop_back();
-        if (child_idx >= n_rules || subrule_used_by_committed[child_idx]) {
-          continue;
-        }
-        subrule_used_by_committed[child_idx] = true;
-        for (const std::size_t grand_idx : built[child_idx].child_doc_indices) {
-          if (grand_idx < n_rules && !subrule_used_by_committed[grand_idx]) {
-            sub_work.push_back(grand_idx);
-          }
-        }
-      }
-      continue;
+      installed_rule_summaries_.clear();
+      CloseOwned(rules_, "EspCloseRule");
     }
-    ++refused_at_submit;
-    close_uncommitted_rule(built[cand.doc_idx].handle);
-    built[cand.doc_idx].handle.reset();
-  }
-
-  for (std::size_t idx = 0; idx < n_rules; ++idx) {
-    if (is_subrule[idx] && built[idx].handle &&
-        !subrule_used_by_committed[idx]) {
-      close_uncommitted_rule(built[idx].handle);
-      built[idx].handle.reset();
+    built[idx].used = true;
+    InstalledRuleSummary summary{};
+    summary.id = result.id;
+    summary.name = row.name;
+    summary.event_type = row.event_type;
+    summary.lifetime = row.lifetime;
+    summary.queries = document.rules[idx].queries;
+    auto pending = row.children;
+    std::vector<bool> seen;
+    if (!pending.empty()) seen.resize(built.size());
+    while (!pending.empty()) {
+      const auto child = pending.back();
+      pending.pop_back();
+      if (seen[child]) continue;
+      seen[child] = true;
+      built[child].used = true;
+      summary.child_queries.emplace_back(built[child].id, document.rules[child].queries);
+      for (const auto next : plan.rules[child].children) pending.push_back(next);
     }
+    if (!IsNull(result.id)) {
+      std::erase_if(installed_rule_summaries_, [&](const InstalledRuleSummary& old) {
+        return old.id == result.id;
+      });
+    }
+    installed_rule_summaries_.push_back(std::move(summary));
   }
-  std::erase_if(rules_, [](const Rule& r) { return !static_cast<bool>(r); });
-
-  if (committed == 0) {
-    return InstallStatus::Failed;
-  }
-  return (all_ok && refused_at_submit == 0) ? InstallStatus::Complete
-                                            : InstallStatus::Partial;
+  finish();
+  if (committed == 0) return InstallStatus::Failed;
+  return committed == rule_results_.size() ? InstallStatus::Complete
+                                           : InstallStatus::Partial;
 }
 
 }  // namespace esptool::esp

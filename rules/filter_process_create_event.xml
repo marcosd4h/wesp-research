@@ -1,10 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Event:2 (ESP_EVENT_PROPERTY_ID_NTSTATUS) is completion-only; per wesp.sys
-     RuleAction::from_incoming (ID=2975), Action = 2 (NOTIFY_ON_COMPLETION)
-     requires ESP_EVENT_CAPABILITY_NOTIFY_ON_COMPLETION (0x08), which FoCreate
-     (2000, caps_mask=0x1B) exposes while ProcessCreate (1000, caps_mask=0x03)
-     does not. Rule 1 arms completion via notifyOnCompletion="true"; Rule 2
-     evaluates Event:2 == STATUS_SUCCESS (0) in post-create. -->
+<!-- Event property 2 (ESP_EVENT_PROPERTY_ID_NTSTATUS) is available on completion.
+     Action 2 (NOTIFY_ON_COMPLETION) requires capability 0x08. FoCreate
+     (2000, mask 0x1B) supports it. ProcessCreate (1000, mask 0x03) does not.
+     The first rule requests completion with notifyOnCompletion="true".
+     The second checks for STATUS_SUCCESS (0) after the file create. -->
 <esptool>
   <client name="esptool-filt-ev" altitude="410000"/>
   <rules>
